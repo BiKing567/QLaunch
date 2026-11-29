@@ -59,6 +59,11 @@ final class FolderTitleView: NSView, NSTextFieldDelegate {
     private var isFullyOpen = false
     private var isEditing = false
 
+    var hasActiveEditor: Bool {
+        guard let editor = textField.currentEditor(), let window else { return false }
+        return window.firstResponder === editor
+    }
+
     override var isFlipped: Bool { true }
 
     init(store: AppStore) {

@@ -192,7 +192,7 @@ extension LaunchpadLayoutDocument: Codable {
         grid = try container.decodeIfPresent(LaunchpadLayoutGrid.self, forKey: .grid)
         paginationType = try container.decodeIfPresent(LaunchpadLayoutPaginationType.self, forKey: .paginationType)
         pages = try container.decodeIfPresent([LaunchpadCustomPage].self, forKey: .pages)
-        items = try container.decodeIfPresent([LaunchpadLayoutItem].self, forKey: .items) ?? []
+        items = try container.decode([LaunchpadLayoutItem].self, forKey: .items)
         hidden = try container.decodeIfPresent([String].self, forKey: .hidden)
         catalog = try container.decodeIfPresent([LaunchpadLayoutCatalogEntry].self, forKey: .catalog)
     }

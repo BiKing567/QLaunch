@@ -194,6 +194,16 @@ public enum LaunchpadLayoutImporter {
             throw LaunchpadLayoutError.limitExceeded("catalog")
         }
 
+        if let pages = document.pages {
+            var pageIDs = Set<String>()
+            for page in pages {
+                try rejectInvalidString(page.id)
+                if !pageIDs.insert(page.id).inserted {
+                    throw LaunchpadLayoutError.duplicateID(page.id)
+                }
+            }
+        }
+
         var folderIDs = Set<String>()
         for item in document.items {
             if case .folder(let id, _, _) = item, let id {

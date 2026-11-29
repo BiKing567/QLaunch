@@ -91,7 +91,11 @@ enum LaunchpadCLI {
         )
         try LaunchpadLayoutImporter.validate(document)
 
-        let snapshot = try scanAndReconcile(domain: domain, failOnCorruptFolders: true)
+        let snapshot = try scanAndReconcile(
+            domain: domain,
+            failOnCorruptFolders: true,
+            failOnCorruptPages: !options.replace
+        )
         if snapshot.apps.isEmpty {
             throw CLIError.validate("application catalog is empty")
         }
@@ -110,14 +114,44 @@ enum LaunchpadCLI {
             return 0
         }
 
-        writeBackupFailOpen(domain: domain, snapshot: snapshot, appVersion: appVersion(options))
+        let pageCapacity = gridSnapshot(domain: domain, itemCount: applied.order.count).pageCapacity
+        let finalOrder: [String]
+        let finalPagesData: Data?
+        if applied.paginationType == .customPages {
+            let customPages: [LaunchpadCustomPage]
+            if let importedPages = applied.pages {
+                customPages = LaunchpadCustomPageReconciler.reconcile(
+                    pages: importedPages,
+                    rootItemIDs: applied.order,
+                    capacity: pageCapacity
+                )
+            } else {
+                customPages = LaunchpadCustomPageReconciler.chunkItems(
+                    applied.order,
+                    capacity: pageCapacity
+                )
+            }
+            finalOrder = customPages.flatMap(\.itemIDs)
+            finalPagesData = try LaunchpadPreferenceStore.encodePages(customPages)
+        } else {
+            finalOrder = applied.order
+            finalPagesData = nil
+        }
+
+        if snapshot.hasValidPages {
+            writeBackupFailOpen(domain: domain, snapshot: snapshot, appVersion: appVersion(options))
+        } else {
+            fputs("warning: skipping layout backup because launchpadPages data is corrupt\n", stderr)
+        }
         let foldersData = try LaunchpadPreferenceStore.encodeFolders(applied.folders)
         let wrote = LaunchpadPreferenceStore.writeLayout(
             domain: domain,
             LaunchpadPersistedLayout(
-                itemOrder: applied.order,
+                itemOrder: finalOrder,
                 foldersData: foldersData,
-                hiddenIDs: Array(applied.hidden)
+                hiddenIDs: Array(applied.hidden),
+                paginationType: applied.paginationType,
+                pagesData: finalPagesData
             )
         )
         guard wrote else {
@@ -206,9 +240,16 @@ enum LaunchpadCLI {
         var folders: [AppFolder]
         var order: [String]
         var hidden: Set<String>
+        var paginationType: LaunchpadLayoutPaginationType
+        var pages: [LaunchpadCustomPage]
+        var hasValidPages: Bool
     }
 
-    private static func scanAndReconcile(domain: String, failOnCorruptFolders: Bool) throws -> Snapshot {
+    private static func scanAndReconcile(
+        domain: String,
+        failOnCorruptFolders: Bool,
+        failOnCorruptPages: Bool = false
+    ) throws -> Snapshot {
         let extraRoots = LaunchpadPreferenceStore.readStringArray(
             domain: domain,
             key: LaunchpadPersistence.customSourcesKey
@@ -242,11 +283,54 @@ enum LaunchpadCLI {
             order: persisted.itemOrder,
             hidden: hidden
         )
+        let pageCapacity = gridSnapshot(domain: domain, itemCount: reconciled.order.count).pageCapacity
+        let finalOrder: [String]
+        let pages: [LaunchpadCustomPage]
+        var hasValidPages = true
+        if persisted.paginationType == .customPages {
+            let reconciledPages: [LaunchpadCustomPage]
+            if let pagesData = persisted.pagesData, !pagesData.isEmpty {
+                do {
+                    let decodedPages = try LaunchpadPreferenceStore.decodePages(pagesData)
+                    reconciledPages = LaunchpadCustomPageReconciler.reconcile(
+                        pages: decodedPages,
+                        rootItemIDs: reconciled.order,
+                        capacity: pageCapacity
+                    )
+                } catch {
+                    if failOnCorruptPages {
+                        throw CLIError.validate("corrupt launchpadPages data: \(error.localizedDescription)")
+                    }
+                    hasValidPages = false
+                    fputs(
+                        "warning: corrupt launchpadPages data; chunking items into pages: \(error.localizedDescription)\n",
+                        stderr
+                    )
+                    reconciledPages = LaunchpadCustomPageReconciler.chunkItems(
+                        reconciled.order,
+                        capacity: pageCapacity
+                    )
+                }
+            } else {
+                reconciledPages = LaunchpadCustomPageReconciler.chunkItems(
+                    reconciled.order,
+                    capacity: pageCapacity
+                )
+            }
+            finalOrder = reconciledPages.flatMap(\.itemIDs)
+            pages = reconciledPages
+        } else {
+            finalOrder = reconciled.order
+            pages = []
+        }
         return Snapshot(
             apps: known,
             folders: reconciled.folders,
-            order: reconciled.order,
-            hidden: hidden
+            order: finalOrder,
+            hidden: hidden,
+            paginationType: persisted.paginationType,
+            pages: pages,
+            hasValidPages: hasValidPages
         )
     }
 
@@ -306,10 +390,21 @@ enum LaunchpadCLI {
                 )
             }
             : nil
+        let isCustomPaging = snapshot.paginationType == .customPages
+        let exportedPages: [LaunchpadCustomPage]? = isCustomPaging
+            ? snapshot.pages.map { page in
+                LaunchpadCustomPage(
+                    id: page.id,
+                    itemIDs: page.itemIDs.map { folderByID[$0] == nil ? sanitize($0) : $0 }
+                )
+            }
+            : nil
         return LaunchpadLayoutDocument(
             exportedAt: Date(),
             appVersion: appVersion,
             grid: grid,
+            paginationType: isCustomPaging ? .customPages : .continuous,
+            pages: exportedPages,
             items: items,
             hidden: snapshot.hidden.map(sanitize).sorted(),
             catalog: catalog

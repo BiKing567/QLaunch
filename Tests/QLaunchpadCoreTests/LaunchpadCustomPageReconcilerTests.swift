@@ -2,6 +2,24 @@ import XCTest
 @testable import QLaunchpadCore
 
 final class LaunchpadCustomPageReconcilerTests: XCTestCase {
+    func testLegacyDuplicatePageIDsRecoverDeterministically() throws {
+        let pages = [
+            LaunchpadCustomPage(id: "same", itemIDs: ["A"]),
+            LaunchpadCustomPage(id: "same", itemIDs: ["B"]),
+            LaunchpadCustomPage(id: "qlaunch-recovered-page-1", itemIDs: ["C"])
+        ]
+        let data = try LaunchpadPersistence.encodePages(pages)
+        let recovered = try LaunchpadPersistence.decodePages(data)
+        XCTAssertEqual(recovered.map(\.id), ["same", "qlaunch-recovered-page-1-1", "qlaunch-recovered-page-1"])
+        XCTAssertEqual(recovered.map(\.itemIDs), [["A"], ["B"], ["C"]])
+        XCTAssertEqual(try LaunchpadPersistence.decodePages(data), recovered)
+        XCTAssertEqual(LaunchpadCustomPageReconciler.normalizePageIDs(recovered), recovered)
+        let reconciled = LaunchpadCustomPageReconciler.reconcile(pages: pages, rootItemIDs: ["A", "B", "C"], capacity: 2)
+        XCTAssertEqual(reconciled, recovered)
+        let pruned = LaunchpadCustomPageReconciler.pruneEmptyPages(pages: recovered, activePageID: recovered[1].id)
+        XCTAssertEqual(pruned.activeIndex, 1)
+    }
+
     func testChunkItemsSplitsByCapacity() {
         let items = ["A", "B", "C", "D", "E"]
         let pages = LaunchpadCustomPageReconciler.chunkItems(items, capacity: 2)

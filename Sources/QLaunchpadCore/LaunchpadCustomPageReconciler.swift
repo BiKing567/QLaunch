@@ -1,6 +1,29 @@
 import Foundation
 
 public enum LaunchpadCustomPageReconciler {
+    /// Assigns stable unique IDs to legacy pages while preserving existing valid IDs.
+    public static func normalizePageIDs(_ pages: [LaunchpadCustomPage]) -> [LaunchpadCustomPage] {
+        func isValid(_ id: String) -> Bool {
+            !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !id.contains("\0")
+        }
+        var seen = Set<String>()
+        let indicesToRepair = pages.indices.filter { !isValid(pages[$0].id) || !seen.insert(pages[$0].id).inserted }
+        guard !indicesToRepair.isEmpty else { return pages }
+
+        var recovered = pages
+        for index in indicesToRepair {
+            let prefix = "qlaunch-recovered-page-\(index)"
+            var candidate = prefix
+            var suffix = 0
+            while !seen.insert(candidate).inserted {
+                suffix += 1
+                candidate = "\(prefix)-\(suffix)"
+            }
+            recovered[index].id = candidate
+        }
+        return recovered
+    }
+
     /// Reconciles an array of custom pages against a current list of root items.
     ///
     /// - Parameters:
@@ -25,7 +48,7 @@ public enum LaunchpadCustomPageReconciler {
         // 2. Remove obsolete or duplicate IDs from existing pages
         var seen = Set<String>()
         var reconciledPages: [LaunchpadCustomPage] = []
-        for page in pages {
+        for page in normalizePageIDs(pages) {
             var items: [String] = []
             for id in page.itemIDs {
                 if validIDs.contains(id) && seen.insert(id).inserted {

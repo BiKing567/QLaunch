@@ -31,7 +31,14 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     var safeInsets: LaunchpadSafeInsets = .zero
     var folderCardMetrics: FolderCardMetrics?
     var onSelectPageAt: ((NSPoint) -> Void)?
+    var shouldAcceptPageIndicatorInteraction: (() -> Bool)?
     private var isScrubbingPages = false
+    private var isSwallowingBlockedPageGesture = false
+
+    func resetPageGestureState() {
+        isScrubbingPages = false
+        isSwallowingBlockedPageGesture = false
+    }
 
     private var pageIndicatorEnabled: Bool {
         LaunchpadPageIndicatorHitArea.isEnabled(pageCount: pageCount, isSearching: isSearching)
@@ -59,6 +66,7 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     }
 
     override func mouseDown(with event: NSEvent) {
+        isSwallowingBlockedPageGesture = false
         let point = convert(event.locationInWindow, from: nil)
         if !isFolderOpen {
             if searchPadRect.contains(point) {
@@ -68,6 +76,11 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
             }
         }
         if pageIndicatorEnabled, pageIndicatorRect.contains(point) {
+            guard shouldAcceptPageIndicatorInteraction?() ?? true else {
+                isScrubbingPages = false
+                isSwallowingBlockedPageGesture = true
+                return
+            }
             isScrubbingPages = true
             onSelectPageAt?(point)
             return
@@ -77,6 +90,9 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isSwallowingBlockedPageGesture {
+            return
+        }
         guard isScrubbingPages else {
             super.mouseDragged(with: event)
             return
@@ -85,6 +101,10 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isSwallowingBlockedPageGesture {
+            isSwallowingBlockedPageGesture = false
+            return
+        }
         guard isScrubbingPages else {
             super.mouseUp(with: event)
             return
@@ -374,6 +394,10 @@ final class LaunchpadContainerView: NSView {
 
     var metal: LaunchpadMetalView { metalView }
     var background: DesktopBackgroundView { backgroundView }
+    var isEditingFolderTitle: Bool { folderTitleView.hasActiveEditor }
+    func blocksGridNavigationKey(_ keyCode: UInt16) -> Bool {
+        metalView.isFolderCloseInputBlocked && [36, 76, 123, 124, 125, 126].contains(keyCode)
+    }
     var onInteractiveDismissProgress: ((CGFloat) -> Void)?
     var onInteractiveDismissEnd: ((Bool) -> Void)?
 
@@ -407,7 +431,7 @@ final class LaunchpadContainerView: NSView {
         addSubview(overlayView)
         addSubview(folderTitleView)
         metalView.onUpdateFolderPlates = { [weak self] plates, backdropAlpha in
-            guard let self else { return }
+            guard let self else { return [] }
             let fgPlates = plates.filter { $0.id.hasPrefix("opened-folder") }
             let dragPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && $0.isIsolated }
             let bgPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && !$0.isIsolated }
@@ -430,8 +454,16 @@ final class LaunchpadContainerView: NSView {
                 && self.backdropView.isReady && !self.backdropView.isHidden
                 && (self.store.openedFolderID != nil || self.metalView.isFolderTransitionActive)
             let shouldRemoveUnused = !retainsDepthPlates
+            var bgSeedImages: [String: [String: CGImage]]?
+            if let settling = self.metalView.settlingFolderPreviewSeeds, !settling.images.isEmpty {
+                bgSeedImages = [settling.folderID: settling.images]
+            }
             if !bgPlates.isEmpty || shouldRemoveUnused {
-                self.backgroundFolderHostView.update(plates: bgPlates, removeUnused: shouldRemoveUnused)
+                self.backgroundFolderHostView.update(
+                    plates: bgPlates,
+                    removeUnused: shouldRemoveUnused,
+                    seedImagesByID: bgSeedImages
+                )
             }
 
             var fgSeedImages: [String: [String: CGImage]] = [:]
@@ -445,7 +477,11 @@ final class LaunchpadContainerView: NSView {
                     fgSeedImages["opened-folder"] = seedImages
                 }
             }
-            self.foregroundFolderHostView.update(plates: fgPlates, seedImagesByID: fgSeedImages)
+            let foregroundOwnedPreviewIDs = self.foregroundFolderHostView.update(
+                plates: fgPlates,
+                seedImagesByID: fgSeedImages,
+                tracksPreviewOwnership: true
+            )
             self.dragFolderHostView.update(plates: dragPlates, removeUnused: true)
 
             CATransaction.begin()
@@ -459,19 +495,19 @@ final class LaunchpadContainerView: NSView {
                 self.fullScreenDimView.isHidden = true
             }
             CATransaction.commit()
+            return foregroundOwnedPreviewIDs
         }
-        metalView.areFolderPreviewsReady = { [weak self] folderID, direction in
-            guard let self else { return false }
-            switch direction {
-            case .closing:
-                return self.backgroundFolderHostView.hasReadyPreviews(for: folderID)
-            case .opening:
-                return self.foregroundFolderHostView.hasReadyPreviews(for: "opened-folder-" + folderID)
-                    || self.foregroundFolderHostView.hasReadyPreviews(for: "opened-folder")
-            }
+        metalView.areClosingFolderPreviewsReady = { [weak self] folderID in
+            self?.backgroundFolderHostView.hasReadyPreviews(for: folderID) ?? false
         }
         metalView.onLookupFolderPreviewImages = { [weak self] folderID in
             self?.backgroundFolderHostView.previewImages(for: folderID) ?? [:]
+        }
+        metalView.onLookupForegroundFolderPreviewImages = { [weak self] folderID in
+            guard let self else { return [:] }
+            let specific = self.foregroundFolderHostView.previewImages(for: "opened-folder-" + folderID)
+            if !specific.isEmpty { return specific }
+            return self.foregroundFolderHostView.previewImages(for: "opened-folder")
         }
         metalView.onUpdateFolderTitleTransition = { [weak self] state in
             self?.folderTitleView.update(state: state)
@@ -640,9 +676,13 @@ final class LaunchpadContainerView: NSView {
         metalView.onInteractiveDismissEnd = { [weak self] completed in
             self?.onInteractiveDismissEnd?(completed)
         }
+        overlayView.shouldAcceptPageIndicatorInteraction = { [weak self] in
+            guard let self else { return false }
+            return !self.metalView.isFolderCloseInputBlocked
+        }
         overlayView.onSelectPageAt = { [weak self] point in
             guard let self else { return }
-            guard !self.metalView.isFolderCloseInputLocked else { return }
+            guard !self.metalView.isFolderCloseInputBlocked else { return }
             _ = self.store.selectPage(
                 at: point,
                 in: self.overlayView.bounds,
@@ -849,6 +889,13 @@ final class LaunchpadContainerView: NSView {
     override func becomeFirstResponder() -> Bool { true }
 
     override func keyDown(with event: NSEvent) {
+        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            super.keyDown(with: event)
+            return
+        }
+        if blocksGridNavigationKey(event.keyCode) {
+            return
+        }
         // Esc
         if event.keyCode == 53 {
             if store.openedFolderID != nil {
@@ -885,7 +932,7 @@ final class LaunchpadContainerView: NSView {
         on screen: NSScreen,
         animationStyle _: LaunchpadAnimationStyle
     ) {
-        setPresentationScale(1)
+        resetGridForPresentation()
         metalView.alphaValue = 0
         overlayView.alphaValue = 0
         backgroundView.prepare(for: screen)
@@ -894,7 +941,7 @@ final class LaunchpadContainerView: NSView {
     }
 
     func prepareForInteractiveShow(on screen: NSScreen, style: LaunchpadAnimationStyle = LaunchpadAnimationStyle.current, initialProgress: CGFloat = 0.0) {
-        setPresentationScale(1)
+        resetGridForPresentation()
         metalView.alphaValue = 1
         let overlayAlpha = max(0, min(1, (initialProgress - 0.35) / 0.65))
         overlayView.alphaValue = overlayAlpha
@@ -902,6 +949,23 @@ final class LaunchpadContainerView: NSView {
         backgroundView.prepareForPresentation()
         metalView.prepareForInteractivePresentation(style: style, initialProgress: initialProgress)
         window?.makeFirstResponder(self)
+    }
+
+    private func resetGridForPresentation() {
+        overlayView.resetPageGestureState()
+        pendingBackdropPlates = nil
+        if store.openedFolderID == nil {
+            backdropView.dismiss()
+            fullScreenDimView.alphaValue = 0
+            fullScreenDimView.isHidden = true
+            backgroundFolderHostView.resetSinkTransform()
+            foregroundFolderHostView.setAllPlatesHidden(true)
+            dragFolderHostView.removeAllPlates()
+            folderTitleView.update(state: nil)
+        }
+        metalView.syncDisplayedStateToStoreImmediately()
+        syncPageIndicatorHitState()
+        setPresentationScale(1)
     }
 
     func prepareForInteractiveDismiss(style: LaunchpadAnimationStyle = LaunchpadAnimationStyle.current) {
@@ -944,12 +1008,18 @@ final class LaunchpadContainerView: NSView {
     }
 
     func hideImmediately() {
-        metalView.resetInteractivePresentationState()
+        overlayView.resetPageGestureState()
+        pendingBackdropPlates = nil
+        metalView.resetForHiddenState()
         metalView.clearDrawableIfAvailable()
         [backgroundView, metalView, overlayView].forEach { view in
             view.layer?.removeAllAnimations()
             view.alphaValue = 0
         }
+        fullScreenDimView.layer?.removeAllAnimations()
+        fullScreenDimView.alphaValue = 0
+        fullScreenDimView.isHidden = true
+        folderTitleView.update(state: nil)
         backdropView.layer?.removeAllAnimations()
         backdropView.dismiss()
         backdropView.alphaValue = 1
@@ -960,6 +1030,13 @@ final class LaunchpadContainerView: NSView {
         dragFolderHostView.removeAllPlates()
         backgroundFolderHostView.resetSinkTransform()
         setPresentationScale(1)
+    }
+
+    func syncHiddenRootState() {
+        pendingBackdropPlates = nil
+        metalView.syncDisplayedStateToStoreImmediately()
+        folderTitleView.update(state: nil)
+        syncPageIndicatorHitState()
     }
 
     private func setPresentationScale(_ scale: CGFloat) {

@@ -4,6 +4,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { spawnSync } from "node:child_process";
 
 export interface IFileInput {
   data: string;
@@ -23,6 +24,7 @@ export interface IQRlsVersionResult {
 
 interface ParsedSparkleItem {
   buildVersion?: string;
+  shortVersion?: string;
   mainFile: {
     name: string;
     url?: string;
@@ -42,7 +44,6 @@ interface ParsedSparkleItem {
 }
 
 let qrlsModuleCache: {
-  parseSparkleAppcast?: (xml: string) => ParsedSparkleItem[];
   qrls?: (options: unknown) => Promise<IQRlsVersionResult>;
 } | null | undefined = undefined;
 
@@ -57,56 +58,55 @@ async function getQrlsModule() {
   return qrlsModuleCache;
 }
 
-function fallbackParseSparkleAppcast(xml: string): ParsedSparkleItem[] {
+function parseSparkleAppcast(xml: string, version: string, build: string): ParsedSparkleItem[] {
+  if (!/^[0-9A-Za-z.+-]+$/.test(version) || !/^[0-9]+$/.test(build)) {
+    throw new Error("无效的发布版本或 build");
+  }
+  if (/<!DOCTYPE/i.test(xml)) throw new Error("appcast 不允许 DOCTYPE");
+  const query = (expression: string): string => {
+    const result = spawnSync("/usr/bin/xmllint", ["--nonet", "--xpath", expression, "-"], {
+      input: xml,
+      encoding: "utf8",
+    });
+    if (result.status !== 0 || result.error) throw new Error("无法解析 Sparkle appcast XML");
+    return result.stdout.replace(/\n$/, "");
+  };
+  const sparkle = "namespace-uri()='http://www.andymatuschak.org/xml-namespaces/sparkle'";
+  const attr = (name: string) => `@*[local-name()='${name}' and ${sparkle}]`;
+  const child = (name: string) => `*[local-name()='${name}' and ${sparkle}]`;
+  const matchField = (name: string, expected: string) => {
+    const enclosureAttr = `enclosure/${attr(name)}`;
+    return `(${enclosureAttr}='${expected}' or (not(${enclosureAttr}) and ${child(name)}='${expected}'))`;
+  };
+  const root = `/rss/channel/item[${matchField("version", build)} and ${matchField("shortVersionString", version)}]`;
+  const count = (path: string) => Number(query(`count(${path})`));
+  const value = (path: string) => query(`string(${path})`) || undefined;
   const items: ParsedSparkleItem[] = [];
-  const itemMatches = xml.matchAll(/<item>([\s\S]*?)<\/item>/g);
-  for (const match of itemMatches) {
-    const itemXml = match[1];
-    const deltasMatch = itemXml.match(/<sparkle:deltas>([\s\S]*?)<\/sparkle:deltas>/);
-    const deltasXml = deltasMatch ? deltasMatch[1] : "";
-    const mainXml = itemXml.replace(/<sparkle:deltas>[\s\S]*?<\/sparkle:deltas>/g, "");
-    const mainEnclosure = mainXml.match(/<enclosure\s+([^>]+?)\/?>/);
-    if (!mainEnclosure) continue;
-
-    const getAttr = (attrs: string, name: string) => {
-      const m = attrs.match(new RegExp(`${name}="([^"]*)"`));
-      return m ? m[1] : undefined;
-    };
-
-    const mainAttrs = mainEnclosure[1];
-    const buildVersion = getAttr(mainAttrs, "sparkle:version");
-    const mainUrl = getAttr(mainAttrs, "url");
-    const mainSig = getAttr(mainAttrs, "sparkle:edSignature");
-    const mainName = mainUrl ? basename(mainUrl) : "";
-
+  const itemCount = count(root);
+  for (let i = 1; i <= itemCount; i++) {
+    const item = `(${root})[${i}]`;
+    const main = `${item}/enclosure`;
+    if (count(main) !== 1) continue;
+    const mainUrl = value(`${main}/@url`);
+    const deltas = `${item}/${child("deltas")}/enclosure`;
     const deltaFiles: NonNullable<ParsedSparkleItem["deltaFiles"]> = [];
-    if (deltasXml) {
-      for (const dMatch of deltasXml.matchAll(/<enclosure\s+([^>]+?)\/?>/g)) {
-        const dAttrs = dMatch[1];
-        const dUrl = getAttr(dAttrs, "url");
-        const dSig = getAttr(dAttrs, "sparkle:edSignature");
-        const deltaFrom = getAttr(dAttrs, "sparkle:deltaFrom");
-        deltaFiles.push({
-          name: dUrl ? basename(dUrl) : "",
-          url: dUrl,
-          deltaFromVersion: deltaFrom,
-          sparkle: {
-            edSignature: dSig,
-            deltaFromVersion: deltaFrom,
-          },
-        });
-      }
+    const deltaCount = count(deltas);
+    for (let j = 1; j <= deltaCount; j++) {
+      const delta = `(${deltas})[${j}]`;
+      const url = value(`${delta}/@url`);
+      const deltaFromVersion = value(`${delta}/${attr("deltaFrom")}`);
+      deltaFiles.push({
+        name: url ? basename(url) : "",
+        url,
+        deltaFromVersion,
+        sparkle: { edSignature: value(`${delta}/${attr("edSignature")}`), deltaFromVersion },
+      });
     }
-
     items.push({
-      buildVersion,
-      mainFile: {
-        name: mainName,
-        url: mainUrl,
-        sparkle: {
-          edSignature: mainSig,
-        },
-      },
+      buildVersion: value(`${main}/${attr("version")}`) ?? value(`${item}/${child("version")}`),
+      shortVersion: value(`${main}/${attr("shortVersionString")}`) ?? value(`${item}/${child("shortVersionString")}`),
+      mainFile: { name: mainUrl ? basename(mainUrl) : "", url: mainUrl,
+        sparkle: { edSignature: value(`${main}/${attr("edSignature")}`) } },
       deltaFiles,
     });
   }
@@ -166,21 +166,26 @@ export interface IQrlsPublishInput extends IQrlsPublishFiles {
 export function readSparkleSignatures(
   appcastPath: string,
   build: string,
+  version: string,
+  zipName: string,
 ): {
-  zipSignature?: string;
+  zipSignature: string;
   deltas: Array<{ name: string; edSignature?: string; deltaFromVersion?: string }>;
 } {
   if (!existsSync(appcastPath)) {
-    return { deltas: [] };
+    throw new Error("缺少 Sparkle appcast: " + appcastPath);
   }
-  const parser = qrlsModuleCache?.parseSparkleAppcast ?? fallbackParseSparkleAppcast;
-  const items = parser(readFileSync(appcastPath, "utf8"));
-  const current = items.find((item) => item.buildVersion === build);
-  if (!current) {
-    return { deltas: [] };
+  const items = parseSparkleAppcast(readFileSync(appcastPath, "utf8"), version, build);
+  const matches = items.filter((item) =>
+    item.buildVersion === build && item.shortVersion === version && item.mainFile.name === zipName,
+  );
+  const current = matches[0];
+  const signature = current?.mainFile.sparkle?.edSignature;
+  if (matches.length !== 1 || !signature?.trim()) {
+    throw new Error(`appcast 缺少匹配 version=${version}, build=${build}, ZIP=${zipName} 的唯一签名主附件`);
   }
   return {
-    zipSignature: current.mainFile.sparkle?.edSignature,
+    zipSignature: signature,
     deltas: (current.deltaFiles ?? []).map((delta) => ({
       name: delta.name,
       edSignature: delta.sparkle?.edSignature,
@@ -197,8 +202,9 @@ export function readSparkleSignatures(
 export function collectSparkleAttachments(
   files: IQrlsPublishFiles,
   build: string,
+  version: string,
 ): IFileInput[] {
-  const signatures = readSparkleSignatures(files.appcastPath, build);
+  const signatures = readSparkleSignatures(files.appcastPath, build, version, basename(files.zipPath));
   const attachments: IFileInput[] = [
     {
       data: files.zipPath,
@@ -240,6 +246,8 @@ export async function publishWithQrls(
     throw new Error("QRls 发布缺少已公证的 DMG 或 Sparkle ZIP");
   }
 
+  const attachments = collectSparkleAttachments(input, input.build, input.version);
+
   const changelog =
     input.changelog ||
     (existsSync(input.notesPath) ? readFileSync(input.notesPath, "utf8") : "");
@@ -260,7 +268,7 @@ export async function publishWithQrls(
           data: input.dmgPath,
           name: basename(input.dmgPath),
         },
-        files: collectSparkleAttachments(input, input.build),
+        files: attachments,
       },
     },
     sparkle: {

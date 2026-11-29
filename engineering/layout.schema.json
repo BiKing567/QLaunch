@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "qlaunchpad.layout.schema.v1",
+  "$id": "qlaunchpad.layout.schema",
   "title": "QLaunchpad layout document",
-  "description": "Versioned Launchpad layout (schemaVersion 1). Kind must be qlaunchpad.layout. Does not include settings such as customApplicationSourcePaths, hotkeys, or gridLayoutPreset writes. Import never applies catalog as layout.",
+  "description": "Launchpad layout. Version 2 adds custom page boundaries.",
   "type": "object",
   "additionalProperties": false,
   "required": ["kind", "schemaVersion", "items"],
@@ -12,8 +12,7 @@
       "description": "Magic string. Any other value is rejected."
     },
     "schemaVersion": {
-      "const": 1,
-      "description": "Positive integer. v1 decoder accepts only 1; missing or greater than 1 is rejected."
+      "enum": [1, 2]
     },
     "exportedAt": {
       "type": "string",
@@ -26,7 +25,23 @@
     },
     "grid": {
       "$ref": "#/$defs/grid",
-      "description": "Read-only snapshot of the target domain gridLayoutPreset. Import does not write this setting. Page 1 is items[0 .. pageCapacity)."
+      "description": "Read-only snapshot of the target domain gridLayoutPreset. Import does not write this setting. In continuous mode, page 1 is items[0 .. pageCapacity)."
+    },
+    "paginationType": {
+      "enum": ["continuous", "customPages"]
+    },
+    "pages": {
+      "type": "array",
+      "description": "Custom pages in display order. Page IDs must be unique. Each item ID refers to a root app or folder in items.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "itemIDs"],
+        "properties": {
+          "id": { "$ref": "#/$defs/nonEmptyString" },
+          "itemIDs": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } }
+        }
+      }
     },
     "items": {
       "type": "array",

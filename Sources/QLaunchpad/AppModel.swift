@@ -600,8 +600,12 @@ final class AppStore: ObservableObject {
     }
 
     var rootPageCapacity: Int {
+        rootPageCapacity(itemCount: launchpadItems.count)
+    }
+
+    private func rootPageCapacity(itemCount: Int) -> Int {
         let preset = GridLayoutPreset.current
-        return preset.columns * preset.exportedRows(itemCount: launchpadItems.count)
+        return preset.columns * preset.exportedRows(itemCount: itemCount)
     }
 
     func setApplyingRenderQuality(_ applying: Bool) {
@@ -717,7 +721,7 @@ final class AppStore: ObservableObject {
         } else if paginationType == .customPages {
             customPages = LaunchpadCustomPageReconciler.chunkItems(
                 itemOrderIDs,
-                capacity: pageCapacity
+                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
             )
         }
 
@@ -1026,7 +1030,7 @@ final class AppStore: ObservableObject {
             ? customPages.map { page in
                 LaunchpadCustomPage(
                     id: page.id,
-                    itemIDs: page.itemIDs.map(sanitize)
+                    itemIDs: page.itemIDs.map { folderByID[$0] == nil ? sanitize($0) : $0 }
                 )
             }
             : nil
@@ -1111,11 +1115,14 @@ final class AppStore: ObservableObject {
             customPages = LaunchpadCustomPageReconciler.reconcile(
                 pages: importedPages,
                 rootItemIDs: applied.order,
-                capacity: pageCapacity
+                capacity: rootPageCapacity(itemCount: applied.order.count)
             )
             itemOrderIDs = customPages.flatMap(\.itemIDs)
         } else if paginationType == .customPages {
-            customPages = LaunchpadCustomPageReconciler.chunkItems(applied.order, capacity: pageCapacity)
+            customPages = LaunchpadCustomPageReconciler.chunkItems(
+                applied.order,
+                capacity: rootPageCapacity(itemCount: applied.order.count)
+            )
             itemOrderIDs = customPages.flatMap(\.itemIDs)
         } else {
             customPages = []
@@ -1214,7 +1221,7 @@ final class AppStore: ObservableObject {
             }
         }
         if !mode.isUser {
-            leaveOpenedFolder()
+            leaveOpenedFolder(animateTransition: false)
         }
         layoutMode = mode
         persistLayoutMode()
@@ -1268,7 +1275,7 @@ final class AppStore: ObservableObject {
         if paginationType == .customPages && customPages.isEmpty {
             customPages = LaunchpadCustomPageReconciler.chunkItems(
                 itemOrderIDs,
-                capacity: pageCapacity
+                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
             )
         } else if paginationType == .continuous {
             customPages = []
@@ -1293,7 +1300,10 @@ final class AppStore: ObservableObject {
         guard allowsUserLayoutEditing, paginationType != newType else { return }
         paginationType = newType
         if newType == .customPages {
-            customPages = LaunchpadCustomPageReconciler.chunkItems(itemOrderIDs, capacity: pageCapacity)
+            customPages = LaunchpadCustomPageReconciler.chunkItems(
+                itemOrderIDs,
+                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
+            )
         } else {
             itemOrderIDs = customPages.flatMap(\.itemIDs)
             customPages = []
@@ -1409,8 +1419,10 @@ final class AppStore: ObservableObject {
         guard folders[index].name != normalizedName else { return }
 
         folders[index].name = normalizedName
+        if let slot = launchpadItems.firstIndex(where: { $0.id == folderID }) {
+            launchpadItems[slot] = .folder(folders[index])
+        }
         persistFolders()
-        reconcileLaunchpadItems()
         NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
     }
 
@@ -1421,11 +1433,16 @@ final class AppStore: ObservableObject {
 
     /// Close the open folder and put the root grid back on the page it left.
     @discardableResult
-    private func leaveOpenedFolder() -> String? {
+    private func leaveOpenedFolder(animateTransition: Bool = true) -> String? {
         guard let folderID = openedFolderID else { return nil }
-        lastClosedFolderPageOffset = pageOffset
-        if !isSearching, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            isFolderTransitionActive = true
+        if animateTransition {
+            lastClosedFolderPageOffset = pageOffset
+            if !isSearching, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                isFolderTransitionActive = true
+            }
+        } else {
+            lastClosedFolderPageOffset = nil
+            isFolderTransitionActive = false
         }
         openedFolderID = nil
         isDraggingFolderApp = false
@@ -1453,7 +1470,7 @@ final class AppStore: ObservableObject {
             customPages = LaunchpadCustomPageReconciler.reconcile(
                 pages: customPages,
                 rootItemIDs: itemOrderIDs,
-                capacity: pageCapacity
+                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
             )
             itemOrderIDs = customPages.flatMap(\.itemIDs)
             persistLayout()
@@ -2666,7 +2683,9 @@ final class AppStore: ObservableObject {
         presentation = .hidden
         presentationProgress = 0
         isKeyboardNavigationActive = false
-        leaveOpenedFolder()
+        leaveOpenedFolder(animateTransition: false)
+        isFolderTransitionActive = false
+        lastClosedFolderPageOffset = nil
         isDraggingFolderApp = false
         isFolderRemovalTargeted = false
         // Clear search when closed so next open shows full grid.
@@ -2761,7 +2780,7 @@ final class AppStore: ObservableObject {
         } else if paginationType == .customPages {
             customPages = LaunchpadCustomPageReconciler.chunkItems(
                 itemOrderIDs,
-                capacity: pageCapacity
+                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
             )
         } else {
             customPages = []
@@ -2801,7 +2820,7 @@ final class AppStore: ObservableObject {
             customPages = LaunchpadCustomPageReconciler.reconcile(
                 pages: customPages,
                 rootItemIDs: result.order,
-                capacity: pageCapacity
+                capacity: rootPageCapacity(itemCount: result.order.count)
             )
             itemOrderIDs = customPages.flatMap(\.itemIDs)
         } else {

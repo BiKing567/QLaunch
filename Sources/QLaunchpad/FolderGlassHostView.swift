@@ -842,8 +842,11 @@ private final class FolderGlassPlateItemView: NSView {
     private var currentMaterialStyle: FolderPlateMaterialStyle = .glass
     private let sunkContainerView = FlippedContainerView()
     private let contentView = FlippedContainerView()
+    private let previewPresentationLayer = CALayer()
     private let compositePreviewLayer = CALayer()
     private var previewLayers: [CALayer] = []
+    private var previewSlotPresentationLayers: [CALayer] = []
+    private var frameOwnedPreviewIDs: Set<String>?
     private var crossfadePreviewLayers: [CALayer] = []
     private var currentDisplayMemberIDs: [String] = []
     private var loadedMemberImages: [String: CGImage] = [:]
@@ -947,6 +950,9 @@ private final class FolderGlassPlateItemView: NSView {
 
     var hasReadyPreviews: Bool {
         guard currentPreviewVisible, !currentDisplayMemberIDs.isEmpty else { return false }
+        if !compositePreviewLayer.isHidden, compositePreviewLayer.contents != nil {
+            return true
+        }
         for (i, id) in currentDisplayMemberIDs.enumerated() {
             if let incoming = currentIncomingDropAppID, id == incoming {
                 continue
@@ -960,6 +966,54 @@ private final class FolderGlassPlateItemView: NSView {
             }
         }
         return true
+    }
+
+    private var eligiblePreviewIDs: Set<String> {
+        Set(currentDisplayMemberIDs.filter { $0 != currentIncomingDropAppID })
+    }
+
+    private var mayUseComposite: Bool {
+        frameOwnedPreviewIDs.map { eligiblePreviewIDs.isSubset(of: $0) } ?? true
+    }
+
+    func preparePreviewFrame() {
+        frameOwnedPreviewIDs = nil
+        // Only the transition plate needs a gate per slot; desktop plates keep their existing layers.
+        guard previewSlotPresentationLayers.isEmpty else { return }
+        for (layer, crossLayer) in zip(previewLayers, crossfadePreviewLayers) {
+            let slot = CALayer()
+            slot.frame = previewPresentationLayer.bounds
+            slot.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            previewPresentationLayer.addSublayer(slot)
+            slot.addSublayer(layer)
+            slot.addSublayer(crossLayer)
+            previewSlotPresentationLayers.append(slot)
+        }
+    }
+
+    func resolvePreviewFrame() -> Set<String> {
+        let owned: Set<String>
+        if !currentPreviewVisible {
+            owned = []
+        } else if !compositePreviewLayer.isHidden, compositePreviewLayer.contents != nil {
+            owned = eligiblePreviewIDs
+        } else {
+            owned = Set(currentDisplayMemberIDs.enumerated().compactMap { index, id in
+                guard id != currentIncomingDropAppID, previewLayers.indices.contains(index),
+                      previewLayers[index].contents != nil,
+                      !previewLayers[index].isHidden,
+                      previewLayers[index].opacity > 0 else { return nil }
+                return id
+            })
+        }
+        // Async image loads can fill the child layers but cannot reveal unowned slots.
+        frameOwnedPreviewIDs = owned
+        for (index, slot) in previewSlotPresentationLayers.enumerated() {
+            let hidden = !currentDisplayMemberIDs.indices.contains(index)
+                || !owned.contains(currentDisplayMemberIDs[index])
+            if slot.isHidden != hidden { slot.isHidden = hidden }
+        }
+        return owned
     }
 
     override var isFlipped: Bool { true }
@@ -1023,12 +1077,17 @@ private final class FolderGlassPlateItemView: NSView {
         contentView.autoresizingMask = [.width, .height]
         sunkContainerView.addSubview(contentView, positioned: .above, relativeTo: sunkPlateView)
 
+        previewPresentationLayer.frame = bounds
+        previewPresentationLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        previewPresentationLayer.masksToBounds = false
+        contentView.layer?.addSublayer(previewPresentationLayer)
+
         compositePreviewLayer.frame = bounds
         compositePreviewLayer.contentsGravity = .resizeAspect
         compositePreviewLayer.masksToBounds = false
         compositePreviewLayer.shadowOpacity = 0.0
         compositePreviewLayer.isHidden = true
-        contentView.layer?.addSublayer(compositePreviewLayer)
+        previewPresentationLayer.addSublayer(compositePreviewLayer)
 
         // Pre-create 9 reusable CALayers for fallback / crossfade without live per-icon CALayer drop shadows
         for _ in 0..<FolderPreviewLayout.capacity {
@@ -1040,7 +1099,7 @@ private final class FolderGlassPlateItemView: NSView {
             layer.shadowOffset = CGSize(width: 0, height: 1)
             layer.shadowRadius = 1.5
             layer.isHidden = true
-            contentView.layer?.addSublayer(layer)
+            previewPresentationLayer.addSublayer(layer)
             previewLayers.append(layer)
 
             let crossLayer = CALayer()
@@ -1052,7 +1111,7 @@ private final class FolderGlassPlateItemView: NSView {
             crossLayer.shadowRadius = 1.5
             crossLayer.isHidden = true
             crossLayer.opacity = 0.0
-            contentView.layer?.addSublayer(crossLayer)
+            previewPresentationLayer.addSublayer(crossLayer)
             crossfadePreviewLayers.append(crossLayer)
         }
 
@@ -1230,6 +1289,10 @@ private final class FolderGlassPlateItemView: NSView {
         incomingDropAppID: String?,
         appearanceName: String
     ) {
+        guard mayUseComposite else {
+            useIndividualLayers(displayMembers: displayMembers, incomingDropAppID: incomingDropAppID)
+            return
+        }
         let key = FolderPreviewCompositeCache.shared.makePreviewKey(
             boundsSize: boundsSize,
             iconSize: iconSize,
@@ -1315,6 +1378,30 @@ private final class FolderGlassPlateItemView: NSView {
                 layer.isHidden = true
                 layer.contents = nil
             }
+        }
+    }
+
+    private func applyMissingSeedImages(
+        _ seedImages: [String: CGImage],
+        displayMembers: [AppInfo],
+        incomingDropAppID: String?
+    ) {
+        for (index, app) in displayMembers.enumerated() {
+            guard index < previewLayers.count else { break }
+            if let incomingDropAppID, app.id == incomingDropAppID {
+                continue
+            }
+            let layer = previewLayers[index]
+            let isSlotMissing = loadedMemberImages[app.id] == nil
+                || layer.contents == nil
+                || layer.isHidden
+            guard isSlotMissing, let seed = seedImages[app.id] else {
+                continue
+            }
+            loadedMemberImages[app.id] = seed
+            layer.contents = seed
+            layer.opacity = 1.0
+            layer.isHidden = false
         }
     }
 
@@ -1413,6 +1500,13 @@ private final class FolderGlassPlateItemView: NSView {
             && appearanceName == lastAppearanceName
 
         if contentUnchanged {
+            if !isCompositeActive, let seedImages, !seedImages.isEmpty {
+                applyMissingSeedImages(
+                    seedImages,
+                    displayMembers: displayMembers,
+                    incomingDropAppID: incomingDropAppID
+                )
+            }
             return
         }
 
@@ -2162,11 +2256,13 @@ final class FolderGlassHostView: NSView {
         itemsByID[reusableSinglePlateID ?? id]?.hasReadyPreviews ?? itemsByID[id]?.hasReadyPreviews ?? false
     }
 
+    @discardableResult
     func update(
         plates: [FolderPlateModel],
         removeUnused: Bool = true,
-        seedImagesByID: [String: [String: CGImage]]? = nil
-    ) {
+        seedImagesByID: [String: [String: CGImage]]? = nil,
+        tracksPreviewOwnership: Bool = false
+    ) -> Set<String> {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -2179,6 +2275,7 @@ final class FolderGlassHostView: NSView {
         }
 
         var activeIDs = Set<String>()
+        var ownedPreviewIDs = Set<String>()
         for plate in plates {
             guard plate.rect.width >= 1, plate.rect.height >= 1, plate.alpha > 0.005 else {
                 continue
@@ -2205,6 +2302,7 @@ final class FolderGlassHostView: NSView {
 
             let cornerRadius = plate.customCornerRadius ?? (plate.rect.width * 0.225)
             let seedImages = seedImagesByID?[plateID] ?? seedImagesByID?[plate.id]
+            if tracksPreviewOwnership { item.preparePreviewFrame() }
             item.update(
                 rect: plate.rect,
                 cornerRadius: cornerRadius,
@@ -2215,16 +2313,20 @@ final class FolderGlassHostView: NSView {
                 incomingDropAppID: plate.incomingDropAppID,
                 seedImages: seedImages
             )
-            item.isHidden = false
+            if tracksPreviewOwnership {
+                ownedPreviewIDs.formUnion(item.resolvePreviewFrame())
+            }
+            if item.isHidden { item.isHidden = false }
         }
 
         if removeUnused {
-            for (id, item) in itemsByID where !activeIDs.contains(id) {
+            for (id, item) in itemsByID where !activeIDs.contains(id) && !item.isHidden {
                 item.isHidden = true
             }
         }
 
         CATransaction.commit()
+        return ownedPreviewIDs
     }
 
     func setPlateHidden(_ isHidden: Bool, for id: String) {
@@ -2239,7 +2341,7 @@ final class FolderGlassHostView: NSView {
                 materialProgress: currentMaterialProgress
             )
         }
-        item.isHidden = isHidden
+        if item.isHidden != isHidden { item.isHidden = isHidden }
         CATransaction.commit()
     }
 
@@ -2255,7 +2357,7 @@ final class FolderGlassHostView: NSView {
                     materialProgress: currentMaterialProgress
                 )
             }
-            item.isHidden = isHidden
+            if item.isHidden != isHidden { item.isHidden = isHidden }
         }
         CATransaction.commit()
     }

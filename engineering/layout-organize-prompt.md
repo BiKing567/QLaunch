@@ -52,11 +52,11 @@ test -x /Applications/QLaunch.app/Contents/MacOS/QLaunchpad && echo ok
 | 字段 | 含义 |
 | --- | --- |
 | `kind` | 必须是 `qlaunchpad.layout` |
-| `schemaVersion` | 必须是 `1` |
+| `schemaVersion` | 保留导出的版本号（`1` 或 `2`） |
 | `catalog` | 本机扫到的全部应用（含已隐藏）。用这里的 `id` / `name` 对照，**主键是 `id`，不是 `name`** |
 | `items` | 根网格，从左到右、从上到下、跨页连续 |
 | `hidden` | 隐藏的应用 id。导出**总是带这个键**（空也是 `[]`） |
-| `grid.pageCapacity` | 一页几个图标。第一页 = `items[0 ..< pageCapacity]`。不要假设 24 |
+| `grid.pageCapacity` | 一页几个图标。连续分页的第一页取前 `pageCapacity` 项。自定义分页按 `pages[].itemIDs` 排列 |
 
 `catalog[]` 每条有 `id`、`bundleIdentifier`、`name`、可选 `path`。
 

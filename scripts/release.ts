@@ -51,6 +51,7 @@ import {
   PUBLISH_GITHUB,
   R2_ONLINE_URL,
   SPARKLE_FEED_URL,
+  readSparkleSignatures,
   publishWithQrls,
   r2PublicUrl,
 } from "./qrls-publish";
@@ -609,17 +610,7 @@ async function verifyReleaseAssets(
   if (appcastContent.includes("<!-- unsigned local appcast")) {
     throw new Error(`发布产物 ${assets.appcastPath} 是未签名的本地占位 appcast，禁止发布`);
   }
-  if (!appcastContent.includes("sparkle:edSignature=")) {
-    throw new Error(`发布产物 ${assets.appcastPath} 缺少 Sparkle EdDSA 签名 (sparkle:edSignature)`);
-  }
-  if (
-    !appcastContent.includes(`sparkle:version="${buildNumber}"`) &&
-    !appcastContent.includes(`sparkle:shortVersionString="${version}"`)
-  ) {
-    throw new Error(
-      `appcast.xml 中的版本与发布版本不匹配 (期望 version=${version}, build=${buildNumber})`,
-    );
-  }
+  readSparkleSignatures(assets.appcastPath, buildNumber, version, basename(assets.zipPath));
 
   // 2. Verify DMG code signature and Developer ID
   const verify = await runCommandCapture(["codesign", "--verify", "--deep", "--strict", assets.dmgPath]);

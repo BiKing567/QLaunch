@@ -52,6 +52,8 @@ public enum LaunchpadPersistence {
 
     public static func decodePages(_ data: Data) throws -> [LaunchpadCustomPage] {
         if data.isEmpty { return [] }
-        return try JSONDecoder().decode([LaunchpadCustomPage].self, from: data)
+        return LaunchpadCustomPageReconciler.normalizePageIDs(
+            try JSONDecoder().decode([LaunchpadCustomPage].self, from: data)
+        )
     }
 }

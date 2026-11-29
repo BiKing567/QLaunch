@@ -501,6 +501,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return event
             }
 
+            if self.containerView.isEditingFolderTitle {
+                return event
+            }
+            if self.containerView.blocksGridNavigationKey(event.keyCode) {
+                return nil
+            }
+
             // Typing an ASCII letter or number anywhere on the launchpad starts
             // a search. Commit the first character before requesting focus so it
             // cannot be lost while SwiftUI installs the native field editor.
@@ -980,6 +987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         launchpadPanel.orderOut(nil)
         containerView.background.refreshAfterHide()
         store.markHidden()
+        containerView.syncHiddenRootState()
         LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = false
         isAnimating = false
         isInteractiveFinishing = false

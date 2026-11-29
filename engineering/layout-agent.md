@@ -1,6 +1,6 @@
 # 布局 JSON 与 Agent 整理工作流
 
-机器可读的 QLaunchpad 布局文档（`kind = qlaunchpad.layout`，`schemaVersion = 1`）以及同一可执行文件上的 headless CLI。JSON Schema 见同目录 [layout.schema.json](layout.schema.json)。本文档放在 `engineering/`，不要放进 `docs/`（官网构建会清空该目录）。
+机器可读的 QLaunchpad 布局文档（`kind = qlaunchpad.layout`，`schemaVersion = 1 或 2`）以及同一可执行文件上的 headless CLI。JSON Schema 见同目录 [layout.schema.json](layout.schema.json)。本文档放在 `engineering/`，不要放进 `docs/`（官网构建会清空该目录）。
 
 权威存储仍是偏好三键（`launchpadItemOrder` / `launchpadFolders` / `hiddenAppIdentifiers`）。JSON 是派生视图。导出**不会**写入 `customApplicationSourcePaths`、热键或其它设置；扫描额外根只从目标偏好域读取。
 
@@ -44,10 +44,11 @@ bun run layout:validate -- --in "$HOME/Library/Application Support/QLaunch/qlaun
 | 字段 | 必需 | 说明 |
 | --- | --- | --- |
 | `kind` | 是 | 恒为 `qlaunchpad.layout` |
-| `schemaVersion` | 是 | 正整数。v1 解码器只接受 `== 1`；缺字段或 `> 1` 拒绝 |
+| `schemaVersion` | 是 | 接受 `1` 和 `2`。当前导出使用 `2` |
+| `paginationType`、`pages` | 否 | v1 和 v2 均接受这两个字段。`continuous` 按容量分页，`customPages` 按 `pages[].itemIDs` 指定页面及页内顺序。每个页面的 `id` 必须唯一 |
 | `exportedAt` | 否 | ISO-8601 UTC。导入忽略 |
 | `appVersion` | 否 | 导出时的 `CFBundleShortVersionString`。导入忽略 |
-| `grid` | 否 | **只读快照**。含 `preset` / `columns` / `rows` / `pageCapacity`。Agent 按 `pageCapacity` 把根顺序切成页。导入 **不** 修改 `gridLayoutPreset` |
+| `grid` | 否 | **只读快照**。含 `preset` / `columns` / `rows` / `pageCapacity`。连续分页时按 `pageCapacity` 把根顺序切成页。导入 **不** 修改 `gridLayoutPreset` |
 | `items` | 是 | 根网格从左到右、从上到下、跨页连续。与 `launchpadItemOrder` 同构 |
 | `items[].type` | 是 | `"app"` 或 `"folder"` |
 | `items[].id` | app 必需；folder 可选 | app = `AppInfo.id`；folder **省略** `id` 键则导入时生成 `folder-<UUID>`。出现但为空 / 空白的 id 会被 validate 拒绝 |
@@ -258,7 +259,7 @@ bun run layout:import -- --in "$HOME/Library/Application Support/QLaunch/qlaunch
 
 ## JSON 规则
 
-输入：一份 `kind = qlaunchpad.layout`、`schemaVersion = 1` 的文件。
+输入：一份 `kind = qlaunchpad.layout`、`schemaVersion = 1 或 2` 的文件。
 - `catalog`：本机应用。用 `id` 引用，不要用 `name` 当主键。
 - `items`：根网格从左到右、从上到下。页大小见 `grid.pageCapacity`（不要假设 24）。
 - `hidden`：导出**总是写出该键**（包括 `[]`）。若你要改隐藏集，必须输出完整数组；`[]` 会清空现网 hidden。想走「省略则保留 + 认领即取消隐藏」必须**删掉该键**，不是留着导出来的数组。不要把仍想隐藏的应用放进 `items`。

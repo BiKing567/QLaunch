@@ -413,6 +413,26 @@ final class LaunchpadLayoutTests: XCTestCase {
         XCTAssertEqual(result.layout.order, ["com.example.A"])
     }
 
+    func testImportRejectsDuplicatePageIDsAndAcceptsV1Pages() throws {
+        var document = LaunchpadLayoutDocument(
+            schemaVersion: 1,
+            paginationType: .customPages,
+            pages: [LaunchpadCustomPage(id: "same", itemIDs: ["A"]),
+                    LaunchpadCustomPage(id: "same", itemIDs: ["B"])],
+            items: [.app(id: "A"), .app(id: "B")]
+        )
+        XCTAssertThrowsError(try LaunchpadLayoutImporter.validate(document)) { error in
+            XCTAssertEqual(error as? LaunchpadLayoutError, .duplicateID("same"))
+        }
+        document.pages?[1].id = "second"
+        let result = try LaunchpadLayoutImporter.apply(
+            document: document, mode: .merge, strict: false,
+            scanned: known(("A", "A", "/A.app"), ("B", "B", "/B.app")), currentHidden: []
+        )
+        XCTAssertEqual(result.layout.pages, document.pages)
+        XCTAssertEqual(result.layout.paginationType, .customPages)
+    }
+
     func testDocumentSchemaV3Rejected() throws {
         let json = """
         {
@@ -456,6 +476,36 @@ final class LaunchpadLayoutTests: XCTestCase {
         XCTAssertEqual(pages.count, 2)
         XCTAssertEqual(pages[0].itemIDs, ["com.example.A"])
         XCTAssertEqual(pages[1].itemIDs, ["com.example.B"])
+    }
+
+    func testDecodeRejectsMissingOrNullItemsWhileAllowingExplicitEmptyArray() throws {
+        let missingItems = #"{"kind":"qlaunchpad.layout","schemaVersion":2}"#
+        XCTAssertThrowsError(
+            try LaunchpadLayoutDocument.makeDecoder().decode(
+                LaunchpadLayoutDocument.self,
+                from: Data(missingItems.utf8)
+            )
+        ) { error in
+            XCTAssertTrue(error is DecodingError, "Unexpected error: \(error)")
+        }
+
+        let nullItems = #"{"kind":"qlaunchpad.layout","schemaVersion":2,"items":null}"#
+        XCTAssertThrowsError(
+            try LaunchpadLayoutDocument.makeDecoder().decode(
+                LaunchpadLayoutDocument.self,
+                from: Data(nullItems.utf8)
+            )
+        ) { error in
+            XCTAssertTrue(error is DecodingError, "Unexpected error: \(error)")
+        }
+
+        let emptyItems = #"{"kind":"qlaunchpad.layout","schemaVersion":2,"items":[]}"#
+        let decoded = try LaunchpadLayoutDocument.makeDecoder().decode(
+            LaunchpadLayoutDocument.self,
+            from: Data(emptyItems.utf8)
+        )
+        XCTAssertTrue(decoded.items.isEmpty)
+        XCTAssertNoThrow(try LaunchpadLayoutImporter.validate(decoded))
     }
 
     private func known(_ items: (String, String, String)...) -> [LaunchpadKnownApp] {
