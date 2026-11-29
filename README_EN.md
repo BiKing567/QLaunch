@@ -16,7 +16,7 @@
   <b>This branch is based on <a href="https://github.com/qzrzz/QLaunch">qzrzz/QLaunch</a>, featuring deep refactorings and optimizations for trackpad gestures, animation continuity, and stability.</b>
 </p>
 
-- 📦 **Download Latest Release**: [BiKing567/QLaunch Releases (V1.5.0)](https://github.com/BiKing567/QLaunch/releases)
+- 📦 **Download Latest Release**: [BiKing567/QLaunch Releases (V1.5.1)](https://github.com/BiKing567/QLaunch/releases)
 - 🏠 **Original Project Homepage**: [https://qzrzz.com/QLaunch/](https://qzrzz.com/QLaunch/)
 - 🔗 **Original Project Repository**: [https://github.com/qzrzz/QLaunch](https://github.com/qzrzz/QLaunch)
 
@@ -30,6 +30,12 @@
 ## 🌟 Key Improvements & Features in this Fork
 
 Built upon the excellent foundation of the original QLaunch, this fork deeply addresses multi-finger trackpad gestures, micro-interaction animation details, and system compatibility:
+
+### 🛠️ Folder Lifecycle Stability, Thumbnail Handover & CLI Custom Paging Fixes (V1.5.1)
+- **Folder Exit & Reopen Lifecycle Fixes**: Fixed page-flip freezes and unresponsive clicks when dismissing Launchpad directly from an open folder and reopening, backed by a sustained low-frequency redraw retry gate until a root frame actually presents.
+- **Hardened Anti-Misclick Lock & Infinite Canvas Restore**: Blocked context menus, held page-indicator scrubs, and arrow/Return key launches while folder-close input lock is active; preserved updated Infinite Canvas pan/zoom after normal folder closes and fixed Space-drag page pan release inside folders.
+- **Per-Slot Foreground Thumbnail Ownership & Deduplication**: Handover frames assign each 9-grid slot cleanly between native layers and Metal fallback to prevent blank frames or double-draws, while removing duplicate slot-map rebuilds.
+- **CLI Custom Paging & Release Feed Hardening**: Preserved `paginationType` and custom pages across CLI export, import, and pre-import backups, rejected missing/null `items`, deterministically healed legacy duplicate page IDs, and tightened Sparkle 2 XPath signature verification.
 
 ### 🚀 Custom Paging Layout, Native Glass Refactor & Comprehensive Animation Polish (V1.5.0)
 - **Custom Paging Layout**: Full overhaul of page and icon grid layout with free-form multi-page arrangement, edge-dwell tentative page creation, and automatic pruning of empty pages when the last icon is moved out.
