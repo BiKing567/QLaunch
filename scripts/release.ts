@@ -42,7 +42,6 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
-  SPARKLE_PUBLIC_ED_KEY,
   buildApp,
   captureCommand,
   runCommand,
@@ -66,6 +65,8 @@ import {
 const ROOT_DIR = join(import.meta.dir, "..");
 const DEFAULT_NOTARY_PROFILE = "QLaunch-notary";
 const DEFAULT_GITHUB_REPOSITORY = "qzrzz/QLaunch";
+const SPARKLE_PUBLIC_ED_KEY =
+  process.env.SPARKLE_PUBLIC_ED_KEY?.trim() || "rIu1scWZ0i+1pucGPQPhBmKpHUNjrJuiU2jDHHRAA20=";
 const ARTIFACT_PREFIX = "QLaunch";
 const UPDATES_DIR = join(ROOT_DIR, "build/updates");
 const RELEASE_CACHE_DIR = process.env.RELEASE_CACHE_DIR ?? join(ROOT_DIR, "release");

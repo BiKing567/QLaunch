@@ -10,9 +10,6 @@ let package = Package(
     products: [
         .executable(name: "QLaunchpad", targets: ["QLaunchpad"])
     ],
-    dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0")
-    ],
     targets: [
         .target(
             name: "QLaunchpadCore",
@@ -22,7 +19,6 @@ let package = Package(
             name: "QLaunchpad",
             dependencies: [
                 "QLaunchpadCore",
-                .product(name: "Sparkle", package: "Sparkle"),
             ],
             path: "Sources/QLaunchpad",
             resources: [

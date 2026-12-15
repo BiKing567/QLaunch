@@ -6,7 +6,7 @@ enum QLaunchpadResources {
     /// Resolve resources without using SwiftPM's generated `Bundle.module`
     /// accessor. That accessor looks at `App.app/QLaunchpad_QLaunchpad.bundle`
     /// and a machine-local SwiftPM build path, then `fatalError`s. Packaged
-    /// builds put the bundle in `Contents/Resources`; after a Sparkle update
+    /// builds put the bundle in `Contents/Resources`; after an in-app update
     /// the build-directory fallback is gone and the process traps on launch.
     static let bundle: Bundle? = {
         let candidates = [

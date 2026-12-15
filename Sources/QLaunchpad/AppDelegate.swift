@@ -104,7 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             name: NSWorkspace.didWakeNotification,
             object: nil
         )
-        // 提前武装 Sparkle，自动检查不依赖是否打开关于页。
+        // 提前武装应用内更新器，自动检查不依赖是否打开关于页。
         _ = Updater.shared
 
         // User-initiated starts (first install and later Finder / Spotlight /
@@ -257,7 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Settings already took key from the overlay, so `windowDidResignKey`
-    /// will not fire again when the user opens a browser, Sparkle, or
+    /// will not fire again when the user opens a browser, the updater, or
     /// System Settings. Hide the fullscreen overlay so those windows are
     /// not covered.
     func applicationDidResignActive(_ notification: Notification) {
@@ -267,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Sparkle and other in-app windows stay at the normal level. If one
+    /// Updater and other in-app windows stay at the normal level. If one
     /// becomes key while the overlay is up, hide the overlay so it is visible.
     @objc private func appWindowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
@@ -976,7 +976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.minSize = NSSize(width: 530, height: 550)
         // Keep Settings above the Launchpad panel when it is opened from the
         // main window. Drop back to `.normal` once the overlay is gone so
-        // Sparkle and other app windows are not trapped underneath.
+        // updater and other app windows are not trapped underneath.
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
@@ -990,7 +990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Settings must sit above the fullscreen overlay, but that same level
-    /// hides Sparkle / browser windows once the overlay should go away.
+    /// hides updater / browser windows once the overlay should go away.
     private func syncSettingsWindowLevel() {
         guard let settingsWindow else { return }
         settingsWindow.level = store.isPresented ? NSWindow.Level(Int(NSWindow.Level.screenSaver.rawValue) + 2) : .normal
