@@ -20,6 +20,43 @@ final class LaunchpadCustomPageReconcilerTests: XCTestCase {
         XCTAssertEqual(pruned.activeIndex, 1)
     }
 
+    func testGUIImportAppendsLeftoversAfterDeclaredItems() {
+        let pages = [LaunchpadCustomPage(id: "p0", itemIDs: ["B", "A"])]
+        let result = LaunchpadCustomPageReconciler.reconcileGUIImport(
+            pages: pages, rootItemIDs: ["A", "B"], appendedLeftover: ["B"], capacity: 2
+        )
+        XCTAssertEqual(result.map(\.itemIDs), [["A", "B"]])
+    }
+
+    func testGUIImportPreservesAssignmentsAndOrdersMultipleLeftovers() {
+        let pages = [
+            LaunchpadCustomPage(id: "p0", itemIDs: ["C", "B"]),
+            LaunchpadCustomPage(id: "p1", itemIDs: ["D", "A"]),
+            LaunchpadCustomPage(id: "empty", itemIDs: [])
+        ]
+        let result = LaunchpadCustomPageReconciler.reconcileGUIImport(
+            pages: pages, rootItemIDs: ["A", "B", "C", "D", "E"],
+            appendedLeftover: ["C", "D", "E"], capacity: 2
+        )
+        XCTAssertEqual(result.map(\.itemIDs), [["B"], ["A"], ["C", "D"], ["E"]])
+        XCTAssertEqual(Array(result.prefix(3)).map(\.id), ["p0", "p1", "empty"])
+    }
+
+    func testGUIImportReplacePreservesExplicitPageMembers() {
+        let pages = [LaunchpadCustomPage(id: "p0", itemIDs: ["B"]), LaunchpadCustomPage(id: "p1", itemIDs: ["A"])]
+        let result = LaunchpadCustomPageReconciler.reconcileGUIImport(
+            pages: pages, rootItemIDs: ["A", "B"], appendedLeftover: [], capacity: 1
+        )
+        XCTAssertEqual(result.map(\.itemIDs), [["B"], ["A"]])
+    }
+
+    func testGUIImportWithoutPagesChunksOrderedItems() {
+        let result = LaunchpadCustomPageReconciler.reconcileGUIImport(
+            pages: [], rootItemIDs: ["A", "B", "C"], appendedLeftover: ["B", "C"], capacity: 2
+        )
+        XCTAssertEqual(result.map(\.itemIDs), [["A", "B"], ["C"]])
+    }
+
     func testChunkItemsSplitsByCapacity() {
         let items = ["A", "B", "C", "D", "E"]
         let pages = LaunchpadCustomPageReconciler.chunkItems(items, capacity: 2)

@@ -20,7 +20,6 @@ enum QLaunchpadPreferences {
     static let defaultShowDockIcon = true
     static let defaultLoopPages = true
     static let defaultShowDockInLaunchpad = false
-    static let defaultSelfAppIconPreset = "default"
     static let defaultExperimentalNativeFolderGlassBlur = true
 
     static var isExperimentalNativeFolderGlassBlurEnabled: Bool {
@@ -425,14 +424,6 @@ enum IconRenderQuality: String, CaseIterable, Identifiable {
         }
     }
 
-    /// `true` when icons use the linear float16 bake path (quality only).
-    var usesLinearFloat16Textures: Bool {
-        switch self {
-        case .quality: true
-        case .performance, .lowMemory: false
-        }
-    }
-
     /// `true` = page-window cache + async miss; `false` = full-catalog resident.
     var usesLazyTextureLoading: Bool {
         switch self {
@@ -531,7 +522,14 @@ final class AppStore: ObservableObject {
     private var appsByID: [String: AppInfo] = [:]
     @Published private(set) var filteredApps: [AppInfo] = []
     @Published private(set) var launchpadItems: [LaunchpadItem] = []
-    @Published private(set) var folders: [AppFolder] = []
+    @Published private(set) var folders: [AppFolder] = [] {
+        didSet {
+            (foldersByID, folderIDByAppID) = Self.buildFolderIndexes(for: folders)
+        }
+    }
+    /// O(1) lookup tables kept in sync with `folders`.
+    private var foldersByID: [String: AppFolder] = [:]
+    private var folderIDByAppID: [String: String] = [:]
     @Published private(set) var openedFolderID: String?
     private(set) var lastClosedFolderPageOffset: Double?
     @Published private(set) var isDraggingFolderApp = false
@@ -696,7 +694,9 @@ final class AppStore: ObservableObject {
         LaunchpadPreferenceStore.writeThroughToStandardDefaults(layout)
         hiddenAppIDs = Set(layout.hiddenIDs)
         itemOrderIDs = layout.itemOrder
-        folders = (try? LaunchpadPreferenceStore.decodeFolders(layout.foldersData)) ?? []
+        let initialFolders = (try? LaunchpadPreferenceStore.decodeFolders(layout.foldersData)) ?? []
+        folders = initialFolders
+        (foldersByID, folderIDByAppID) = Self.buildFolderIndexes(for: initialFolders)
         paginationType = layout.paginationType
         let profileIndex = LaunchpadLayoutProfileStore.loadIndex(domain: Self.preferenceDomain)
         layoutProfiles = profileIndex.profiles
@@ -715,15 +715,11 @@ final class AppStore: ObservableObject {
             recentLaunchDates = [:]
         }
 
-        if let pagesData = layout.pagesData,
-           let decoded = try? LaunchpadPreferenceStore.decodePages(pagesData) {
-            customPages = decoded
-        } else if paginationType == .customPages {
-            customPages = LaunchpadCustomPageReconciler.chunkItems(
-                itemOrderIDs,
-                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
-            )
-        }
+        customPages = decodeCustomPages(
+            from: layout.pagesData,
+            paginationType: paginationType,
+            order: itemOrderIDs
+        )
 
         // Restore cached catalog snapshot before building items so initial
         // presentation does not see an empty catalog with only folders.
@@ -804,11 +800,6 @@ final class AppStore: ObservableObject {
         return activeDisplayItems.first { $0.id == keyboardFocusID }
     }
 
-    var focusedApp: AppInfo? {
-        guard case .app(let app) = focusedItem else { return nil }
-        return app
-    }
-
     var hiddenApps: [AppInfo] {
         apps.filter { hiddenAppIDs.contains($0.id) }
     }
@@ -861,11 +852,6 @@ final class AppStore: ObservableObject {
         return folder.appIDs.compactMap { app(withID: $0).map(LaunchpadItem.app) }
     }
 
-    var openedFolder: AppFolder? {
-        guard let openedFolderID else { return nil }
-        return folder(withID: openedFolderID)
-    }
-
     /// Folder order as it appears in the root grid, used by context-menu
     /// submenus so their order always matches the visible pages.
     var orderedFolders: [AppFolder] {
@@ -879,12 +865,27 @@ final class AppStore: ObservableObject {
         appsByID[id]
     }
 
+    private static func buildFolderIndexes(
+        for folders: [AppFolder]
+    ) -> (byID: [String: AppFolder], folderIDByAppID: [String: String]) {
+        var byID: [String: AppFolder] = [:]
+        byID.reserveCapacity(folders.count)
+        var byAppID: [String: String] = [:]
+        for folder in folders {
+            byID[folder.id] = folder
+            for appID in folder.appIDs where byAppID[appID] == nil {
+                byAppID[appID] = folder.id
+            }
+        }
+        return (byID, byAppID)
+    }
+
     func folder(withID id: String) -> AppFolder? {
-        folders.first { $0.id == id }
+        foldersByID[id]
     }
 
     func folderContaining(appID: String) -> AppFolder? {
-        folders.first { $0.appIDs.contains(appID) }
+        folderIDByAppID[appID].flatMap { foldersByID[$0] }
     }
 
     func setFolderDragState(isDragging: Bool, removalTargeted: Bool = false) {
@@ -994,100 +995,27 @@ final class AppStore: ObservableObject {
     }
 
     func exportLayout(includeCatalog: Bool = true, includePaths: Bool = true) -> LaunchpadLayoutDocument {
-        let idMap = Self.buildSanitizedIDMap(for: apps, includePaths: includePaths)
-        let sanitize: (String) -> String = { id in
-            Self.sanitizeID(id, idMap: idMap, includePaths: includePaths)
-        }
-
-        let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
-        var seen = Set<String>()
-        var items: [LaunchpadLayoutItem] = []
-        for id in itemOrderIDs {
-            guard seen.insert(id).inserted else { continue }
-            if let folder = folderByID[id] {
-                items.append(.folder(id: folder.id, name: folder.name, apps: folder.appIDs.map(sanitize)))
-            } else {
-                items.append(.app(id: sanitize(id)))
-            }
-        }
-        for folder in folders where seen.insert(folder.id).inserted {
-            items.append(.folder(id: folder.id, name: folder.name, apps: folder.appIDs.map(sanitize)))
-        }
-        let catalog: [LaunchpadLayoutCatalogEntry]? = includeCatalog
-            ? apps.map { app in
-                LaunchpadLayoutCatalogEntry(
-                    id: sanitize(app.id),
-                    bundleIdentifier: app.bundleIdentifier,
-                    name: app.name,
-                    path: includePaths ? app.url.standardizedFileURL.path : nil
-                )
-            }
-            : nil
         let preset = GridLayoutPreset.current
-        let exportedRows = preset.exportedRows(itemCount: items.count)
-        let isCustomPaging = paginationType == .customPages
-        let exportedPages: [LaunchpadCustomPage]? = isCustomPaging
-            ? customPages.map { page in
-                LaunchpadCustomPage(
-                    id: page.id,
-                    itemIDs: page.itemIDs.map { folderByID[$0] == nil ? sanitize($0) : $0 }
+        return LaunchpadLayoutExporter.makeDocument(
+            apps: knownApps(),
+            folders: folders,
+            order: itemOrderIDs,
+            hidden: Array(hiddenAppIDs),
+            paginationType: paginationType,
+            pages: customPages,
+            grid: { itemCount in
+                let exportedRows = preset.exportedRows(itemCount: itemCount)
+                return LaunchpadLayoutGrid(
+                    preset: preset.rawValue,
+                    columns: preset.columns,
+                    rows: exportedRows,
+                    pageCapacity: preset.columns * exportedRows
                 )
-            }
-            : nil
-        return LaunchpadLayoutDocument(
-            exportedAt: Date(),
-            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-            grid: LaunchpadLayoutGrid(
-                preset: preset.rawValue,
-                columns: preset.columns,
-                rows: exportedRows,
-                pageCapacity: preset.columns * exportedRows
-            ),
-            paginationType: isCustomPaging ? .customPages : .continuous,
-            pages: exportedPages,
-            items: items,
-            hidden: hiddenAppIDs.map(sanitize).sorted(),
-            catalog: catalog
+            },
+            includeCatalog: includeCatalog,
+            includePaths: includePaths,
+            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         )
-    }
-
-    private static func buildSanitizedIDMap(for apps: [AppInfo], includePaths: Bool) -> [String: String] {
-        guard !includePaths else { return [:] }
-        var map: [String: String] = [:]
-        var usedIDs = Set<String>()
-        for app in apps where !app.id.contains("#") {
-            usedIDs.insert(app.id)
-        }
-        for app in apps {
-            guard let hash = app.id.firstIndex(of: "#") else {
-                map[app.id] = app.id
-                continue
-            }
-            let bundle = String(app.id[..<hash])
-            let path = String(app.id[app.id.index(after: hash)...])
-            let fileName = URL(fileURLWithPath: path).lastPathComponent
-            var candidate = "\(bundle)#\(fileName)"
-            if usedIDs.contains(candidate) {
-                var index = 2
-                while usedIDs.contains("\(bundle)#\(fileName)#\(index)") {
-                    index += 1
-                }
-                candidate = "\(bundle)#\(fileName)#\(index)"
-            }
-            usedIDs.insert(candidate)
-            map[app.id] = candidate
-        }
-        return map
-    }
-
-    private static func sanitizeID(_ id: String, idMap: [String: String], includePaths: Bool) -> String {
-        guard !includePaths else { return id }
-        if let mapped = idMap[id] { return mapped }
-        guard let hash = id.firstIndex(of: "#") else { return id }
-        let bundle = String(id[..<hash])
-        let path = String(id[id.index(after: hash)...])
-        let fileName = URL(fileURLWithPath: path).lastPathComponent
-        return "\(bundle)#\(fileName)"
     }
 
     func applyLayout(
@@ -1112,9 +1040,10 @@ final class AppStore: ObservableObject {
         let hiddenBeforeImport = hiddenAppIDs
         paginationType = applied.paginationType
         if let importedPages = applied.pages, paginationType == .customPages {
-            customPages = LaunchpadCustomPageReconciler.reconcile(
+            customPages = LaunchpadCustomPageReconciler.reconcileGUIImport(
                 pages: importedPages,
                 rootItemIDs: applied.order,
+                appendedLeftover: report.appendedLeftover,
                 capacity: rootPageCapacity(itemCount: applied.order.count)
             )
             itemOrderIDs = customPages.flatMap(\.itemIDs)
@@ -1467,12 +1396,7 @@ final class AppStore: ObservableObject {
     func applyGridLayoutChange() {
         cancelActiveDrag()
         if paginationType == .customPages {
-            customPages = LaunchpadCustomPageReconciler.reconcile(
-                pages: customPages,
-                rootItemIDs: itemOrderIDs,
-                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
-            )
-            itemOrderIDs = customPages.flatMap(\.itemIDs)
+            reconcileCustomPages(with: itemOrderIDs)
             persistLayout()
         }
         pageOffset = 0
@@ -1553,8 +1477,14 @@ final class AppStore: ObservableObject {
     }
 
     func moveKeyboardFocus(_ direction: GridNavigationDirection) {
-        if isCustomPagingActive {
-            let pageItems = items(onPage: currentPage)
+        let isCustom = isCustomPagingActive
+        let allItems = isCustom ? [] : activeDisplayItems
+        let pageItems: [LaunchpadItem]
+        let navigationColumns: Int
+        let local: Int
+
+        if isCustom {
+            pageItems = items(onPage: currentPage)
             guard !pageItems.isEmpty else {
                 keyboardFocusID = nil
                 isKeyboardNavigationActive = false
@@ -1566,171 +1496,96 @@ final class AppStore: ObservableObject {
                 NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
                 return
             }
-            let currentLocal = keyboardFocusID.flatMap { id in
-                pageItems.firstIndex(where: { $0.id == id })
-            } ?? 0
-            let navigationColumns = GridMetrics.columns
-            let row = currentLocal / navigationColumns
-            let column = currentLocal % navigationColumns
-
-            switch direction {
-            case .left:
-                if column > 0 {
-                    keyboardFocusID = pageItems[currentLocal - 1].id
-                } else if currentPage > 0 {
-                    let prevPage = currentPage - 1
-                    let prevItems = items(onPage: prevPage)
-                    if !prevItems.isEmpty {
-                        let targetSlot = min(row * navigationColumns + navigationColumns - 1, prevItems.count - 1)
-                        keyboardFocusID = prevItems[targetSlot].id
-                        goToPage(prevPage)
-                        return
-                    }
-                } else if loopPages && pageCount > 1 {
-                    let lastPage = pageCount - 1
-                    let lastItems = items(onPage: lastPage)
-                    if !lastItems.isEmpty {
-                        let targetSlot = min(row * navigationColumns + navigationColumns - 1, lastItems.count - 1)
-                        keyboardFocusID = lastItems[targetSlot].id
-                        goToPage(lastPage)
-                        return
-                    }
-                }
-            case .right:
-                if column + 1 < navigationColumns, currentLocal + 1 < pageItems.count {
-                    keyboardFocusID = pageItems[currentLocal + 1].id
-                } else if currentPage + 1 < pageCount {
-                    let nextPage = currentPage + 1
-                    let nextItems = items(onPage: nextPage)
-                    if !nextItems.isEmpty {
-                        let targetSlot = min(row * navigationColumns, nextItems.count - 1)
-                        keyboardFocusID = nextItems[targetSlot].id
-                        goToPage(nextPage)
-                        return
-                    }
-                } else if loopPages && pageCount > 1 {
-                    let nextItems = items(onPage: 0)
-                    if !nextItems.isEmpty {
-                        let targetSlot = min(row * navigationColumns, nextItems.count - 1)
-                        keyboardFocusID = nextItems[targetSlot].id
-                        goToPage(0)
-                        return
-                    }
-                }
-            case .up:
-                if row > 0 {
-                    let target = currentLocal - navigationColumns
-                    if pageItems.indices.contains(target) {
-                        keyboardFocusID = pageItems[target].id
-                    }
-                }
-            case .down:
-                let target = currentLocal + navigationColumns
-                if pageItems.indices.contains(target) {
-                    keyboardFocusID = pageItems[target].id
-                }
-            }
-            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
-            return
-        }
-
-        let items = activeDisplayItems
-        guard !items.isEmpty else {
-            keyboardFocusID = nil
-            isKeyboardNavigationActive = false
-            return
-        }
-
-        // A page gesture can finish visually before the page-settle callback
-        // updates the focus item. Do not let an arrow key move that stale item
-        // on the previous page; switch the focus to the page now on screen
-        // first, and consume this key press.
-        let displayedPage = currentPage
-        let focusIsOnDisplayedPage = keyboardFocusID.flatMap { id in
-            items.firstIndex { $0.id == id }
-        }.map { $0 / pageCapacity == displayedPage } ?? false
-        if isKeyboardNavigationActive && !focusIsOnDisplayedPage {
-            let start = min(displayedPage * pageCapacity, items.count - 1)
-            keyboardFocusID = items[start].id
-            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
-            return
-        }
-
-        // The first arrow key reveals the current-page focus without moving it.
-        // Until then the implicit candidate remains invisible.
-        if !isKeyboardNavigationActive {
-            isKeyboardNavigationActive = true
-            let start = min(currentPage * pageCapacity, items.count - 1)
-            keyboardFocusID = items[start].id
-            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
-            return
-        }
-
-        // Always navigate from the page currently shown on screen. A page can
-        // be changed by a trackpad/mouse gesture while the old keyboard focus
-        // is still settling; using the focus item's page here would make the
-        // next arrow key operate on the page that is no longer visible.
-        let page = currentPage
-        let pageStart = page * pageCapacity
-        let fallback = min(pageStart, items.count - 1)
-        let current = keyboardFocusID.flatMap { id in
-            items.firstIndex { $0.id == id }
-        }.flatMap { index in
-            index / pageCapacity == page ? index : nil
-        } ?? fallback
-        let pageEnd = min(pageStart + pageCapacity, items.count)
-        let local = current - pageStart
-        let navigationColumns = if openedFolderID != nil {
-            min(GridLayoutPreset.current.columns, 7)
-        } else if GridLayoutPreset.current.isInfiniteCanvas {
-            infiniteCanvasNavigationColumns
+            local = keyboardFocusID.flatMap { id in pageItems.firstIndex { $0.id == id } } ?? 0
+            navigationColumns = GridMetrics.columns
         } else {
-            GridMetrics.columns
+            guard !allItems.isEmpty else {
+                keyboardFocusID = nil
+                isKeyboardNavigationActive = false
+                return
+            }
+            // A page gesture can finish visually before the page-settle callback
+            // updates the focus item. Switch focus to the displayed page first.
+            let displayedPage = currentPage
+            let pageStart = displayedPage * pageCapacity
+            let focusIndex = keyboardFocusID.flatMap { id in allItems.firstIndex { $0.id == id } }
+            let focusIsOnDisplayedPage = focusIndex.map { $0 / pageCapacity == displayedPage } ?? false
+            if !isKeyboardNavigationActive || !focusIsOnDisplayedPage {
+                isKeyboardNavigationActive = true
+                keyboardFocusID = allItems[min(pageStart, allItems.count - 1)].id
+                NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+                return
+            }
+            let pageEnd = min(pageStart + pageCapacity, allItems.count)
+            pageItems = Array(allItems[pageStart..<pageEnd])
+            local = (focusIndex ?? pageStart) - pageStart
+            navigationColumns = if openedFolderID != nil {
+                min(GridLayoutPreset.current.columns, 7)
+            } else if GridLayoutPreset.current.isInfiniteCanvas {
+                infiniteCanvasNavigationColumns
+            } else {
+                GridMetrics.columns
+            }
         }
+
         let row = local / navigationColumns
         let column = local % navigationColumns
-        var destination = current
+        var targetPageIndex = currentPage
+        var targetID: String?
+
+        func pageSlice(_ page: Int) -> ArraySlice<LaunchpadItem> {
+            if isCustom {
+                return items(onPage: page)[...]
+            }
+            let start = page * pageCapacity
+            guard start < allItems.count else { return [] }
+            return allItems[start..<min(start + pageCapacity, allItems.count)]
+        }
 
         switch direction {
         case .left:
             if column > 0 {
-                destination = current - 1
-            } else if page > 0 {
-                let previousStart = (page - 1) * pageCapacity
-                let previousEnd = min(previousStart + pageCapacity, items.count)
-                destination = min(previousStart + row * navigationColumns + navigationColumns - 1,
-                                  previousEnd - 1)
-            } else if loopPages && pageCount > 1 {
-                let lastPage = pageCount - 1
-                let lastStart = lastPage * pageCapacity
-                let lastEnd = min(lastStart + pageCapacity, items.count)
-                destination = min(lastStart + row * navigationColumns + navigationColumns - 1,
-                                  lastEnd - 1)
+                targetID = pageItems[local - 1].id
+            } else if currentPage > 0 || (loopPages && pageCount > 1) {
+                let destPage = currentPage > 0 ? currentPage - 1 : pageCount - 1
+                let destItems = pageSlice(destPage)
+                if !destItems.isEmpty {
+                    let slot = min(row * navigationColumns + navigationColumns - 1, destItems.count - 1)
+                    targetID = destItems[destItems.startIndex + slot].id
+                    targetPageIndex = destPage
+                }
             }
         case .right:
-            if column + 1 < navigationColumns, current + 1 < pageEnd {
-                destination = current + 1
-            } else if page + 1 < pageCount {
-                let nextStart = (page + 1) * pageCapacity
-                destination = min(nextStart + row * navigationColumns, items.count - 1)
-            } else if loopPages && pageCount > 1 {
-                let nextStart = 0
-                destination = min(nextStart + row * navigationColumns, items.count - 1)
+            if column + 1 < navigationColumns, local + 1 < pageItems.count {
+                targetID = pageItems[local + 1].id
+            } else if currentPage + 1 < pageCount || (loopPages && pageCount > 1) {
+                let destPage = currentPage + 1 < pageCount ? currentPage + 1 : 0
+                let destItems = pageSlice(destPage)
+                if !destItems.isEmpty {
+                    let slot = min(row * navigationColumns, destItems.count - 1)
+                    targetID = destItems[destItems.startIndex + slot].id
+                    targetPageIndex = destPage
+                }
             }
-        case .up:
-            if row > 0 {
-                destination = current - navigationColumns
+        case .up where row > 0:
+            let target = local - navigationColumns
+            if pageItems.indices.contains(target) {
+                targetID = pageItems[target].id
             }
         case .down:
-            if current + navigationColumns < pageEnd {
-                destination = current + navigationColumns
+            let target = local + navigationColumns
+            if pageItems.indices.contains(target) {
+                targetID = pageItems[target].id
             }
+        default:
+            break
         }
 
-        keyboardFocusID = items[destination].id
-        let destinationPage = destination / pageCapacity
-        if destinationPage != currentPage {
-            goToPage(destinationPage)
+        if let targetID {
+            keyboardFocusID = targetID
+        }
+        if targetPageIndex != currentPage {
+            goToPage(targetPageIndex)
         } else {
             NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
         }
@@ -1796,6 +1651,11 @@ final class AppStore: ObservableObject {
 
     /// Begin a click-drag page pan on empty background.
     func beginPagePan() {
+        beginPageGesture(isScroll: false)
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    private func beginPageGesture(isScroll: Bool) {
         isKeyboardNavigationActive = false
         ignoreScrollMomentum = false
         isPageGestureActive = true
@@ -1805,8 +1665,12 @@ final class AppStore: ObservableObject {
         scrollAxis = .undecided
         scrollAxisAccumX = 0
         scrollAxisAccumY = 0
-        pagePanOrigin = pageOffset
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        if isScroll {
+            lastDiscreteWheelAcceptedAt = -.infinity
+            pageScrollOrigin = pageOffset
+        } else {
+            pagePanOrigin = pageOffset
+        }
     }
 
     /// Map a 1:1 pointer translation onto the page (same rubber-band as scroll).
@@ -1895,16 +1759,7 @@ final class AppStore: ObservableObject {
         }
 
         if began {
-            lastDiscreteWheelAcceptedAt = -.infinity
-            ignoreScrollMomentum = false
-            isPageGestureActive = true
-            scrollAccumulated = 0
-            pageVelocity = 0
-            pageScrollOrigin = pageOffset
-            scrollAxis = .undecided
-            scrollAxisAccumX = 0
-            scrollAxisAccumY = 0
-            lastScrollTime = CACurrentMediaTime()
+            beginPageGesture(isScroll: true)
         }
 
         // Finger-up already snapped. AppKit still sends a decaying momentum
@@ -1958,15 +1813,7 @@ final class AppStore: ObservableObject {
             }
         }
 
-        // Snap as soon as the finger lifts. Waiting for momentum parks the
-        // grid between pages, then the inertia burst flips through them.
-        if ended && !inMomentum {
-            ignoreScrollMomentum = true
-            settlePage(withVelocity: pageVelocity)
-            return
-        }
-
-        if momentumEnded {
+        if ended && !inMomentum || momentumEnded {
             ignoreScrollMomentum = true
             settlePage(withVelocity: pageVelocity)
         }
@@ -1993,8 +1840,7 @@ final class AppStore: ObservableObject {
     func settlePage(withVelocity velocity: Double = 0) {
         let minPage = 0.0
         let maxPage = Double(max(pageCount - 1, 0))
-        var page = pageOffset
-
+        var page: Double
         // Flick threshold ≈ 0.85 pages/sec.
         if velocity > LaunchpadPageSnap.trackpadFlickThreshold {
             page = floor(pageOffset + 0.08) + 1
@@ -2004,14 +1850,16 @@ final class AppStore: ObservableObject {
             page = pageOffset.rounded()
         }
 
-        if loopPages && pageCount > 1 {
-            let flickedForward = velocity > LaunchpadPageSnap.trackpadFlickThreshold && scrollAccumulated >= -0.02
-            let flickedBack = velocity < -LaunchpadPageSnap.trackpadFlickThreshold && scrollAccumulated <= 0.02
-            if pageScrollOrigin >= maxPage && (scrollAccumulated > LaunchpadPageSnap.trackpadCommitThreshold || flickedForward) {
-                page = 0
-            } else if pageScrollOrigin <= 0 && (scrollAccumulated < -LaunchpadPageSnap.trackpadCommitThreshold || flickedBack) {
-                page = maxPage
-            } else if page > maxPage {
+        if let wrapped = wrappedLoopPageIfNeeded(
+            origin: pageScrollOrigin,
+            delta: scrollAccumulated,
+            velocity: velocity,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        ) {
+            page = wrapped
+        } else if loopPages && pageCount > 1 {
+            if page > maxPage {
                 page = 0
             } else if page < minPage {
                 page = maxPage
@@ -2025,19 +1873,15 @@ final class AppStore: ObservableObject {
 
     /// Mouse empty-area pan: lower commit / flick thresholds than trackpad.
     private func settleMousePagePan(withVelocity velocity: Double) {
-        let maxPage = Double(max(pageCount - 1, 0))
-        let delta = pageOffset - pagePanOrigin
-        let flickedForward = velocity > LaunchpadPageSnap.mouseFlickThreshold && delta >= -0.02
-        let flickedBack = velocity < -LaunchpadPageSnap.mouseFlickThreshold && delta <= 0.02
-
-        if loopPages && pageCount > 1 {
-            if pagePanOrigin >= maxPage && (delta > LaunchpadPageSnap.mouseCommitThreshold || flickedForward) {
-                applySettledPage(0)
-                return
-            } else if pagePanOrigin <= 0 && (delta < -LaunchpadPageSnap.mouseCommitThreshold || flickedBack) {
-                applySettledPage(maxPage)
-                return
-            }
+        if let wrapped = wrappedLoopPageIfNeeded(
+            origin: pagePanOrigin,
+            delta: pageOffset - pagePanOrigin,
+            velocity: velocity,
+            flickThreshold: LaunchpadPageSnap.mouseFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.mouseCommitThreshold
+        ) {
+            applySettledPage(wrapped)
+            return
         }
 
         applySettledPage(
@@ -2050,6 +1894,26 @@ final class AppStore: ObservableObject {
                 commitThreshold: LaunchpadPageSnap.mouseCommitThreshold
             )
         )
+    }
+
+    private func wrappedLoopPageIfNeeded(
+        origin: Double,
+        delta: Double,
+        velocity: Double,
+        flickThreshold: Double,
+        commitThreshold: Double
+    ) -> Double? {
+        guard loopPages && pageCount > 1 else { return nil }
+        let maxPage = Double(max(pageCount - 1, 0))
+        let flickedForward = velocity > flickThreshold && delta >= -0.02
+        let flickedBack = velocity < -flickThreshold && delta <= 0.02
+        if origin >= maxPage && (delta > commitThreshold || flickedForward) {
+            return 0
+        }
+        if origin <= 0 && (delta < -commitThreshold || flickedBack) {
+            return maxPage
+        }
+        return nil
     }
 
     private func applySettledPage(_ page: Double) {
@@ -2175,35 +2039,29 @@ final class AppStore: ObservableObject {
 
     /// Current view query: returns (page, slot) in the currently active view (search, infinite canvas, folder, or root).
     func gridPosition(for itemID: String) -> (page: Int, slot: Int)? {
-        if isSearching {
+        if isSearching || openedFolderID != nil {
             let items = activeDisplayItems
             guard let index = items.firstIndex(where: { $0.id == itemID }) else { return nil }
             return (page: index / pageCapacity, slot: index % pageCapacity)
         }
-        if GridLayoutPreset.current.isInfiniteCanvas && openedFolderID == nil {
+        if GridLayoutPreset.current.isInfiniteCanvas {
             let items = activeDisplayItems
             guard let index = items.firstIndex(where: { $0.id == itemID }) else { return nil }
             return (page: 0, slot: index)
-        }
-        if openedFolderID != nil {
-            let items = activeDisplayItems
-            guard let index = items.firstIndex(where: { $0.id == itemID }) else { return nil }
-            return (page: index / pageCapacity, slot: index % pageCapacity)
         }
         return rootGridPosition(for: itemID)
     }
 
     /// Current view query: returns the visual slot index in the currently active view.
     func gridSlotIndex(for itemID: String) -> Int? {
+        guard let pos = gridPosition(for: itemID) else { return nil }
         if isSearching || openedFolderID != nil {
-            guard let pos = gridPosition(for: itemID) else { return nil }
             return pos.page * pageCapacity + pos.slot
         }
-        if GridLayoutPreset.current.isInfiniteCanvas && openedFolderID == nil {
-            guard let pos = gridPosition(for: itemID) else { return nil }
+        if GridLayoutPreset.current.isInfiniteCanvas {
             return pos.slot
         }
-        return rootGridSlotIndex(for: itemID)
+        return pos.page * rootPageCapacity + pos.slot
     }
 
     func item(atPage page: Int, slot: Int) -> LaunchpadItem? {
@@ -2262,15 +2120,7 @@ final class AppStore: ObservableObject {
         customPages[sourcePage].itemIDs.remove(at: sourceSlot)
         let insertionIndex = min(clampedTargetSlot, customPages[targetPage].itemIDs.count)
         customPages[targetPage].itemIDs.insert(id, at: insertionIndex)
-
-        LaunchpadCustomPageReconciler.cascadeOverflow(
-            pages: &customPages,
-            startingAt: targetPage,
-            capacity: rootPageCapacity
-        )
-        itemOrderIDs = customPages.flatMap(\.itemIDs)
-        rebuildLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        cascadeCustomPageOverflow(startingAt: targetPage)
     }
 
     func previewMoveItems(_ selectedIDs: [String], toPage targetPage: Int, targetSlot: Int) {
@@ -2289,15 +2139,27 @@ final class AppStore: ObservableObject {
 
         let insertionIndex = min(max(0, targetSlot), customPages[targetPage].itemIDs.count)
         customPages[targetPage].itemIDs.insert(contentsOf: orderedSelected, at: insertionIndex)
+        cascadeCustomPageOverflow(startingAt: targetPage)
+    }
 
+    private func cascadeCustomPageOverflow(startingAt page: Int) {
         LaunchpadCustomPageReconciler.cascadeOverflow(
             pages: &customPages,
-            startingAt: targetPage,
+            startingAt: page,
             capacity: rootPageCapacity
         )
         itemOrderIDs = customPages.flatMap(\.itemIDs)
         rebuildLaunchpadItems()
         NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    private func reconcileCustomPages(with rootOrder: [String]) {
+        customPages = LaunchpadCustomPageReconciler.reconcile(
+            pages: customPages,
+            rootItemIDs: rootOrder,
+            capacity: rootPageCapacity(itemCount: rootOrder.count)
+        )
+        itemOrderIDs = customPages.flatMap(\.itemIDs)
     }
 
     @discardableResult
@@ -2427,10 +2289,7 @@ final class AppStore: ObservableObject {
         guard let targetIndex = folders.firstIndex(where: { $0.id == targetID }) else { return }
         folders[targetIndex].appIDs.append(contentsOf: moving)
         if let openedFolderID, emptied.contains(openedFolderID) { leaveOpenedFolder() }
-        persistFolders()
-        persistItemOrder()
-        reconcileLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        commitFolderAndOrderChange()
     }
 
     @discardableResult
@@ -2448,10 +2307,7 @@ final class AppStore: ObservableObject {
         folders.append(folder)
         itemOrderIDs = launchpadItems.map(\.id).filter { !selected.contains($0) }
         itemOrderIDs.insert(folder.id, at: min(firstIndex, itemOrderIDs.count))
-        persistFolders()
-        persistItemOrder()
-        reconcileLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        commitFolderAndOrderChange()
         return folder
     }
 
@@ -2464,9 +2320,7 @@ final class AppStore: ObservableObject {
 
         let appID = folders[folderIndex].appIDs.remove(at: source)
         folders[folderIndex].appIDs.insert(appID, at: destination)
-        persistFolders()
-        reconcileLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        commitFolderAndOrderChange(persistOrder: false)
     }
 
     /// Merge the source folder into the target. The target remains the owning
@@ -2485,10 +2339,7 @@ final class AppStore: ObservableObject {
         folders.removeAll { $0.id == sourceID }
         itemOrderIDs.removeAll { $0 == sourceID }
         if openedFolderID == sourceID { leaveOpenedFolder() }
-        persistFolders()
-        persistItemOrder()
-        reconcileLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        commitFolderAndOrderChange()
         return true
     }
 
@@ -2505,10 +2356,7 @@ final class AppStore: ObservableObject {
         itemOrderIDs.removeAll { $0 == folderID || members.contains($0) }
         itemOrderIDs.insert(contentsOf: members, at: min(rootIndex, itemOrderIDs.endIndex))
         if openedFolderID == folderID { leaveOpenedFolder() }
-        persistFolders()
-        persistItemOrder()
-        reconcileLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        commitFolderAndOrderChange()
         return members
     }
 
@@ -2539,42 +2387,14 @@ final class AppStore: ObservableObject {
         if let openedFolderID, emptyFolderIDs.contains(openedFolderID) {
             leaveOpenedFolder()
         }
-        persistFolders()
-        persistItemOrder()
-        reconcileLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        commitFolderAndOrderChange()
         return true
     }
 
     /// Remove an app to the root, immediately after its former folder.
     @discardableResult
     func removeAppFromFolder(appID: String, folderID: String) -> Bool {
-        guard allowsUserLayoutEditing,
-              let folderIndex = folders.firstIndex(where: { $0.id == folderID }),
-              folders[folderIndex].appIDs.contains(appID) else { return false }
-
-        let rootFolderIndex = itemOrderIDs.firstIndex(of: folderID)
-            ?? launchpadItems.firstIndex(where: { $0.id == folderID })
-            ?? itemOrderIDs.endIndex
-        folders[folderIndex].appIDs.removeAll { $0 == appID }
-        itemOrderIDs.removeAll { $0 == appID }
-
-        if folders[folderIndex].appIDs.isEmpty {
-            folders.remove(at: folderIndex)
-            itemOrderIDs.removeAll { $0 == folderID }
-            itemOrderIDs.insert(appID, at: min(rootFolderIndex, itemOrderIDs.endIndex))
-            if openedFolderID == folderID { leaveOpenedFolder() }
-        } else {
-            let currentFolderOrder = itemOrderIDs.firstIndex(of: folderID)
-                ?? min(rootFolderIndex, itemOrderIDs.endIndex)
-            itemOrderIDs.insert(appID, at: min(currentFolderOrder + 1, itemOrderIDs.endIndex))
-        }
-
-        persistFolders()
-        persistItemOrder()
-        reconcileLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
-        return true
+        removeAppsFromFolder([appID], folderID: folderID)
     }
 
     /// Place selected members beside their folder on the root grid, preserving
@@ -2604,10 +2424,7 @@ final class AppStore: ObservableObject {
             itemOrderIDs.insert(contentsOf: removed, at: min(currentFolderIndex + 1, itemOrderIDs.endIndex))
         }
 
-        persistFolders()
-        persistItemOrder()
-        reconcileLaunchpadItems()
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        commitFolderAndOrderChange()
         return true
     }
 
@@ -2631,11 +2448,17 @@ final class AppStore: ObservableObject {
         let insertionIndex = targetIndex - ((draggedIndex ?? targetIndex) < targetIndex ? 1 : 0)
         itemOrderIDs.removeAll { $0 == draggedAppID || $0 == targetAppID }
         itemOrderIDs.insert(folder.id, at: min(max(insertionIndex, 0), itemOrderIDs.endIndex))
+        commitFolderAndOrderChange()
+        return folder
+    }
+
+    private func commitFolderAndOrderChange(persistOrder: Bool = true) {
         persistFolders()
-        persistItemOrder()
+        if persistOrder {
+            persistItemOrder()
+        }
         reconcileLaunchpadItems()
         NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
-        return folder
     }
 
     /// Move a top-level app into an existing folder. Nested folders are not
@@ -2644,20 +2467,6 @@ final class AppStore: ObservableObject {
         guard !isSearching,
               launchpadItems.contains(where: { $0.id == appID && isApp($0) }) else { return }
         _ = moveAppToFolder(appID: appID, folderID: folderID)
-    }
-
-    func moveApp(from source: Int, to destination: Int) {
-        guard !isSearching,
-              filteredApps.indices.contains(source), filteredApps.indices.contains(destination),
-              source != destination,
-              let sourceIndex = apps.firstIndex(of: filteredApps[source]),
-              let destinationIndex = apps.firstIndex(of: filteredApps[destination]) else {
-            return
-        }
-        let item = apps.remove(at: sourceIndex)
-        apps.insert(item, at: min(destinationIndex, apps.endIndex))
-        refreshFilteredApps(resetPage: false)
-        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
     }
 
     // MARK: Presentation
@@ -2774,17 +2583,27 @@ final class AppStore: ObservableObject {
         hiddenAppIDs = Set(layout.hiddenIDs)
         folders = (try? LaunchpadPreferenceStore.decodeFolders(layout.foldersData)) ?? []
         paginationType = layout.paginationType
-        if let pagesData = layout.pagesData,
+        customPages = decodeCustomPages(
+            from: layout.pagesData,
+            paginationType: paginationType,
+            order: itemOrderIDs
+        )
+    }
+
+    private func decodeCustomPages(
+        from pagesData: Data?,
+        paginationType: LaunchpadLayoutPaginationType,
+        order: [String]
+    ) -> [LaunchpadCustomPage] {
+        if let pagesData,
            let decoded = try? LaunchpadPreferenceStore.decodePages(pagesData) {
-            customPages = decoded
-        } else if paginationType == .customPages {
-            customPages = LaunchpadCustomPageReconciler.chunkItems(
-                itemOrderIDs,
-                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
-            )
-        } else {
-            customPages = []
+            return decoded
         }
+        guard paginationType == .customPages else { return [] }
+        return LaunchpadCustomPageReconciler.chunkItems(
+            order,
+            capacity: rootPageCapacity(itemCount: order.count)
+        )
     }
 
     private func writeLayoutBackupFailOpen() {
@@ -2817,12 +2636,7 @@ final class AppStore: ObservableObject {
         )
         folders = result.folders
         if paginationType == .customPages {
-            customPages = LaunchpadCustomPageReconciler.reconcile(
-                pages: customPages,
-                rootItemIDs: result.order,
-                capacity: rootPageCapacity(itemCount: result.order.count)
-            )
-            itemOrderIDs = customPages.flatMap(\.itemIDs)
+            reconcileCustomPages(with: result.order)
         } else {
             itemOrderIDs = result.order
         }

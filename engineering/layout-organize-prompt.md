@@ -56,7 +56,7 @@ test -x /Applications/QLaunch.app/Contents/MacOS/QLaunchpad && echo ok
 | `catalog` | 本机扫到的全部应用（含已隐藏）。用这里的 `id` / `name` 对照，**主键是 `id`，不是 `name`** |
 | `items` | 根网格，从左到右、从上到下、跨页连续 |
 | `hidden` | 隐藏的应用 id。导出**总是带这个键**（空也是 `[]`） |
-| `grid.pageCapacity` | 一页几个图标。连续分页的第一页取前 `pageCapacity` 项。自定义分页按 `pages[].itemIDs` 排列 |
+| `grid.pageCapacity` | 每页最多几个图标。连续分页按容量分组，自定义分页的分界看 `pages` |
 
 `catalog[]` 每条有 `id`、`bundleIdentifier`、`name`、可选 `path`。
 
@@ -115,17 +115,17 @@ test -x /Applications/QLaunch.app/Contents/MacOS/QLaunchpad && echo ok
 
 ## 4. 如何排序
 
-根顺序就是 `items` 数组顺序：先第一页从左到右、从上到下，再第二页，以此类推。
+CLI 导入按 `items` 数组顺序排列根网格。每页从左到右、从上到下。
 
-```
-第 N 页（从 1 起）= items[(N-1)*pageCapacity ..< N*pageCapacity]
-```
+连续分页时，第 N 页（从 1 起）取 `items[(N-1)*pageCapacity ..< N*pageCapacity]`，最后一页取剩余项。自定义分页时，`pages` 保留页 ID 和页顺序。每页根据 `itemIDs` 中首次出现且仍在根 `items` 的 ID 数量划分，依次取 `items` 中的下一段。其余根项排在这些分段后，`--merge` 的额外应用最后追加。显式空页会保留。
+
+只调整根顺序时可以保留 `pages`。要指定每一页有哪些根项，编辑 `pages[].itemIDs`，并将 `items` 同步成跨页的顺序。
 
 `pageCapacity` 看导出的 `grid.pageCapacity`（常见 8 / 20 / 24 / 35），不要写死。
 
 常见排法：
 
-- 「常用放第一页」：把这些应用的 `{ "type": "app", "id": "…" }` 放到 `items` 最前面，不超过 `pageCapacity` 个根项（文件夹也占一格）。
+- 「常用放第一页」：把这些应用移到 `items` 最前面。连续分页时，第一页最多放 `pageCapacity` 个根项（文件夹也占一格）。自定义分页时，同步更新第一页和后续页的 `itemIDs`。
 - 「按名字」：只对用户点名的那一段排序。用 `catalog` 里对应 `id` 的 `name` 做 `localized` 风格比较；写回时仍然写 `id`，不要把 `name` 写进 `items`。
 - 「这类应用靠后」：整块挪到 `items` 末尾，或放进一个文件夹。
 
@@ -202,6 +202,7 @@ test -x /Applications/QLaunch.app/Contents/MacOS/QLaunchpad && echo ok
 3. 读 JSON。用 `catalog` 把用户说的名字（Safari、Xcode…）映射成 `id`。catalog 里没有的名字：告诉用户找不到，不要编 id。
 4. 只改 `$HOME/Library/Application Support/QLaunch/qlaunch-layout.json`：
    - 可以改 `items`、`hidden`
+   - 改页界时同步更新 `pages`。只排序时可以沿用导出的 `pages`
    - 不要改 `kind`、`schemaVersion`
    - `catalog` 原样保留
    - 新文件夹可省略 `id`；已有文件夹保留 `id`

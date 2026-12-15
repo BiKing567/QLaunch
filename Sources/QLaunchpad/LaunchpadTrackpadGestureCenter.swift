@@ -269,8 +269,6 @@ final class LaunchpadTrackpadGestureCenter: @unchecked Sendable {
     private var isListening = false
     private var sessionGeneration: UInt = 0
 
-    var isAvailable: Bool { Self.functions != nil }
-
     private static let touchStride = 96
     private static let aspect = 1.6
     private static let sessionGap = 0.35
@@ -385,18 +383,7 @@ final class LaunchpadTrackpadGestureCenter: @unchecked Sendable {
                 tracking.lastTime = timestamp
                 return sessionGeneration
             }
-            if !eventsToDeliver.isEmpty {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    let shouldDeliver = self.lock.withLock {
-                        self.isListening && self.sessionGeneration == gen
-                    }
-                    guard shouldDeliver else { return }
-                    for event in eventsToDeliver {
-                        self.onInteractiveEvent?(event)
-                    }
-                }
-            }
+            deliverInteractiveEvents(eventsToDeliver, generation: gen)
             return
         }
 
@@ -430,18 +417,7 @@ final class LaunchpadTrackpadGestureCenter: @unchecked Sendable {
                 tracking.lastTime = timestamp
                 return sessionGeneration
             }
-            if !eventsToDeliver.isEmpty {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    let shouldDeliver = self.lock.withLock {
-                        self.isListening && self.sessionGeneration == gen
-                    }
-                    guard shouldDeliver else { return }
-                    for event in eventsToDeliver {
-                        self.onInteractiveEvent?(event)
-                    }
-                }
-            }
+            deliverInteractiveEvents(eventsToDeliver, generation: gen)
             return
         }
 
@@ -570,32 +546,41 @@ final class LaunchpadTrackpadGestureCenter: @unchecked Sendable {
             return sessionGeneration
         }
 
-        if !eventsToDeliver.isEmpty {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                let shouldDeliver = self.lock.withLock {
-                    self.isListening && self.sessionGeneration == gen
-                }
-                guard shouldDeliver else { return }
-                for event in eventsToDeliver {
-                    self.onInteractiveEvent?(event)
+        deliverInteractiveEvents(eventsToDeliver, generation: gen)
+
+        if let actionToTrigger {
+            deliverIfCurrentSession(generation: gen) { center in
+                switch actionToTrigger {
+                case .pinchIn:
+                    center.onPinchIn?()
+                case .pinchOut:
+                    center.onPinchOut?()
                 }
             }
         }
+    }
 
-        if let actionToTrigger {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                let shouldDeliver = self.lock.withLock {
-                    self.isListening && self.sessionGeneration == gen
-                }
-                guard shouldDeliver else { return }
-                switch actionToTrigger {
-                case .pinchIn:
-                    self.onPinchIn?()
-                case .pinchOut:
-                    self.onPinchOut?()
-                }
+    private func deliverInteractiveEvents(_ events: [InteractivePinchEvent], generation: UInt) {
+        guard !events.isEmpty else { return }
+        deliverIfCurrentSession(generation: generation) { center in
+            for event in events {
+                center.onInteractiveEvent?(event)
+            }
+        }
+    }
+
+    private func deliverIfCurrentSession(
+        generation: UInt,
+        _ body: @escaping @MainActor (LaunchpadTrackpadGestureCenter) -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let shouldDeliver = self.lock.withLock {
+                self.isListening && self.sessionGeneration == generation
+            }
+            guard shouldDeliver else { return }
+            MainActor.assumeIsolated {
+                body(self)
             }
         }
     }

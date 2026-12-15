@@ -42,16 +42,14 @@ final class QLaunchpadSelfIconManager: ObservableObject {
     @Published private(set) var currentPreset: AppIconPreset = .default
     @Published private(set) var hasCustomIcon: Bool = false
 
-    private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-
     private var customIconCache: NSImage?
-    private var presetImageCache: [AppIconPreset: NSImage] = [:]
-    private var systemDynamicImage: NSImage?
-    private var systemLightImage: NSImage?
-    private var systemDarkImage: NSImage?
-    private var rocketDynamicImage: NSImage?
-    private var rocketLightImage: NSImage?
-    private var rocketDarkImage: NSImage?
+    private var adaptiveIconCache: [AppIconPreset: AdaptiveIconSet] = [:]
+
+    private struct AdaptiveIconSet {
+        let light: NSImage?
+        let dark: NSImage?
+        let dynamic: NSImage
+    }
 
     private init() {
         let savedRaw = UserDefaults.standard.string(forKey: QLaunchpadPreferences.selfAppIconPresetKey) ?? AppIconPreset.default.rawValue
@@ -106,11 +104,6 @@ final class QLaunchpadSelfIconManager: ObservableObject {
         return dir.appendingPathComponent("self_app_icon.png")
     }
 
-    /// The active display icon for QLaunchpad (for About view, Settings, etc.)
-    var currentAppIcon: NSImage {
-        image(for: currentPreset, isDark: isSystemDarkMode) ?? defaultAppIcon
-    }
-
     /// The default application icon
     var defaultAppIcon: NSImage {
         if let bundle = QLaunchpadResources.bundle,
@@ -123,96 +116,50 @@ final class QLaunchpadSelfIconManager: ObservableObject {
 
     /// Returns the system-style launcher icon, adapting automatically to light/dark appearance
     func systemIcon(isDark: Bool? = nil) -> NSImage {
-        loadSystemIconsIfNeeded()
-        let dark = isDark ?? isSystemDarkMode
-        if dark, let darkImg = systemDarkImage {
-            return darkImg
-        }
-        if !dark, let lightImg = systemLightImage {
-            return lightImg
-        }
-        return systemDynamicImage ?? defaultAppIcon
-    }
-
-    private func loadSystemIconsIfNeeded() {
-        if systemDynamicImage != nil { return }
-        guard let bundle = QLaunchpadResources.bundle else { return }
-
-        let lightURL = bundle.url(forResource: "AppIcon-System-Light", withExtension: "png")
-            ?? bundle.url(forResource: "AppIcon-System", withExtension: "png")
-        let darkURL = bundle.url(forResource: "AppIcon-System-Dark", withExtension: "png")
-            ?? bundle.url(forResource: "AppIcon-System", withExtension: "png")
-
-        if let lightURL, let img = NSImage(contentsOf: lightURL) {
-            systemLightImage = img
-        }
-        if let darkURL, let img = NSImage(contentsOf: darkURL) {
-            systemDarkImage = img
-        }
-
-        let light = systemLightImage
-        let dark = systemDarkImage
-
-        let dynamic = NSImage(size: NSSize(width: 1024, height: 1024), flipped: false) { [weak self] rect in
-            let appearance = NSAppearance.currentDrawing()
-            let isDark: Bool
-            if let match = appearance.bestMatch(from: [.darkAqua, .aqua]) {
-                isDark = (match == .darkAqua)
-            } else {
-                isDark = self?.isSystemDarkMode ?? false
-            }
-            let target = isDark ? (dark ?? light) : (light ?? dark)
-            target?.draw(in: rect)
-            return true
-        }
-        systemDynamicImage = dynamic
+        adaptiveIcon(for: .system, resourceBase: "AppIcon-System", isDark: isDark)
     }
 
     /// Returns the classic Launchpad launcher icon, adapting automatically to light/dark appearance
     func rocketIcon(isDark: Bool? = nil) -> NSImage {
-        loadRocketIconsIfNeeded()
-        let dark = isDark ?? isSystemDarkMode
-        if dark, let darkImg = rocketDarkImage {
-            return darkImg
-        }
-        if !dark, let lightImg = rocketLightImage {
-            return lightImg
-        }
-        return rocketDynamicImage ?? defaultAppIcon
+        adaptiveIcon(for: .rocket, resourceBase: "AppIcon-Rocket", isDark: isDark)
     }
 
-    private func loadRocketIconsIfNeeded() {
-        if rocketDynamicImage != nil { return }
-        guard let bundle = QLaunchpadResources.bundle else { return }
-
-        let lightURL = bundle.url(forResource: "AppIcon-Rocket-Light", withExtension: "png")
-            ?? bundle.url(forResource: "AppIcon-Rocket", withExtension: "png")
-        let darkURL = bundle.url(forResource: "AppIcon-Rocket-Dark", withExtension: "png")
-            ?? bundle.url(forResource: "AppIcon-Rocket", withExtension: "png")
-
-        if let lightURL, let img = NSImage(contentsOf: lightURL) {
-            rocketLightImage = img
-        }
-        if let darkURL, let img = NSImage(contentsOf: darkURL) {
-            rocketDarkImage = img
-        }
-
-        let light = rocketLightImage
-        let dark = rocketDarkImage
-
-        let dynamic = NSImage(size: NSSize(width: 1024, height: 1024), flipped: false) { [weak self] rect in
-            let appearance = NSAppearance.currentDrawing()
-            let isDark: Bool
-            if let match = appearance.bestMatch(from: [.darkAqua, .aqua]) {
-                isDark = (match == .darkAqua)
-            } else {
-                isDark = self?.isSystemDarkMode ?? false
+    private func adaptiveIcon(for preset: AppIconPreset, resourceBase: String, isDark: Bool?) -> NSImage {
+        let iconSet: AdaptiveIconSet
+        if let cached = adaptiveIconCache[preset] {
+            iconSet = cached
+        } else {
+            guard let bundle = QLaunchpadResources.bundle else { return defaultAppIcon }
+            let lightURL = bundle.url(forResource: "\(resourceBase)-Light", withExtension: "png")
+                ?? bundle.url(forResource: resourceBase, withExtension: "png")
+            let darkURL = bundle.url(forResource: "\(resourceBase)-Dark", withExtension: "png")
+                ?? bundle.url(forResource: resourceBase, withExtension: "png")
+            let light = lightURL.flatMap { NSImage(contentsOf: $0) }
+            let dark = darkURL.flatMap { NSImage(contentsOf: $0) }
+            let dynamic = NSImage(size: NSSize(width: 1024, height: 1024), flipped: false) { [weak self] rect in
+                let appearance = NSAppearance.currentDrawing()
+                let resolvedDark: Bool
+                if let match = appearance.bestMatch(from: [.darkAqua, .aqua]) {
+                    resolvedDark = (match == .darkAqua)
+                } else {
+                    resolvedDark = self?.isSystemDarkMode ?? false
+                }
+                let target = resolvedDark ? (dark ?? light) : (light ?? dark)
+                target?.draw(in: rect)
+                return true
             }
-            let target = isDark ? (dark ?? light) : (light ?? dark)
-            target?.draw(in: rect)
-            return true
+            iconSet = AdaptiveIconSet(light: light, dark: dark, dynamic: dynamic)
+            adaptiveIconCache[preset] = iconSet
         }
-        rocketDynamicImage = dynamic
+
+        let dark = isDark ?? isSystemDarkMode
+        if dark, let darkImg = iconSet.dark {
+            return darkImg
+        }
+        if !dark, let lightImg = iconSet.light {
+            return lightImg
+        }
+        return iconSet.dynamic
     }
 
     /// Retrieves the image for a specific preset, optionally specifying the appearance mode
@@ -317,24 +264,10 @@ final class QLaunchpadSelfIconManager: ObservableObject {
             } else {
                 NSApp.applicationIconImage = defaultAppIcon
             }
-        } else if preset == .system {
-            let img = systemIcon(isDark: isSystemDarkMode)
+        } else if let img = image(for: preset) {
             NSApp.applicationIconImage = img
             if isPackagedApp {
                 NSWorkspace.shared.setIcon(img, forFile: bundlePath, options: [])
-            }
-        } else if preset == .rocket {
-            let img = rocketIcon(isDark: isSystemDarkMode)
-            NSApp.applicationIconImage = img
-            if isPackagedApp {
-                NSWorkspace.shared.setIcon(img, forFile: bundlePath, options: [])
-            }
-        } else {
-            if let img = image(for: preset) {
-                NSApp.applicationIconImage = img
-                if isPackagedApp {
-                    NSWorkspace.shared.setIcon(img, forFile: bundlePath, options: [])
-                }
             }
         }
     }
@@ -351,7 +284,7 @@ final class QLaunchpadSelfIconManager: ObservableObject {
             height: pxH,
             bitsPerComponent: 8,
             bytesPerRow: pxW * 4,
-            space: Self.displayP3,
+            space: IconPixelHelpers.displayP3,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
 

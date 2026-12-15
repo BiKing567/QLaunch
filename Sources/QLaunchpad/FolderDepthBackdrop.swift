@@ -123,6 +123,16 @@ private final class BackdropBlurWorker: @unchecked Sendable {
         return pipeline
     }
 
+    private func blurKernel(device: MTLDevice, sigma: Float) -> MPSImageGaussianBlur {
+        let key = Int((sigma * 10).rounded())
+        if let cached = blurKernels[key] {
+            return cached
+        }
+        let blur = MPSImageGaussianBlur(device: device, sigma: sigma)
+        blurKernels[key] = blur
+        return blur
+    }
+
     func prewarmKernels(
         device: MTLDevice,
         commandQueue: MTLCommandQueue? = nil,
@@ -157,14 +167,7 @@ private final class BackdropBlurWorker: @unchecked Sendable {
             for step in 1...10 {
                 let p = Float(step) / 10.0
                 let sigma = blurRadius * Float(scale) * p
-                let key = Int((sigma * 10).rounded())
-                let blur: MPSImageGaussianBlur
-                if let cached = self.blurKernels[key] {
-                    blur = cached
-                } else {
-                    blur = MPSImageGaussianBlur(device: device, sigma: sigma)
-                    self.blurKernels[key] = blur
-                }
+                let blur = self.blurKernel(device: device, sigma: sigma)
                 if let dummySrc, let dummyDst, let cb {
                     blur.encode(commandBuffer: cb, sourceTexture: dummySrc, destinationTexture: dummyDst)
                 }
@@ -258,14 +261,7 @@ private final class BackdropBlurWorker: @unchecked Sendable {
                 blit.endEncoding()
             }
         } else {
-            let key = Int((sigma * 10).rounded())
-            let blur: MPSImageGaussianBlur
-            if let cached = blurKernels[key] {
-                blur = cached
-            } else {
-                blur = MPSImageGaussianBlur(device: device, sigma: sigma)
-                blurKernels[key] = blur
-            }
+            let blur = blurKernel(device: device, sigma: sigma)
             blur.encode(commandBuffer: commandBuffer, sourceTexture: rawTex, destinationTexture: drawable.texture)
         }
 
@@ -393,6 +389,36 @@ final class FolderDepthBackdropView: NSView {
         )
     }
 
+    private func withoutImplicitAnimations(_ body: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        body()
+        CATransaction.commit()
+    }
+
+    private func layoutLayers(in rect: CGRect) {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        containerLayer.bounds = rect
+        containerLayer.position = center
+        metalLayer.bounds = rect
+        metalLayer.position = center
+    }
+
+    private func pixelDimensions(for boundsSize: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
+        (
+            max(1, Int((boundsSize.width * scale).rounded())),
+            max(1, Int((boundsSize.height * scale).rounded()))
+        )
+    }
+
+    private func failBake() {
+        isReady = false
+        isHidden = true
+        isBaking = false
+        bakeFailed = true
+        onReadyChange?(false)
+    }
+
     private func applyLayerConfiguration() {
         let format = targetPixelFormat()
         if metalLayer.pixelFormat != format {
@@ -427,20 +453,16 @@ final class FolderDepthBackdropView: NSView {
 
     override func layout() {
         super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        applyLayerConfiguration()
-        let savedTransform = containerLayer.transform
-        containerLayer.transform = CATransform3DIdentity
-        containerLayer.bounds = bounds
-        containerLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
-        metalLayer.bounds = containerLayer.bounds
-        metalLayer.position = CGPoint(x: containerLayer.bounds.midX, y: containerLayer.bounds.midY)
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        currentScale = scale
-        metalLayer.drawableSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
-        containerLayer.transform = savedTransform
-        CATransaction.commit()
+        withoutImplicitAnimations {
+            applyLayerConfiguration()
+            let savedTransform = containerLayer.transform
+            containerLayer.transform = CATransform3DIdentity
+            layoutLayers(in: bounds)
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            currentScale = scale
+            metalLayer.drawableSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+            containerLayer.transform = savedTransform
+        }
     }
 
     /// Allocates or reuses the texture matching the exact Retina framebuffer dimensions and pixel format.
@@ -477,8 +499,7 @@ final class FolderDepthBackdropView: NSView {
 
     /// Pre-allocates textures and prewarms Gaussian blur shaders ahead of time.
     func prewarm(device: MTLDevice, commandQueue: MTLCommandQueue, boundsSize: CGSize, scale: CGFloat) {
-        let pixelWidth = max(1, Int((boundsSize.width * scale).rounded()))
-        let pixelHeight = max(1, Int((boundsSize.height * scale).rounded()))
+        let (pixelWidth, pixelHeight) = pixelDimensions(for: boundsSize, scale: scale)
         let format = targetPixelFormat()
         let key = BackdropPrewarmKey(
             deviceID: ObjectIdentifier(device),
@@ -541,28 +562,19 @@ final class FolderDepthBackdropView: NSView {
         let currentGen = generation
         worker.reset(generation: currentGen)
 
-        let pixelWidth = max(1, Int((boundsSize.width * scale).rounded()))
-        let pixelHeight = max(1, Int((boundsSize.height * scale).rounded()))
+        let (pixelWidth, pixelHeight) = pixelDimensions(for: boundsSize, scale: scale)
 
         guard let rawTex = ensureTexture(
             device: device,
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight
         ) else {
-            isReady = false
-            isHidden = true
-            isBaking = false
-            bakeFailed = true
-            onReadyChange?(false)
+            failBake()
             return
         }
 
         guard let commandBuffer = commandQueue.makeCommandBuffer() else {
-            isReady = false
-            isHidden = true
-            isBaking = false
-            bakeFailed = true
-            onReadyChange?(false)
+            failBake()
             return
         }
 
@@ -574,14 +586,10 @@ final class FolderDepthBackdropView: NSView {
         metalLayer.drawableSize = CGSize(width: pixelWidth, height: pixelHeight)
 
         let targetBounds = CGRect(origin: .zero, size: boundsSize)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        containerLayer.transform = CATransform3DIdentity
-        containerLayer.bounds = targetBounds
-        containerLayer.position = CGPoint(x: targetBounds.midX, y: targetBounds.midY)
-        metalLayer.bounds = targetBounds
-        metalLayer.position = CGPoint(x: targetBounds.midX, y: targetBounds.midY)
-        CATransaction.commit()
+        withoutImplicitAnimations {
+            containerLayer.transform = CATransform3DIdentity
+            layoutLayers(in: targetBounds)
+        }
 
         isReady = false
         isHidden = true
@@ -605,17 +613,14 @@ final class FolderDepthBackdropView: NSView {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     guard gen == self.generation else { return }
-                    self.isBaking = false
                     if success {
+                        self.isBaking = false
                         self.isReady = true
                         self.isHidden = false
                         self.bakeFailed = false
                         self.onReadyChange?(true)
                     } else {
-                        self.isReady = false
-                        self.isHidden = true
-                        self.bakeFailed = true
-                        self.onReadyChange?(false)
+                        self.failBake()
                     }
                 }
             }
@@ -659,36 +664,29 @@ final class FolderDepthBackdropView: NSView {
         }
 
         let sink = Self.sinkTransform(progress: progress)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        containerLayer.transform = sink.transform
-        containerLayer.opacity = 1.0
-        CATransaction.commit()
+        withoutImplicitAnimations {
+            containerLayer.transform = sink.transform
+            containerLayer.opacity = 1.0
+        }
     }
 
     /// Synchronously hides the backdrop layers in the current transaction.
     func hideVisuals() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        isHidden = true
-        containerLayer.transform = CATransform3DIdentity
-        containerLayer.opacity = 1.0
-        CATransaction.commit()
+        withoutImplicitAnimations {
+            isHidden = true
+            containerLayer.transform = CATransform3DIdentity
+            containerLayer.opacity = 1.0
+        }
     }
 
     /// Dismisses the backdrop when the folder is fully closed.
     func dismiss() {
         generation &+= 1
         worker.reset(generation: generation)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        isHidden = true
+        hideVisuals()
         isReady = false
         isBaking = false
         bakeFailed = false
-        containerLayer.transform = CATransform3DIdentity
-        containerLayer.opacity = 1.0
-        CATransaction.commit()
         onReadyChange?(false)
     }
 

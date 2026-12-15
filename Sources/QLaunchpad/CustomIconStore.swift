@@ -24,6 +24,7 @@ final class CustomIconStore: @unchecked Sendable {
     private let lock = NSLock()
     private var manifest: CustomIconManifest
     private var revisions: [String: UInt64] = [:]
+    private var latestRevision: UInt64 = 1
     private let imageCache = NSCache<NSString, NSImage>()
     private let cgImageCache = NSCache<NSString, CGImage>()
     private let ioQueue = DispatchQueue(label: "com.qzrzz.qlaunchpad.custom-icons.io", qos: .userInitiated)
@@ -72,44 +73,26 @@ final class CustomIconStore: @unchecked Sendable {
     func iconRevision(for app: AppInfo) -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
-        if let key = CustomIconManifestStore.resolveMatchedKey(
-            appID: app.id,
-            bundleIdentifier: app.bundleIdentifier,
-            in: manifest
-        ) {
-            return revisions[key] ?? 1
-        }
-        return 0
+        // Changes to either key can change which icon this app uses.
+        return max(revisions[app.id] ?? 0, revisions[app.bundleIdentifier] ?? 0)
     }
 
     func image(for app: AppInfo) -> NSImage? {
-        lock.lock()
-        guard let key = CustomIconManifestStore.resolveMatchedKey(
-            appID: app.id,
-            bundleIdentifier: app.bundleIdentifier,
-            in: manifest
-        ), let record = manifest.icons[key] else {
-            lock.unlock()
-            return nil
-        }
-        let nsKey = key as NSString
-        if let cached = imageCache.object(forKey: nsKey) {
-            lock.unlock()
-            return cached
-        }
-        lock.unlock()
-
-        let fileURL = CustomIconManifestStore.imagesDirectoryURL(domain: domain)
-            .appendingPathComponent(record.fileName)
-        guard let image = NSImage(contentsOf: fileURL) else { return nil }
-
-        lock.lock()
-        imageCache.setObject(image, forKey: nsKey)
-        lock.unlock()
-        return image
+        cachedOrLoadIcon(for: app, cache: imageCache) { NSImage(contentsOf: $0) }
     }
 
     func cgImage(for app: AppInfo) -> CGImage? {
+        cachedOrLoadIcon(for: app, cache: cgImageCache) { fileURL in
+            guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+    }
+
+    private func cachedOrLoadIcon<Value: AnyObject>(
+        for app: AppInfo,
+        cache: NSCache<NSString, Value>,
+        decode: (URL) -> Value?
+    ) -> Value? {
         lock.lock()
         guard let key = CustomIconManifestStore.resolveMatchedKey(
             appID: app.id,
@@ -119,8 +102,9 @@ final class CustomIconStore: @unchecked Sendable {
             lock.unlock()
             return nil
         }
+        let revision = revisions[key]
         let nsKey = key as NSString
-        if let cached = cgImageCache.object(forKey: nsKey) {
+        if let cached = cache.object(forKey: nsKey) {
             lock.unlock()
             return cached
         }
@@ -128,15 +112,14 @@ final class CustomIconStore: @unchecked Sendable {
 
         let fileURL = CustomIconManifestStore.imagesDirectoryURL(domain: domain)
             .appendingPathComponent(record.fileName)
-        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
+        guard let value = decode(fileURL) else { return nil }
 
         lock.lock()
-        cgImageCache.setObject(cg, forKey: nsKey)
+        if revisions[key] == revision, manifest.icons[key] == record {
+            cache.setObject(value, forKey: nsKey)
+        }
         lock.unlock()
-        return cg
+        return value
     }
 
     // MARK: - Staging & Preparation (Phase 1 of Staging)
@@ -232,24 +215,18 @@ final class CustomIconStore: @unchecked Sendable {
             fileName: staged.targetFileName,
             updatedAt: Date().timeIntervalSince1970
         )
-        let newRev = (revisions[staged.targetKey] ?? 0) &+ 1
-        revisions[staged.targetKey] = newRev
+        latestRevision &+= 1
+        revisions[staged.targetKey] = latestRevision
         let nsKey = staged.targetKey as NSString
         imageCache.setObject(staged.image, forKey: nsKey)
         cgImageCache.setObject(staged.cgImage, forKey: nsKey)
         let currentManifest = manifest
         lock.unlock()
 
-        CustomIconManifestStore.saveManifest(currentManifest, domain: domain)
-
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(
-                name: .qlaunchpadCustomIconsChanged,
-                object: nil,
-                userInfo: ["appID": app.id, "bundleIdentifier": app.bundleIdentifier, "key": staged.targetKey]
-            )
-        }
-        cleanupOrphanedFilesAsync()
+        persistAndNotify(
+            manifest: currentManifest,
+            userInfo: ["appID": app.id, "bundleIdentifier": app.bundleIdentifier, "key": staged.targetKey]
+        )
         return true
     }
 
@@ -265,24 +242,18 @@ final class CustomIconStore: @unchecked Sendable {
             return false
         }
         manifest.icons.removeValue(forKey: key)
-        let newRev = (revisions[key] ?? 0) &+ 1
-        revisions[key] = newRev
+        latestRevision &+= 1
+        revisions[key] = latestRevision
         let nsKey = key as NSString
         imageCache.removeObject(forKey: nsKey)
         cgImageCache.removeObject(forKey: nsKey)
         let currentManifest = manifest
         lock.unlock()
 
-        CustomIconManifestStore.saveManifest(currentManifest, domain: domain)
-
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(
-                name: .qlaunchpadCustomIconsChanged,
-                object: nil,
-                userInfo: ["appID": app.id, "bundleIdentifier": app.bundleIdentifier, "key": key]
-            )
-        }
-        cleanupOrphanedFilesAsync()
+        persistAndNotify(
+            manifest: currentManifest,
+            userInfo: ["appID": app.id, "bundleIdentifier": app.bundleIdentifier, "key": key]
+        )
         return true
     }
 
@@ -295,8 +266,9 @@ final class CustomIconStore: @unchecked Sendable {
         }
         let allKeys = Array(manifest.icons.keys)
         manifest.icons.removeAll()
+        latestRevision &+= 1
         for k in allKeys {
-            revisions[k] = (revisions[k] ?? 0) &+ 1
+            revisions[k] = latestRevision
             let nsKey = k as NSString
             imageCache.removeObject(forKey: nsKey)
             cgImageCache.removeObject(forKey: nsKey)
@@ -304,17 +276,24 @@ final class CustomIconStore: @unchecked Sendable {
         let currentManifest = manifest
         lock.unlock()
 
+        persistAndNotify(manifest: currentManifest)
+        return true
+    }
+
+    private func persistAndNotify(
+        manifest currentManifest: CustomIconManifest,
+        userInfo: [String: String]? = nil
+    ) {
         CustomIconManifestStore.saveManifest(currentManifest, domain: domain)
 
         DispatchQueue.main.async {
             NotificationCenter.default.post(
                 name: .qlaunchpadCustomIconsChanged,
                 object: nil,
-                userInfo: nil
+                userInfo: userInfo
             )
         }
         cleanupOrphanedFilesAsync()
-        return true
     }
 
     // MARK: - Image Processing & Normalization

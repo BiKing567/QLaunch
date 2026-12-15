@@ -111,57 +111,36 @@ private struct GeneralSettingsView: View {
                         Text(option.displayName).tag(option)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.language"))
-                        if language.selection == .system {
-                            Text(L10n.tr("settings.language.following", language.effectiveLanguage.displayName))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+                    SettingsRowLabel(
+                        title: L10n.tr("settings.language"),
+                        detail: language.selection == .system
+                            ? L10n.tr("settings.language.following", language.effectiveLanguage.displayName)
+                            : nil
+                    )
                 }
             }
 
             Section(L10n.tr("settings.section.startup")) {
-                Toggle(isOn: launchAtLoginBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.launchAtLogin"))
-                        Text(
-                            launchAtLoginNeedsApproval
-                                ? L10n.tr("settings.launchAtLogin.approval")
-                                : L10n.tr("settings.launchAtLogin.detail")
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
+                SettingsToggleRow(
+                    title: L10n.tr("settings.launchAtLogin"),
+                    detail: launchAtLoginNeedsApproval
+                        ? L10n.tr("settings.launchAtLogin.approval")
+                        : L10n.tr("settings.launchAtLogin.detail"),
+                    isOn: launchAtLoginBinding
+                )
 
-                Toggle(isOn: $showDockIcon) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.dockIcon"))
-                        Text(L10n.tr("settings.dockIcon.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
-                .onChange(of: showDockIcon) { _, _ in
-                    notifyAppearanceChanged()
-                }
+                SettingsToggleRow(
+                    title: L10n.tr("settings.dockIcon"),
+                    detail: L10n.tr("settings.dockIcon.detail"),
+                    isOn: $showDockIcon
+                )
+                .onChange(of: showDockIcon) { _, _ in post(.qlaunchpadAppearanceChanged) }
 
                 if showDockIcon {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.tr("settings.appIcon.title"))
-                            Text(L10n.tr("settings.appIcon.generalDetail"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
+                    SettingsActionRow(
+                        title: L10n.tr("settings.appIcon.title"),
+                        detail: L10n.tr("settings.appIcon.generalDetail")
+                    ) {
                         Picker("", selection: Binding(
                             get: { iconManager.currentPreset },
                             set: { iconManager.applyPreset($0) }
@@ -177,25 +156,16 @@ private struct GeneralSettingsView: View {
 
                 Toggle(L10n.tr("settings.menuBarIcon"), isOn: $showMenuBarIcon)
                     .toggleStyle(.switch)
-                    .onChange(of: showMenuBarIcon) { _, _ in
-                        notifyAppearanceChanged()
-                    }
+                    .onChange(of: showMenuBarIcon) { _, _ in post(.qlaunchpadAppearanceChanged) }
             }
 
             Section(L10n.tr("settings.section.maintenance")) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.cache.clear"))
-                        Text(L10n.tr("settings.cache.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
+                SettingsActionRow(
+                    title: L10n.tr("settings.cache.clear"),
+                    detail: L10n.tr("settings.cache.detail")
+                ) {
                     Button(L10n.tr("common.clear")) {
-                        NotificationCenter.default.post(
-                            name: .qlaunchpadCacheClearRequested,
-                            object: nil
-                        )
+                        post(.qlaunchpadCacheClearRequested)
                         didClearCache = true
                     }
                     .buttonStyle(.bordered)
@@ -231,25 +201,16 @@ private struct GeneralSettingsView: View {
             try LaunchAtLogin.setEnabled(enabled)
             refreshLaunchAtLogin()
             if enabled, LaunchAtLogin.needsApproval {
-                NotificationCenter.default.post(name: .qlaunchpadDismiss, object: nil)
+                post(.qlaunchpadDismiss)
                 LaunchAtLogin.openSystemSettings()
             }
         } catch {
             refreshLaunchAtLogin()
-            presentLaunchAtLoginError(error)
+            presentSettingsAlert(
+                title: L10n.tr("error.loginItem.title"),
+                message: L10n.tr("error.loginItem.message", error.localizedDescription)
+            )
         }
-    }
-
-    private func presentLaunchAtLoginError(_ error: Error) {
-        let alert = NSAlert()
-        alert.messageText = L10n.tr("error.loginItem.title")
-        alert.informativeText = L10n.tr("error.loginItem.message", error.localizedDescription)
-        alert.addButton(withTitle: L10n.tr("common.ok"))
-        presentSettingsAlert(alert)
-    }
-
-    private func notifyAppearanceChanged() {
-        NotificationCenter.default.post(name: .qlaunchpadAppearanceChanged, object: nil)
     }
 }
 
@@ -276,19 +237,12 @@ private struct AppearanceSettingsView: View {
                         Text(mode.title).tag(mode.rawValue)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.background.mode"))
-                        if let mode = LaunchpadBackgroundMode(rawValue: backgroundMode) {
-                            Text(mode.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+                    SettingsRowLabel(
+                        title: L10n.tr("settings.background.mode"),
+                        detail: LaunchpadBackgroundMode(rawValue: backgroundMode)?.detail
+                    )
                 }
-                .onChange(of: backgroundMode) { _, _ in
-                    notifyBackgroundChanged()
-                }
+                .onChange(of: backgroundMode) { _, _ in post(.qlaunchpadBackgroundChanged) }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -302,24 +256,16 @@ private struct AppearanceSettingsView: View {
                         value: $backgroundBlurAmount,
                         in: LaunchpadBackgroundPreferences.minimumBlurAmount...LaunchpadBackgroundPreferences.maximumBlurAmount
                     )
-                    .onChange(of: backgroundBlurAmount) { _, _ in
-                        notifyBackgroundChanged()
-                    }
-                    Text(L10n.tr("settings.background.blur.detail"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .onChange(of: backgroundBlurAmount) { _, _ in post(.qlaunchpadBackgroundChanged) }
+                    settingsCaption(L10n.tr("settings.background.blur.detail"))
                 }
 
                 if LaunchpadBackgroundMode(rawValue: backgroundMode) == .custom {
                     HStack(alignment: .top, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(customBackgroundName)
-                            Text(L10n.tr("settings.background.custom.instructions"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        SettingsRowLabel(
+                            title: customBackgroundName,
+                            detail: L10n.tr("settings.background.custom.instructions")
+                        )
                         Spacer()
                         Button(L10n.tr("common.choose")) {
                             chooseCustomBackground()
@@ -345,13 +291,10 @@ private struct AppearanceSettingsView: View {
                         Text(style.title).tag(style.rawValue)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.animation"))
-                        Text(L10n.tr("settings.animation.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    SettingsRowLabel(
+                        title: L10n.tr("settings.animation"),
+                        detail: L10n.tr("settings.animation.detail")
+                    )
                 }
             }
 
@@ -372,20 +315,14 @@ private struct AppearanceSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         } else if let quality = IconRenderQuality(rawValue: iconRenderQuality) {
-                            Text(quality.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                            settingsCaption(quality.detail)
                         }
                     }
                 }
                 .disabled(store.isApplyingRenderQuality)
                 .onChange(of: iconRenderQuality) { _, newValue in
                     UserDefaults.standard.set(newValue, forKey: IconRenderQuality.defaultsKey)
-                    NotificationCenter.default.post(
-                        name: .qlaunchpadRenderQualityChanged,
-                        object: nil
-                    )
+                    post(.qlaunchpadRenderQualityChanged)
                 }
 
                 if iconRenderQuality == IconRenderQuality.quality.rawValue {
@@ -396,10 +333,7 @@ private struct AppearanceSettingsView: View {
                         },
                         set: { newValue in
                             UserDefaults.standard.set(newValue, forKey: QLaunchpadPreferences.experimentalNativeFolderGlassBlurKey)
-                            NotificationCenter.default.post(
-                                name: .qlaunchpadRenderQualityChanged,
-                                object: nil
-                            )
+                            post(.qlaunchpadRenderQualityChanged)
                         }
                     ))
                     .font(.caption)
@@ -414,10 +348,6 @@ private struct AppearanceSettingsView: View {
         .formStyle(.grouped)
     }
 
-    private func notifyBackgroundChanged() {
-        NotificationCenter.default.post(name: .qlaunchpadBackgroundChanged, object: nil)
-    }
-
     private var customBackgroundName: String {
         guard !customBackgroundPath.isEmpty else {
             return L10n.tr("settings.background.custom.choose")
@@ -426,35 +356,17 @@ private struct AppearanceSettingsView: View {
     }
 
     private func chooseCustomBackground() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-
-        let completionHandler: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let url = panel.url else { return }
-            Self.applyCustomBackground(at: url)
-        }
-
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            panel.beginSheetModal(for: window, completionHandler: completionHandler)
-        } else if panel.runModal() == .OK, let url = panel.url {
+        presentOpenFilePanel(allowedContentTypes: [.image]) { url in
             Self.applyCustomBackground(at: url)
         }
     }
 
     private static func applyCustomBackground(at url: URL) {
         let modeWasCustom = LaunchpadBackgroundPreferences.mode == .custom
-        UserDefaults.standard.set(
-            url.path,
-            forKey: LaunchpadBackgroundPreferences.customImagePathKey
-        )
-        UserDefaults.standard.set(
-            LaunchpadBackgroundMode.custom.rawValue,
-            forKey: LaunchpadBackgroundPreferences.modeKey
-        )
+        UserDefaults.standard.set(url.path, forKey: LaunchpadBackgroundPreferences.customImagePathKey)
+        UserDefaults.standard.set(LaunchpadBackgroundMode.custom.rawValue, forKey: LaunchpadBackgroundPreferences.modeKey)
         if modeWasCustom {
-            NotificationCenter.default.post(name: .qlaunchpadBackgroundChanged, object: nil)
+            post(.qlaunchpadBackgroundChanged)
         }
     }
 }
@@ -488,28 +400,15 @@ private struct AppIconGalleryView: View {
             }
 
             HStack(spacing: 10) {
-                Button(L10n.tr("settings.appIcon.chooseCustom")) {
-                    chooseCustomAppIcon()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button(L10n.tr("settings.appIcon.pasteFromClipboard")) {
-                    pasteCustomAppIcon()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
+                Button(L10n.tr("settings.appIcon.chooseCustom")) { chooseCustomAppIcon() }
+                Button(L10n.tr("settings.appIcon.pasteFromClipboard")) { pasteCustomAppIcon() }
                 if iconManager.currentPreset != .default || iconManager.hasCustomIcon {
-                    Button(L10n.tr("settings.appIcon.resetDefault")) {
-                        iconManager.resetToDefault()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    Button(L10n.tr("settings.appIcon.resetDefault")) { iconManager.resetToDefault() }
                 }
-
                 Spacer()
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
 
             Text(L10n.tr("settings.appIcon.hint"))
                 .font(.caption)
@@ -521,15 +420,10 @@ private struct AppIconGalleryView: View {
     }
 
     private func chooseCustomAppIcon() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.image]
-        panel.prompt = L10n.tr("common.choose")
-
-        presentSettingsFilePanel(panel) { url in
-            guard let url else { return }
+        presentOpenFilePanel(
+            prompt: L10n.tr("common.choose"),
+            allowedContentTypes: [.image]
+        ) { url in
             _ = iconManager.setCustomIcon(from: url)
         }
     }
@@ -557,17 +451,14 @@ private struct AppIconGalleryView: View {
                 guard let data = item as? Data,
                       let url = URL(dataRepresentation: data, relativeTo: nil),
                       let img = NSImage(contentsOf: url) else { return }
-                DispatchQueue.main.async {
-                    _ = iconManager.setCustomIcon(from: img)
-                }
+                DispatchQueue.main.async { _ = iconManager.setCustomIcon(from: img) }
             }
             return true
-        } else if provider.canLoadObject(ofClass: NSImage.self) {
+        }
+        if provider.canLoadObject(ofClass: NSImage.self) {
             _ = provider.loadObject(ofClass: NSImage.self) { object, _ in
                 guard let img = object as? NSImage else { return }
-                DispatchQueue.main.async {
-                    _ = iconManager.setCustomIcon(from: img)
-                }
+                DispatchQueue.main.async { _ = iconManager.setCustomIcon(from: img) }
             }
             return true
         }
@@ -583,18 +474,16 @@ private struct AppIconCard: View {
     let action: () -> Void
 
     var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 13, style: .continuous)
         Button(action: action) {
             VStack(spacing: 8) {
                 ZStack {
                     if preset == .custom && !hasCustomIcon {
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        cardShape
                             .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
                             .foregroundStyle(.secondary)
                             .frame(width: 58, height: 58)
-                            .background(
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.5))
-                            )
+                            .background(cardShape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.5)))
                             .overlay(
                                 Image(systemName: "photo.badge.plus")
                                     .font(.system(size: 20))
@@ -606,10 +495,10 @@ private struct AppIconCard: View {
                             .interpolation(.high)
                             .aspectRatio(contentMode: .fit)
                             .frame(width: 58, height: 58)
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .clipShape(cardShape)
                             .shadow(color: Color.black.opacity(0.12), radius: 3, x: 0, y: 1.5)
                     } else {
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        cardShape
                             .fill(Color.gray.opacity(0.2))
                             .frame(width: 58, height: 58)
                     }
@@ -618,19 +507,13 @@ private struct AppIconCard: View {
                         RoundedRectangle(cornerRadius: 15, style: .continuous)
                             .stroke(Color.accentColor, lineWidth: 2.5)
                             .frame(width: 64, height: 64)
-
-                        VStack {
-                            HStack {
-                                Spacer()
+                            .overlay(alignment: .topTrailing) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.system(size: 15, weight: .bold))
                                     .foregroundStyle(.white, Color.accentColor)
                                     .shadow(radius: 2)
                                     .offset(x: 4, y: -4)
                             }
-                            Spacer()
-                        }
-                        .frame(width: 64, height: 64)
                     }
                 }
                 .frame(width: 66, height: 66)
@@ -674,9 +557,7 @@ private struct LayoutSettingsView: View {
                     }
                 }
                 .pickerStyle(.menu)
-                .onChange(of: gridLayoutPreset) { _, _ in
-                    NotificationCenter.default.post(name: .qlaunchpadGridLayoutChanged, object: nil)
-                }
+                .onChange(of: gridLayoutPreset) { _, _ in post(.qlaunchpadGridLayoutChanged) }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -692,7 +573,7 @@ private struct LayoutSettingsView: View {
                                 let target = Int(newValue.rounded())
                                 if iconSizeTier != target {
                                     iconSizeTier = target
-                                    NotificationCenter.default.post(name: .qlaunchpadGridLayoutChanged, object: nil)
+                                    post(.qlaunchpadGridLayoutChanged)
                                 }
                             }
                         ),
@@ -701,44 +582,27 @@ private struct LayoutSettingsView: View {
                     ) {
                         Text(L10n.tr("settings.iconSize"))
                     } minimumValueLabel: {
-                        Text("64 pt")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Text("64 pt").font(.caption2).foregroundStyle(.secondary)
                     } maximumValueLabel: {
-                        Text("192 pt")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Text("192 pt").font(.caption2).foregroundStyle(.secondary)
                     }
-                    Text(L10n.tr("settings.iconSize.detail"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    settingsCaption(L10n.tr("settings.iconSize.detail"))
                 }
 
                 Toggle(L10n.tr("settings.showAppNames"), isOn: $showLabels)
                     .toggleStyle(.switch)
 
-                Toggle(isOn: $loopPages) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.loopPages"))
-                        Text(L10n.tr("settings.loopPages.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
+                SettingsToggleRow(
+                    title: L10n.tr("settings.loopPages"),
+                    detail: L10n.tr("settings.loopPages.detail"),
+                    isOn: $loopPages
+                )
 
-                Toggle(isOn: $showDockInLaunchpad) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.showDockInLaunchpad"))
-                        Text(L10n.tr("settings.showDockInLaunchpad.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
+                SettingsToggleRow(
+                    title: L10n.tr("settings.showDockInLaunchpad"),
+                    detail: L10n.tr("settings.showDockInLaunchpad.detail"),
+                    isOn: $showDockInLaunchpad
+                )
                 .onChange(of: showDockInLaunchpad) { _, newValue in
                     store.showSystemDock = newValue
                 }
@@ -782,14 +646,10 @@ private struct LayoutSettingsView: View {
             }
 
             Section(L10n.tr("settings.section.importExport")) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.layoutFile"))
-                        Text(L10n.tr("settings.layoutFile.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
+                SettingsActionRow(
+                    title: L10n.tr("settings.layoutFile"),
+                    detail: L10n.tr("settings.layoutFile.detail")
+                ) {
                     Button(L10n.tr("common.export")) { exportLayoutFile() }
                         .buttonStyle(.bordered)
                         .disabled(store.isLoading || store.apps.isEmpty)
@@ -798,14 +658,10 @@ private struct LayoutSettingsView: View {
                         .disabled(store.isLoading || store.apps.isEmpty)
                 }
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.macosSystemLayout"))
-                        Text(L10n.tr("settings.macosSystemLayout.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
+                SettingsActionRow(
+                    title: L10n.tr("settings.macosSystemLayout"),
+                    detail: L10n.tr("settings.macosSystemLayout.detail")
+                ) {
                     Button(L10n.tr("common.importPlain")) { importMacOSSystemLayout() }
                         .buttonStyle(.bordered)
                         .disabled(store.isLoading || store.apps.isEmpty)
@@ -843,12 +699,6 @@ private struct LayoutSettingsView: View {
     }
 
     private func promptCreateLayoutProfile() {
-        let alert = NSAlert()
-        alert.messageText = L10n.tr("layout.create.title")
-        alert.informativeText = L10n.tr("layout.create.detail")
-        alert.addButton(withTitle: L10n.tr("common.create"))
-        alert.addButton(withTitle: L10n.tr("common.cancel"))
-
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 56))
 
         let field = NSTextField(string: suggestedNewLayoutName())
@@ -871,10 +721,12 @@ private struct LayoutSettingsView: View {
         segmented.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
         container.addSubview(segmented)
 
-        alert.accessoryView = container
-
-        let complete: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .alertFirstButtonReturn else { return }
+        presentConfirmationAlert(
+            title: L10n.tr("layout.create.title"),
+            message: L10n.tr("layout.create.detail"),
+            confirmTitle: L10n.tr("common.create"),
+            accessoryView: container
+        ) {
             do {
                 let pagination: LaunchpadLayoutPaginationType = segmented.selectedSegment == 1 ? .customPages : .continuous
                 try self.store.createLayoutProfile(named: field.stringValue, paginationType: pagination)
@@ -882,7 +734,6 @@ private struct LayoutSettingsView: View {
                 presentSettingsAlert(title: L10n.tr("error.layout.create"), message: self.profileErrorMessage(error))
             }
         }
-        presentSettingsAlert(alert, completion: complete)
         DispatchQueue.main.async {
             field.currentEditor()?.selectAll(nil)
         }
@@ -890,13 +741,11 @@ private struct LayoutSettingsView: View {
 
     private func promptDeleteLayoutProfile() {
         guard store.canDeleteActiveLayoutProfile else { return }
-        let alert = NSAlert()
-        alert.messageText = L10n.tr("layout.delete.title", localizedProfileName(id: store.activeLayoutProfileID, name: store.activeLayoutProfileName))
-        alert.informativeText = L10n.tr("layout.delete.detail")
-        alert.addButton(withTitle: L10n.tr("common.delete"))
-        alert.addButton(withTitle: L10n.tr("common.cancel"))
-        presentSettingsAlert(alert) { response in
-            guard response == .alertFirstButtonReturn else { return }
+        presentConfirmationAlert(
+            title: L10n.tr("layout.delete.title", localizedProfileName(id: store.activeLayoutProfileID, name: store.activeLayoutProfileName)),
+            message: L10n.tr("layout.delete.detail"),
+            confirmTitle: L10n.tr("common.delete")
+        ) {
             do {
                 try self.store.deleteLayoutProfile(self.store.activeLayoutProfileID)
             } catch {
@@ -946,92 +795,67 @@ private struct LayoutSettingsView: View {
     private func importLayoutFile() {
         guard !store.isLoading, !store.apps.isEmpty else { return }
         importStatusMessage = nil
-        let panel = NSOpenPanel()
-        panel.title = L10n.tr("layout.import.title")
-        panel.prompt = L10n.tr("common.open")
-        panel.allowedContentTypes = [.json]
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        presentSettingsFilePanel(panel) { url in
-            guard let url else { return }
-
-            let document: LaunchpadLayoutDocument
+        presentOpenFilePanel(
+            title: L10n.tr("layout.import.title"),
+            prompt: L10n.tr("common.open"),
+            allowedContentTypes: [.json]
+        ) { url in
             do {
                 let data = try Data(contentsOf: url)
                 try LaunchpadLayoutImporter.validateJSONSize(data)
-                document = try LaunchpadLayoutDocument.makeDecoder().decode(
-                    LaunchpadLayoutDocument.self,
-                    from: data
-                )
+                let document = try LaunchpadLayoutDocument.makeDecoder().decode(LaunchpadLayoutDocument.self, from: data)
                 try LaunchpadLayoutImporter.validate(document)
+                confirmAndApplyImport(
+                    document,
+                    confirmTitleKey: "layout.import.confirm.title",
+                    confirmDetailKey: "layout.import.confirm.detail",
+                    resultKey: "layout.import.result"
+                )
             } catch {
                 presentSettingsAlert(title: L10n.tr("error.layout.read"), message: layoutErrorMessage(error))
-                return
             }
-
-            let alert = NSAlert()
-            alert.messageText = L10n.tr("layout.import.confirm.title")
-            alert.informativeText = L10n.tr("layout.import.confirm.detail", layoutBackupDirectoryLabel)
-            alert.addButton(withTitle: L10n.tr("common.importPlain"))
-            alert.addButton(withTitle: L10n.tr("common.cancel"))
-            presentSettingsAlert(alert) { response in
-                guard response == .alertFirstButtonReturn else { return }
-                self.applyImportedLayout(document)
-            }
-        }
-    }
-
-    private func applyImportedLayout(_ document: LaunchpadLayoutDocument) {
-        do {
-            let report = try store.applyLayout(document, mode: .merge)
-            importStatusMessage = L10n.tr(
-                "layout.import.result",
-                report.importedRootItems,
-                report.skippedUnknown.count,
-                report.appendedLeftover.count
-            )
-        } catch {
-            importStatusMessage = nil
-            presentSettingsAlert(title: L10n.tr("error.layout.import"), message: layoutErrorMessage(error))
         }
     }
 
     private func importMacOSSystemLayout() {
         guard !store.isLoading, !store.apps.isEmpty else { return }
         importStatusMessage = nil
-
-        let document: LaunchpadLayoutDocument
         do {
-            document = try MacOSLaunchpadReader.readLayoutDocument()
+            let document = try MacOSLaunchpadReader.readLayoutDocument()
+            confirmAndApplyImport(
+                document,
+                confirmTitleKey: "layout.importSystem.confirm.title",
+                confirmDetailKey: "layout.importSystem.confirm.detail",
+                resultKey: "layout.importSystem.result"
+            )
         } catch {
             presentSettingsAlert(title: L10n.tr("error.macosLayout.read"), message: layoutErrorMessage(error))
-            return
-        }
-
-        let alert = NSAlert()
-        alert.messageText = L10n.tr("layout.importSystem.confirm.title")
-        alert.informativeText = L10n.tr("layout.importSystem.confirm.detail", layoutBackupDirectoryLabel)
-        alert.addButton(withTitle: L10n.tr("common.importPlain"))
-        alert.addButton(withTitle: L10n.tr("common.cancel"))
-        presentSettingsAlert(alert) { response in
-            guard response == .alertFirstButtonReturn else { return }
-            self.applyImportedMacOSLayout(document)
         }
     }
 
-    private func applyImportedMacOSLayout(_ document: LaunchpadLayoutDocument) {
-        do {
-            let report = try store.applyLayout(document, mode: .merge)
-            importStatusMessage = L10n.tr(
-                "layout.importSystem.result",
-                report.importedRootItems,
-                report.skippedUnknown.count,
-                report.appendedLeftover.count
-            )
-        } catch {
-            importStatusMessage = nil
-            presentSettingsAlert(title: L10n.tr("error.layout.import"), message: layoutErrorMessage(error))
+    private func confirmAndApplyImport(
+        _ document: LaunchpadLayoutDocument,
+        confirmTitleKey: String,
+        confirmDetailKey: String,
+        resultKey: String
+    ) {
+        presentConfirmationAlert(
+            title: L10n.tr(confirmTitleKey),
+            message: L10n.tr(confirmDetailKey, layoutBackupDirectoryLabel),
+            confirmTitle: L10n.tr("common.importPlain")
+        ) {
+            do {
+                let report = try self.store.applyLayout(document, mode: .merge)
+                self.importStatusMessage = L10n.tr(
+                    resultKey,
+                    report.importedRootItems,
+                    report.skippedUnknown.count,
+                    report.appendedLeftover.count
+                )
+            } catch {
+                self.importStatusMessage = nil
+                presentSettingsAlert(title: L10n.tr("error.layout.import"), message: layoutErrorMessage(error))
+            }
         }
     }
 }
@@ -1061,7 +885,7 @@ private struct ShortcutsSettingsView: View {
                         get: { HotCornerPosition(rawValue: hotCornerPosition) ?? .none },
                         set: {
                             hotCornerPosition = $0.rawValue
-                            NotificationCenter.default.post(name: .qlaunchpadHotCornerChanged, object: nil)
+                            post(.qlaunchpadHotCornerChanged)
                         }
                     )
                 ) {
@@ -1069,122 +893,92 @@ private struct ShortcutsSettingsView: View {
                         Text(corner.title).tag(corner)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.hotCorner.position"))
-                        Text(L10n.tr("settings.hotCorner.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    SettingsRowLabel(
+                        title: L10n.tr("settings.hotCorner.position"),
+                        detail: L10n.tr("settings.hotCorner.detail")
+                    )
                 }
             }
 
             Section(L10n.tr("settings.section.trackpad")) {
-                Toggle(isOn: Binding(
-                    get: { trackpadPinchEnabled },
-                    set: { newValue in
-                        trackpadPinchEnabled = newValue
-                        NotificationCenter.default.post(name: .qlaunchpadTrackpadGestureChanged, object: nil)
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.trackpadPinch"))
-                        Text(L10n.tr("settings.trackpadPinch.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
+                SettingsToggleRow(
+                    title: L10n.tr("settings.trackpadPinch"),
+                    detail: L10n.tr("settings.trackpadPinch.detail"),
+                    isOn: Binding(
+                        get: { trackpadPinchEnabled },
+                        set: {
+                            trackpadPinchEnabled = $0
+                            post(.qlaunchpadTrackpadGestureChanged)
+                        }
+                    )
+                )
 
                 if trackpadPinchEnabled {
-                    Toggle(isOn: Binding(
-                        get: { trackpadTakeOverEnabled },
-                        set: { newValue in
-                            trackpadTakeOverEnabled = newValue
-                            if newValue {
-                                _ = TrackpadGesturePreferences.takeOverSystemPinchGesture()
-                            } else {
-                                TrackpadGesturePreferences.restoreSystemPinchGesture()
-                            }
-                            NotificationCenter.default.post(name: .qlaunchpadTrackpadGestureChanged, object: nil)
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.tr("settings.trackpadPinch.takeOver"))
-                            Text(L10n.tr("settings.trackpadPinch.takeOver.detail"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                    SettingsToggleRow(
+                        title: L10n.tr("settings.trackpadPinch.takeOver"),
+                        detail: L10n.tr("settings.trackpadPinch.takeOver.detail"),
+                        isOn: Binding(
+                            get: { trackpadTakeOverEnabled },
+                            set: { setTrackpadTakeOver($0) }
+                        )
+                    )
 
                     if TrackpadGesturePreferences.isSystemLaunchpadGestureEnabled {
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack(alignment: .top, spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                Text(L10n.tr("settings.trackpadPinch.conflictNotice"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                            noticeRow("exclamationmark.triangle.fill", tint: .orange, key: "settings.trackpadPinch.conflictNotice")
 
                             HStack(spacing: 8) {
                                 Button {
-                                    _ = TrackpadGesturePreferences.takeOverSystemPinchGesture()
-                                    trackpadTakeOverEnabled = true
-                                    NotificationCenter.default.post(name: .qlaunchpadTrackpadGestureChanged, object: nil)
+                                    setTrackpadTakeOver(true)
                                 } label: {
                                     Label(L10n.tr("settings.trackpadPinch.takeOverAction"), systemImage: "sparkles")
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
 
                                 Button {
                                     TrackpadGesturePreferences.openSystemTrackpadSettings()
                                 } label: {
                                     Label(L10n.tr("settings.trackpadPinch.openSettings"), systemImage: "arrow.up.forward.app")
                                 }
-                                .controlSize(.small)
                             }
+                            .controlSize(.small)
                         }
                         .padding(.vertical, 2)
                     } else {
                         HStack(alignment: .center, spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text(L10n.tr("settings.trackpadPinch.takenOverNotice"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                            noticeRow("checkmark.circle.fill", tint: .green, key: "settings.trackpadPinch.takenOverNotice")
                             Spacer()
                             Button(L10n.tr("settings.trackpadPinch.restoreAction")) {
-                                TrackpadGesturePreferences.restoreSystemPinchGesture()
-                                trackpadTakeOverEnabled = false
-                                NotificationCenter.default.post(name: .qlaunchpadTrackpadGestureChanged, object: nil)
+                                setTrackpadTakeOver(false)
                             }
                             .controlSize(.small)
                         }
                         .padding(.vertical, 2)
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "info.circle")
-                                .foregroundStyle(.blue)
-                            Text(L10n.tr("settings.trackpadPinch.desktopConflictNotice"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.vertical, 2)
+                    noticeRow("info.circle", tint: .blue, key: "settings.trackpadPinch.desktopConflictNotice")
+                        .padding(.vertical, 2)
                 }
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func noticeRow(_ symbol: String, tint: Color, key: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            settingsCaption(L10n.tr(key))
+        }
+    }
+
+    private func setTrackpadTakeOver(_ enabled: Bool) {
+        trackpadTakeOverEnabled = enabled
+        if enabled {
+            _ = TrackpadGesturePreferences.takeOverSystemPinchGesture()
+        } else {
+            TrackpadGesturePreferences.restoreSystemPinchGesture()
+        }
+        post(.qlaunchpadTrackpadGestureChanged)
     }
 }
 
@@ -1221,30 +1015,23 @@ private struct ApplicationSettingsView: View {
 
             Section {
                 if store.hiddenApps.isEmpty {
-                    VStack(spacing: 5) {
-                        Text(L10n.tr("settings.apps.empty"))
-                            .font(.body.weight(.medium))
-                        Text(L10n.tr("settings.apps.hideHint"))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 90)
+                    emptySection("settings.apps.empty", hintKey: "settings.apps.hideHint")
                 } else {
                     ForEach(store.hiddenApps) { app in
-                        hiddenAppRow(app)
+                        appRow(
+                            image: NSWorkspace.shared.icon(forFile: app.url.path),
+                            app: app,
+                            actionTitle: L10n.tr("settings.apps.unhide")
+                        ) { store.unhide(app) }
                     }
                 }
             }
 
             Section(L10n.tr("settings.apps.customIcons")) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("settings.apps.customIcons.title"))
-                        Text(L10n.tr("settings.apps.customIcons.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
+                SettingsActionRow(
+                    title: L10n.tr("settings.apps.customIcons.title"),
+                    detail: L10n.tr("settings.apps.customIcons.detail")
+                ) {
                     Button(L10n.tr("settings.apps.customIcons.openFolder")) {
                         let url = CustomIconStore.shared.customIconsDirectoryURL
                         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: url.path)
@@ -1261,17 +1048,14 @@ private struct ApplicationSettingsView: View {
 
             Section {
                 if customIconApps.isEmpty {
-                    VStack(spacing: 5) {
-                        Text(L10n.tr("settings.apps.customIcons.empty"))
-                            .font(.body.weight(.medium))
-                        Text(L10n.tr("settings.apps.customIcons.hint"))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 90)
+                    emptySection("settings.apps.customIcons.empty", hintKey: "settings.apps.customIcons.hint")
                 } else {
                     ForEach(customIconApps) { app in
-                        customIconAppRow(app)
+                        appRow(
+                            image: AppIconSource.shared.image(for: app, size: 64),
+                            app: app,
+                            actionTitle: L10n.tr("context.resetIcon")
+                        ) { CustomIconStore.shared.resetCustomIcon(for: app) }
                     }
                 }
             }
@@ -1282,15 +1066,22 @@ private struct ApplicationSettingsView: View {
         }
     }
 
-    private var sourceItems: [ApplicationSourceItem] {
-        ApplicationSourceItem.systemDefaults() + ApplicationSourceItem.custom(
-            paths: store.customApplicationSourcePaths
-        )
+    private func emptySection(_ titleKey: String, hintKey: String) -> some View {
+        VStack(spacing: 5) {
+            Text(L10n.tr(titleKey)).font(.body.weight(.medium))
+            Text(L10n.tr(hintKey)).font(.callout).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 90)
     }
 
-    private func hiddenAppRow(_ app: AppInfo) -> some View {
+    private func appRow(
+        image: NSImage,
+        app: AppInfo,
+        actionTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
         HStack(spacing: 12) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
+            Image(nsImage: image)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 32, height: 32)
@@ -1303,10 +1094,15 @@ private struct ApplicationSettingsView: View {
                     .truncationMode(.middle)
             }
             Spacer()
-            Button(L10n.tr("settings.apps.unhide")) { store.unhide(app) }
-                .buttonStyle(.borderless)
+            Button(actionTitle, action: action).buttonStyle(.borderless)
         }
         .frame(minHeight: 44)
+    }
+
+    private var sourceItems: [ApplicationSourceItem] {
+        ApplicationSourceItem.systemDefaults() + ApplicationSourceItem.custom(
+            paths: store.customApplicationSourcePaths
+        )
     }
 
     private var customIconApps: [AppInfo] {
@@ -1318,38 +1114,13 @@ private struct ApplicationSettingsView: View {
         }
     }
 
-    private func customIconAppRow(_ app: AppInfo) -> some View {
-        HStack(spacing: 12) {
-            Image(nsImage: AppIconSource.shared.image(for: app, size: 64))
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 32, height: 32)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(app.name).font(.body.weight(.medium))
-                Text(app.url.path)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer()
-            Button(L10n.tr("context.resetIcon")) {
-                CustomIconStore.shared.resetCustomIcon(for: app)
-            }
-            .buttonStyle(.borderless)
-        }
-        .frame(minHeight: 44)
-    }
-
     private func addSource() {
-        let panel = NSOpenPanel()
-        panel.title = L10n.tr("panel.chooseAppFolder")
-        panel.prompt = L10n.tr("common.add")
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        presentSettingsFilePanel(panel) { url in
-            guard let url else { return }
+        presentOpenFilePanel(
+            title: L10n.tr("panel.chooseAppFolder"),
+            prompt: L10n.tr("common.add"),
+            canChooseFiles: false,
+            canChooseDirectories: true
+        ) { url in
             store.addApplicationSource(url)
             selectedSource = url.standardizedFileURL.path
         }
@@ -1369,31 +1140,53 @@ private struct ApplicationSettingsView: View {
             NSSound.beep()
             return
         }
-        NotificationCenter.default.post(name: .qlaunchpadDismiss, object: nil)
+        post(.qlaunchpadDismiss)
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 }
 
 // MARK: - 6. 关于 (About)
 
+private struct AboutLinkItem: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let url: String
+    let resourceName: String
+    let systemFallback: String
+    let tint: Color
+
+    init(_ id: String, _ title: String, _ subtitle: String, _ url: String, _ resourceName: String, _ systemFallback: String, _ tint: Color) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.url = url
+        self.resourceName = resourceName
+        self.systemFallback = systemFallback
+        self.tint = tint
+    }
+}
+
 /// 关于页（版本、检查更新、作者与社区链接、版权）。
 private struct AboutSettingsView: View {
     @ObservedObject private var updater = Updater.shared
     @ObservedObject private var iconManager = QLaunchpadSelfIconManager.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     private static let githubURL = "https://github.com/qzrzz/QLaunch"
     private static let myGithubURL = "https://github.com/BiKing567/QLaunch"
-    private static let xiaohongshuURL = "https://xhslink.cn/o/5gJIISqUXw2"
-    private static let bilibiliURL = "https://space.bilibili.com/434571339"
     private static let emailAddress = "biking567@biking567.top"
+    private static let communityLinks: [AboutLinkItem] = [
+        AboutLinkItem("xiaohongshu", L10n.tr("about.xiaohongshu"), "ML", "https://xhslink.cn/o/5gJIISqUXw2", "RemixXiaohongshu", "book.fill", .red),
+        AboutLinkItem("bilibili", L10n.tr("about.bilibili"), "BiKing567", "https://space.bilibili.com/434571339", "RemixBilibili", "play.tv.fill", .cyan),
+        AboutLinkItem("email", "Email", emailAddress, "mailto:\(emailAddress)", "RemixEmail", "envelope.fill", .teal)
+    ]
 
     private var versionLabel: String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         return "v\(short) (\(build))"
     }
-
-    @Environment(\.colorScheme) private var colorScheme
 
     private var appIcon: NSImage {
         iconManager.image(for: iconManager.currentPreset, isDark: colorScheme == .dark) ?? iconManager.defaultAppIcon
@@ -1423,8 +1216,7 @@ private struct AboutSettingsView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .shadow(color: Color.black.opacity(0.12), radius: 4, x: 0, y: 2)
 
-            Text("QLaunch")
-                .font(.title.weight(.bold))
+            Text("QLaunch").font(.title.weight(.bold))
 
             Text(L10n.tr("about.tagline"))
                 .font(.callout)
@@ -1444,9 +1236,7 @@ private struct AboutSettingsView: View {
                         .foregroundStyle(.purple)
                         .frame(width: 22)
 
-                    Text(versionLabel)
-                        .font(.body)
-                        .textSelection(.enabled)
+                    Text(versionLabel).font(.body).textSelection(.enabled)
 
                     Spacer(minLength: 12)
 
@@ -1472,13 +1262,10 @@ private struct AboutSettingsView: View {
                         .foregroundStyle(.blue)
                         .frame(width: 22)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("about.autoUpdates"))
-                        Text(L10n.tr("about.autoUpdates.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    SettingsRowLabel(
+                        title: L10n.tr("about.autoUpdates"),
+                        detail: L10n.tr("about.autoUpdates.detail")
+                    )
 
                     Spacer(minLength: 12)
 
@@ -1496,85 +1283,34 @@ private struct AboutSettingsView: View {
     private var authorAndCommunityCard: some View {
         aboutCard(header: L10n.tr("about.authorCommunity")) {
             VStack(spacing: 0) {
-                githubMenuRow
-
-                aboutDivider()
-
-                linkRow(
-                    title: L10n.tr("about.xiaohongshu"),
-                    subtitle: "ML",
-                    url: Self.xiaohongshuURL,
-                    icon: templateIcon("RemixXiaohongshu", systemFallback: "book.fill", tint: .red)
+                aboutRow(
+                    icon: templateIcon("RemixGithub", systemFallback: "chevron.left.forwardslash.chevron.right", tint: .primary),
+                    title: "Github",
+                    subtitle: "qzrzz/QLaunch · BiKing567/QLaunch",
+                    trailingSymbol: "chevron.down",
+                    helpText: "qzrzz/QLaunch · BiKing567/QLaunch",
+                    action: showGithubMenu
                 )
 
-                aboutDivider()
-
-                linkRow(
-                    title: L10n.tr("about.bilibili"),
-                    subtitle: "BiKing567",
-                    url: Self.bilibiliURL,
-                    icon: templateIcon("RemixBilibili", systemFallback: "play.tv.fill", tint: .cyan)
-                )
-
-                aboutDivider()
-
-                linkRow(
-                    title: "Email",
-                    subtitle: Self.emailAddress,
-                    url: "mailto:\(Self.emailAddress)",
-                    icon: templateIcon("RemixEmail", systemFallback: "envelope.fill", tint: .teal)
-                )
+                ForEach(Self.communityLinks) { item in
+                    aboutDivider()
+                    aboutRow(
+                        icon: templateIcon(item.resourceName, systemFallback: item.systemFallback, tint: item.tint),
+                        title: item.title,
+                        subtitle: item.subtitle,
+                        trailingSymbol: "arrow.up.right",
+                        helpText: L10n.tr("about.openLink", item.url)
+                    ) { openURL(item.url) }
+                }
             }
         }
-    }
-
-    private var githubMenuRow: some View {
-        HStack(spacing: 12) {
-            templateIcon("RemixGithub", systemFallback: "chevron.left.forwardslash.chevron.right", tint: .primary)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Github")
-                    .font(.body)
-                Text("qzrzz/QLaunch · BiKing567/QLaunch")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 12)
-
-            Button {
-                showGithubMenu()
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .buttonStyle(.plain)
-            .frame(width: 28, height: 28)
-            .help("qzrzz/QLaunch · BiKing567/QLaunch")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .contentShape(Rectangle())
-        .onTapGesture { showGithubMenu() }
     }
 
     private func showGithubMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
-
-        let authorItem = ActionMenuItem(title: L10n.tr("about.github.original")) { [self] in
-            openURL(Self.githubURL)
-        }
-        menu.addItem(authorItem)
-
-        let myItem = ActionMenuItem(title: L10n.tr("about.github.my")) { [self] in
-            openURL(Self.myGithubURL)
-        }
-        menu.addItem(myItem)
+        menu.addItem(ActionMenuItem(title: L10n.tr("about.github.original")) { [self] in openURL(Self.githubURL) })
+        menu.addItem(ActionMenuItem(title: L10n.tr("about.github.my")) { [self] in openURL(Self.myGithubURL) })
 
         if let event = NSApp.currentEvent,
            let window = NSApp.keyWindow ?? NSApp.mainWindow,
@@ -1585,17 +1321,9 @@ private struct AboutSettingsView: View {
         }
     }
 
-    private func templateIcon(
-        _ resourceName: String,
-        systemFallback: String,
-        tint: Color
-    ) -> some View {
+    private func templateIcon(_ resourceName: String, systemFallback: String, tint: Color) -> some View {
         Group {
-            if let image = QLaunchpadAppIcon.resourceImage(
-                named: resourceName,
-                template: true,
-                pointSize: 18
-            ) {
+            if let image = QLaunchpadAppIcon.resourceImage(named: resourceName, template: true, pointSize: 18) {
                 Image(nsImage: image)
                     .renderingMode(.template)
                     .resizable()
@@ -1610,18 +1338,19 @@ private struct AboutSettingsView: View {
         .frame(width: 22, height: 22)
     }
 
-    private func linkRow<Icon: View>(
+    private func aboutRow<Icon: View>(
+        icon: Icon,
         title: String,
         subtitle: String,
-        url: String,
-        icon: Icon
+        trailingSymbol: String,
+        helpText: String,
+        action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 12) {
             icon
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.body)
+                Text(title).font(.body)
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1632,42 +1361,32 @@ private struct AboutSettingsView: View {
 
             Spacer(minLength: 12)
 
-            Button {
-                openURL(url)
-            } label: {
-                Image(systemName: "arrow.up.right")
+            Button(action: action) {
+                Image(systemName: trailingSymbol)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
             .buttonStyle(.plain)
             .frame(width: 28, height: 28)
-            .help(L10n.tr("about.openLink", url))
+            .help(helpText)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .contentShape(Rectangle())
-        .onTapGesture { openURL(url) }
+        .onTapGesture(perform: action)
     }
 
-    private func aboutCard<Content: View>(
-        header: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func aboutCard<Content: View>(header: String, @ViewBuilder content: () -> Content) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
             Text(header)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 4)
 
             content()
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
-                )
+                .background(cardShape.fill(Color(nsColor: .controlBackgroundColor)))
+                .overlay(cardShape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1))
         }
     }
 
@@ -1680,33 +1399,121 @@ private struct AboutSettingsView: View {
 
     private func openURL(_ urlString: String) {
         guard let url = URL(string: urlString) else { return }
-        NotificationCenter.default.post(name: .qlaunchpadDismiss, object: nil)
+        post(.qlaunchpadDismiss)
         NSWorkspace.shared.open(url)
     }
 }
 
 // MARK: - 7. 通用辅助组件与函数
 
+private func post(_ name: Notification.Name) {
+    NotificationCenter.default.post(name: name, object: nil)
+}
+
+private func settingsCaption(_ text: String, color: Color = .secondary) -> some View {
+    Text(text)
+        .font(.caption)
+        .foregroundStyle(color)
+        .fixedSize(horizontal: false, vertical: true)
+}
+
+private struct SettingsRowLabel: View {
+    let title: String
+    var detail: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            if let detail {
+                settingsCaption(detail)
+            }
+        }
+    }
+}
+
+private struct SettingsToggleRow: View {
+    let title: String
+    let detail: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            SettingsRowLabel(title: title, detail: detail)
+        }
+        .toggleStyle(.switch)
+    }
+}
+
+private struct SettingsActionRow<Actions: View>: View {
+    let title: String
+    let detail: String
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        HStack {
+            SettingsRowLabel(title: title, detail: detail)
+            Spacer()
+            actions()
+        }
+    }
+}
+
 private func presentSettingsAlert(title: String, message: String = "") {
     let alert = NSAlert()
     alert.messageText = title
-    if !message.isEmpty {
-        alert.informativeText = message
-    }
+    if !message.isEmpty { alert.informativeText = message }
     alert.addButton(withTitle: L10n.tr("common.ok"))
     presentSettingsAlert(alert)
 }
 
-private func presentSettingsAlert(
-    _ alert: NSAlert,
-    completion: ((NSApplication.ModalResponse) -> Void)? = nil
+private func presentConfirmationAlert(
+    title: String,
+    message: String,
+    confirmTitle: String,
+    cancelTitle: String = L10n.tr("common.cancel"),
+    accessoryView: NSView? = nil,
+    onConfirm: @escaping () -> Void
 ) {
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.informativeText = message
+    alert.addButton(withTitle: confirmTitle)
+    alert.addButton(withTitle: cancelTitle)
+    alert.accessoryView = accessoryView
+    presentSettingsAlert(alert) { response in
+        guard response == .alertFirstButtonReturn else { return }
+        onConfirm()
+    }
+}
+
+private func presentSettingsAlert(_ alert: NSAlert, completion: ((NSApplication.ModalResponse) -> Void)? = nil) {
     if let window = NSApp.keyWindow ?? NSApp.mainWindow {
         alert.beginSheetModal(for: window, completionHandler: completion)
     } else if let completion {
         completion(alert.runModal())
     } else {
         alert.runModal()
+    }
+}
+
+private func presentOpenFilePanel(
+    title: String? = nil,
+    prompt: String? = nil,
+    allowedContentTypes: [UTType] = [],
+    canChooseFiles: Bool = true,
+    canChooseDirectories: Bool = false,
+    completion: @escaping (URL) -> Void
+) {
+    let panel = NSOpenPanel()
+    if let title { panel.title = title }
+    if let prompt { panel.prompt = prompt }
+    panel.allowedContentTypes = allowedContentTypes
+    panel.canChooseFiles = canChooseFiles
+    panel.canChooseDirectories = canChooseDirectories
+    panel.allowsMultipleSelection = false
+    presentSettingsFilePanel(panel) { url in
+        guard let url else { return }
+        completion(url)
     }
 }
 
@@ -1723,37 +1530,22 @@ private func presentSettingsFilePanel(_ panel: NSSavePanel, completion: @escapin
 
 private func layoutErrorMessage(_ error: Error) -> String {
     if let error = error as? MacOSLaunchpadError {
-        switch error {
-        case .databaseNotFound:
-            return L10n.tr("error.macosLayout.notFound")
-        case .emptyDatabase, .cannotOpenDatabase, .queryFailed:
-            return error.localizedDescription
-        }
+        return error == .databaseNotFound ? L10n.tr("error.macosLayout.notFound") : error.localizedDescription
     }
     guard let error = error as? LaunchpadLayoutError else {
         return error.localizedDescription
     }
-    switch error {
-    case .invalidKind:
-        return L10n.tr("error.layout.invalidKind")
-    case .unsupportedSchemaVersion:
-        return L10n.tr("error.layout.unsupportedVersion")
-    case .malformed(let reason):
-        if reason == "application catalog is empty" {
-            return L10n.tr("error.layout.catalogEmpty")
-        }
-        return L10n.tr("error.layout.malformed")
-    case .limitExceeded(let limit):
-        return L10n.tr(limit == "json" ? "error.layout.tooLarge" : "error.layout.limitExceeded")
-    case .duplicateID:
-        return L10n.tr("error.layout.duplicate")
-    case .nestedFolder:
-        return L10n.tr("error.layout.nestedFolder")
-    case .itemHiddenOverlap:
-        return L10n.tr("error.layout.hiddenOverlap")
-    case .strictUnresolved:
-        return L10n.tr("error.layout.unresolved")
+    let key: String = switch error {
+    case .invalidKind: "error.layout.invalidKind"
+    case .unsupportedSchemaVersion: "error.layout.unsupportedVersion"
+    case .malformed(let reason): reason == "application catalog is empty" ? "error.layout.catalogEmpty" : "error.layout.malformed"
+    case .limitExceeded(let limit): limit == "json" ? "error.layout.tooLarge" : "error.layout.limitExceeded"
+    case .duplicateID: "error.layout.duplicate"
+    case .nestedFolder: "error.layout.nestedFolder"
+    case .itemHiddenOverlap: "error.layout.hiddenOverlap"
+    case .strictUnresolved: "error.layout.unresolved"
     }
+    return L10n.tr(key)
 }
 
 private struct LayoutProfilePopUp: NSViewRepresentable {
@@ -1848,15 +1640,9 @@ private struct HotKeyRecorderRow: View {
                 .frame(width: 132, height: 26)
             }
             if hotKeys.showsRegistrationError {
-                Text(L10n.tr("settings.keyboard.registerFailed"))
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                settingsCaption(L10n.tr("settings.keyboard.registerFailed"), color: .red)
             } else {
-                Text(L10n.tr("settings.keyboard.detail"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                settingsCaption(L10n.tr("settings.keyboard.detail"))
             }
         }
     }
@@ -1894,14 +1680,8 @@ private final class HotKeyRecorderNSView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override func mouseDown(with event: NSEvent) {
-        isRecording = true
+        setRecording(true)
         window?.makeFirstResponder(self)
-        NotificationCenter.default.post(
-            name: .qlaunchpadHotKeyRecordingChanged,
-            object: nil,
-            userInfo: ["recording": true]
-        )
-        needsDisplay = true
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -1926,31 +1706,23 @@ private final class HotKeyRecorderNSView: NSView {
     }
 
     private func endRecording() {
-        guard isRecording else {
-            window?.makeFirstResponder(nil)
-            return
-        }
-        isRecording = false
-        NotificationCenter.default.post(
-            name: .qlaunchpadHotKeyRecordingChanged,
-            object: nil,
-            userInfo: ["recording": false]
-        )
+        if isRecording { setRecording(false) }
         window?.makeFirstResponder(nil)
-        needsDisplay = true
     }
 
     override func resignFirstResponder() -> Bool {
-        if isRecording {
-            isRecording = false
-            NotificationCenter.default.post(
-                name: .qlaunchpadHotKeyRecordingChanged,
-                object: nil,
-                userInfo: ["recording": false]
-            )
-            needsDisplay = true
-        }
+        if isRecording { setRecording(false) }
         return super.resignFirstResponder()
+    }
+
+    private func setRecording(_ active: Bool) {
+        isRecording = active
+        NotificationCenter.default.post(
+            name: .qlaunchpadHotKeyRecordingChanged,
+            object: nil,
+            userInfo: ["recording": active]
+        )
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {

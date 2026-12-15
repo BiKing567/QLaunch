@@ -82,18 +82,20 @@ private final class HotCornerTrackingView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        dwellTimer?.invalidate()
-        dwellTimer = nil
-        hasTriggered = false
+        cancelDwell()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
-            dwellTimer?.invalidate()
-            dwellTimer = nil
-            hasTriggered = false
+            cancelDwell()
         }
+    }
+
+    private func cancelDwell() {
+        dwellTimer?.invalidate()
+        dwellTimer = nil
+        hasTriggered = false
     }
 
     deinit {
@@ -181,38 +183,15 @@ final class LaunchpadHotCornerCenter: ObservableObject {
     }
 
     private func frame(for corner: HotCornerPosition, on screen: NSScreen) -> NSRect? {
+        guard corner != .none else { return nil }
         let bounds = screen.frame
-        switch corner {
-        case .none:
-            return nil
-        case .topLeft:
-            return NSRect(
-                x: bounds.minX,
-                y: bounds.maxY - cornerSize,
-                width: cornerSize,
-                height: cornerSize
-            )
-        case .topRight:
-            return NSRect(
-                x: bounds.maxX - cornerSize,
-                y: bounds.maxY - cornerSize,
-                width: cornerSize,
-                height: cornerSize
-            )
-        case .bottomLeft:
-            return NSRect(
-                x: bounds.minX,
-                y: bounds.minY,
-                width: cornerSize,
-                height: cornerSize
-            )
-        case .bottomRight:
-            return NSRect(
-                x: bounds.maxX - cornerSize,
-                y: bounds.minY,
-                width: cornerSize,
-                height: cornerSize
-            )
-        }
+        let isRight = corner == .topRight || corner == .bottomRight
+        let isTop = corner == .topLeft || corner == .topRight
+        return NSRect(
+            x: isRight ? bounds.maxX - cornerSize : bounds.minX,
+            y: isTop ? bounds.maxY - cornerSize : bounds.minY,
+            width: cornerSize,
+            height: cornerSize
+        )
     }
 }

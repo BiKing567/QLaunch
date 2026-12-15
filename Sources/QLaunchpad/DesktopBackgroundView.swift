@@ -273,21 +273,22 @@ private actor PrivateWallpaperRenderer {
             return nil
         }
 
-        let boundsWidth = CGDisplayBounds(displayID).width
-        let pointWidth: CGFloat
-        if boundsWidth > 0 {
-            pointWidth = boundsWidth
-        } else {
-            let pixelsWide = CGFloat(CGDisplayPixelsWide(displayID))
-            let safeScale = max(1.0, backingScale)
-            pointWidth = pixelsWide > 0 ? (pixelsWide / safeScale) : 1710
-        }
         return render(
             image: capturedImage,
             blurRadius: blurRadius,
             saturation: saturation,
-            pointWidth: max(1, pointWidth)
+            pointWidth: displayPointWidth(displayID: displayID, backingScale: backingScale)
         )
+    }
+
+    private func displayPointWidth(displayID: CGDirectDisplayID, backingScale: CGFloat) -> CGFloat {
+        let boundsWidth = CGDisplayBounds(displayID).width
+        if boundsWidth > 0 {
+            return max(1, boundsWidth)
+        }
+        let pixelsWide = CGFloat(CGDisplayPixelsWide(displayID))
+        let safeScale = max(1.0, backingScale)
+        return max(1, pixelsWide > 0 ? (pixelsWide / safeScale) : 1710)
     }
 
     private func render(
@@ -357,15 +358,6 @@ private actor PrivateWallpaperRenderer {
         case .screen:
             return nil
         case .custom:
-            let boundsWidth = CGDisplayBounds(displayID).width
-            let pointWidth: CGFloat
-            if boundsWidth > 0 {
-                pointWidth = boundsWidth
-            } else {
-                let pixelsWide = CGFloat(CGDisplayPixelsWide(displayID))
-                let safeScale = max(1.0, backingScale)
-                pointWidth = pixelsWide > 0 ? (pixelsWide / safeScale) : 1710
-            }
             guard let customURL,
                   let image = WallpaperFileSource.loadCGImage(
                       from: customURL,
@@ -382,7 +374,7 @@ private actor PrivateWallpaperRenderer {
                 image: image,
                 blurRadius: blurRadius,
                 saturation: BackgroundVisualTokens.saturation,
-                pointWidth: max(1, pointWidth)
+                pointWidth: displayPointWidth(displayID: displayID, backingScale: backingScale)
             )
         }
     }
@@ -653,9 +645,7 @@ final class DesktopBackgroundView: NSView {
     func clearCacheAndReload() {
         captureGeneration += 1
         captureTask?.cancel()
-        wallpaperImageView.image = nil
-        wallpaperImageView.isHidden = true
-        visualEffectView.isHidden = false
+        showLiveBlurFallback()
         preparedScreenIdentifier = nil
         updateLayersForMode(LaunchpadBackgroundPreferences.mode)
 
@@ -680,9 +670,7 @@ final class DesktopBackgroundView: NSView {
             captureTask?.cancel()
             captureTask = nil
             preparedScreenIdentifier = screenIdentifier
-            wallpaperImageView.image = nil
-            wallpaperImageView.isHidden = true
-            visualEffectView.isHidden = false
+            showLiveBlurFallback()
             visualEffectView.state = .active
             visualEffectView.alphaValue = 1
             applyLiveBlurRadius()
@@ -691,9 +679,7 @@ final class DesktopBackgroundView: NSView {
 
         if screenChanged {
             preparedScreenIdentifier = screenIdentifier
-            wallpaperImageView.image = nil
-            wallpaperImageView.isHidden = true
-            visualEffectView.isHidden = false
+            showLiveBlurFallback()
         } else if !replaceExisting, mode != .screen,
                   wallpaperImageView.image != nil || captureTask != nil {
             // Reuse either the cached image or an in-flight capture for this display.
@@ -746,21 +732,19 @@ final class DesktopBackgroundView: NSView {
             }
 
             guard !keepPrevious else { return }
-            self.wallpaperImageView.image = nil
-            self.wallpaperImageView.isHidden = true
-            self.visualEffectView.isHidden = false
+            self.showLiveBlurFallback()
             self.applyLiveBlurRadius()
         }
     }
 
+    private func showLiveBlurFallback() {
+        wallpaperImageView.image = nil
+        wallpaperImageView.isHidden = true
+        visualEffectView.isHidden = false
+    }
+
     func prepareForPresentation() {
-        layer?.removeAllAnimations()
-        wallpaperImageView.layer?.removeAnimation(forKey: "wallpaperOpacity")
-        visualEffectView.layer?.removeAnimation(forKey: "liveBlurOpacity")
-        alphaValue = 0
-        wallpaperImageView.alphaValue = 1
-        visualEffectView.alphaValue = 1
-        applyLiveBlurRadius()
+        resetPresentationState(alpha: 0)
     }
 
     func animateWallpaperIn(duration: CFTimeInterval = 0.64) {
@@ -772,10 +756,14 @@ final class DesktopBackgroundView: NSView {
     }
 
     func showWallpaperImmediately() {
+        resetPresentationState(alpha: 1)
+    }
+
+    private func resetPresentationState(alpha: CGFloat) {
         layer?.removeAllAnimations()
         wallpaperImageView.layer?.removeAnimation(forKey: "wallpaperOpacity")
         visualEffectView.layer?.removeAnimation(forKey: "liveBlurOpacity")
-        alphaValue = 1
+        alphaValue = alpha
         wallpaperImageView.alphaValue = 1
         visualEffectView.alphaValue = 1
         applyLiveBlurRadius()

@@ -378,7 +378,7 @@ enum LaunchpadPageIndicatorHitArea {
 }
 
 @MainActor
-final class LaunchpadContainerView: NSView {
+final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     private let store: AppStore
     private let backgroundView: DesktopBackgroundView
     private let backdropView: FolderDepthBackdropView
@@ -430,218 +430,14 @@ final class LaunchpadContainerView: NSView {
         addSubview(dragFolderHostView)
         addSubview(overlayView)
         addSubview(folderTitleView)
-        metalView.onUpdateFolderPlates = { [weak self] plates, backdropAlpha in
-            guard let self else { return [] }
-            let fgPlates = plates.filter { $0.id.hasPrefix("opened-folder") }
-            let dragPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && $0.isIsolated }
-            let bgPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && !$0.isIsolated }
-
-            let isNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
-            if let pending = self.pendingBackdropPlates,
-               pending.folderID == self.metalView.activeFolderTransitionID,
-               !fgPlates.isEmpty,
-               self.metalView.isFolderTransitionActive {
-                self.backgroundFolderHostView.usesNativeGlassBlur = isNativeGlassBlur
-                self.backgroundFolderHostView.usesUnifiedBackdropBlur = !isNativeGlassBlur
-                    && (IconRenderQuality.current == .quality)
-                    && self.backdropView.isReady && !self.backdropView.isHidden
-                self.backgroundFolderHostView.update(plates: pending.plates, removeUnused: true)
-                self.backgroundFolderHostView.setPlateHidden(true, for: pending.folderID)
-                self.pendingBackdropPlates = nil
-            }
-
-            let retainsDepthPlates = IconRenderQuality.current == .quality
-                && self.backdropView.isReady && !self.backdropView.isHidden
-                && (self.store.openedFolderID != nil || self.metalView.isFolderTransitionActive)
-            let shouldRemoveUnused = !retainsDepthPlates
-            var bgSeedImages: [String: [String: CGImage]]?
-            if let settling = self.metalView.settlingFolderPreviewSeeds, !settling.images.isEmpty {
-                bgSeedImages = [settling.folderID: settling.images]
-            }
-            if !bgPlates.isEmpty || shouldRemoveUnused {
-                self.backgroundFolderHostView.update(
-                    plates: bgPlates,
-                    removeUnused: shouldRemoveUnused,
-                    seedImagesByID: bgSeedImages
-                )
-            }
-
-            var fgSeedImages: [String: [String: CGImage]] = [:]
-            if self.metalView.isFolderTransitionActive,
-               let sourceID = self.metalView.activeFolderTransitionID {
-                var seedImages: [String: CGImage] = self.metalView.activeFolderTransitionRetainedPreviews ?? [:]
-                let sourcePreviews = self.backgroundFolderHostView.previewImages(for: sourceID)
-                seedImages.merge(sourcePreviews) { current, _ in current }
-                if !seedImages.isEmpty {
-                    fgSeedImages["opened-folder-" + sourceID] = seedImages
-                    fgSeedImages["opened-folder"] = seedImages
-                }
-            }
-            let foregroundOwnedPreviewIDs = self.foregroundFolderHostView.update(
-                plates: fgPlates,
-                seedImagesByID: fgSeedImages,
-                tracksPreviewOwnership: true
-            )
-            self.dragFolderHostView.update(plates: dragPlates, removeUnused: true)
-
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            if backdropAlpha > 0.005 {
-                self.fullScreenDimView.frame = self.bounds
-                self.fullScreenDimView.alphaValue = CGFloat(backdropAlpha)
-                self.fullScreenDimView.isHidden = false
-            } else {
-                self.fullScreenDimView.alphaValue = 0
-                self.fullScreenDimView.isHidden = true
-            }
-            CATransaction.commit()
-            return foregroundOwnedPreviewIDs
-        }
-        metalView.areClosingFolderPreviewsReady = { [weak self] folderID in
-            self?.backgroundFolderHostView.hasReadyPreviews(for: folderID) ?? false
-        }
-        metalView.onLookupFolderPreviewImages = { [weak self] folderID in
-            self?.backgroundFolderHostView.previewImages(for: folderID) ?? [:]
-        }
-        metalView.onLookupForegroundFolderPreviewImages = { [weak self] folderID in
-            guard let self else { return [:] }
-            let specific = self.foregroundFolderHostView.previewImages(for: "opened-folder-" + folderID)
-            if !specific.isEmpty { return specific }
-            return self.foregroundFolderHostView.previewImages(for: "opened-folder")
-        }
-        metalView.onUpdateFolderTitleTransition = { [weak self] state in
-            self?.folderTitleView.update(state: state)
-        }
-        metalView.onFolderTransitionBakeBackdrop = { [weak self] folderID, generation, rootItems, pageOffset, canvasScale, canvasPan, canvasAdaptive in
-            guard let self else { return }
-            guard let device = self.metalView.device else { return }
-            let scale = self.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            let isAlreadyOpen = self.store.openedFolderID != nil
-                && !self.metalView.isPreparingFolderOpen
-                && !self.metalView.isFolderTransitionActive
-            self.backdropView.bake(
-                device: device,
-                commandQueue: self.metalView.commandQueue,
-                boundsSize: self.bounds.size,
-                scale: scale,
-                initialProgress: isAlreadyOpen ? 1.0 : 0.0,
-                initialMaterialProgress: isAlreadyOpen ? 1.0 : 0.0
-            ) { commandBuffer, targetTexture in
-                guard generation == self.metalView.folderTransitionGeneration else { return }
-                let bgPlates = self.metalView.renderBackdropRootGrid(
-                    to: targetTexture,
-                    commandBuffer: commandBuffer,
-                    excluding: folderID,
-                    items: rootItems,
-                    pageOffset: pageOffset,
-                    canvasScale: canvasScale,
-                    canvasPan: canvasPan,
-                    canvasAdaptive: canvasAdaptive
-                )
-                let isNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
-                let maskRects: [CGRect]
-                if isNativeGlassBlur {
-                    maskRects = []
-                } else {
-                    maskRects = bgPlates.compactMap { plate -> CGRect? in
-                        guard !plate.id.hasPrefix("opened-folder"),
-                              !plate.isIsolated,
-                              plate.id != folderID,
-                              plate.rect.width >= 1,
-                              plate.rect.height >= 1,
-                              plate.alpha > 0.005 else {
-                            return nil
-                        }
-                        return plate.rect
-                    }
-                }
-                self.backdropView.setFolderMaskRects(maskRects)
-                if self.metalView.isFolderTransitionActive || !self.metalView.isPreparingFolderOpen {
-                    if !bgPlates.isEmpty {
-                        self.backgroundFolderHostView.usesNativeGlassBlur = isNativeGlassBlur
-                        self.backgroundFolderHostView.usesUnifiedBackdropBlur = !isNativeGlassBlur
-                            && (IconRenderQuality.current == .quality)
-                            && self.backdropView.isReady && !self.backdropView.isHidden
-                        self.backgroundFolderHostView.update(plates: bgPlates, removeUnused: true)
-                        self.backgroundFolderHostView.setPlateHidden(true, for: folderID)
-                    }
-                } else {
-                    self.pendingBackdropPlates = (folderID: folderID, plates: bgPlates)
-                }
-            }
-        }
-        metalView.onFolderTransitionProgress = { [weak self] progress, materialProgress in
-            guard let self else { return }
-            self.backdropView.updateProgress(progress, materialProgress: materialProgress)
-            let isNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
-            let unified = !isNativeGlassBlur
-                && (IconRenderQuality.current == .quality)
-                && self.backdropView.isReady && !self.backdropView.isHidden
-            if self.backgroundFolderHostView.usesUnifiedBackdropBlur != unified {
-                self.backgroundFolderHostView.usesUnifiedBackdropBlur = unified
-            }
-            if self.backgroundFolderHostView.usesNativeGlassBlur != isNativeGlassBlur {
-                self.backgroundFolderHostView.usesNativeGlassBlur = isNativeGlassBlur
-            }
-            let sink = FolderDepthBackdropView.sinkTransform(progress: progress)
-            self.backgroundFolderHostView.applySinkTransform(
-                sink.transform,
-                progress: progress,
-                materialProgress: materialProgress
-            )
-        }
-        metalView.isDepthBackdropActive = { [weak self] in
-            guard let self else { return false }
-            return self.backdropView.isReady && !self.backdropView.isHidden
-        }
-        metalView.isDepthBackdropBaking = { [weak self] in
-            guard let self else { return false }
-            return self.backdropView.isBaking
-        }
-        metalView.isDepthBackdropFailed = { [weak self] in
-            guard let self else { return false }
-            return self.backdropView.bakeFailed
-        }
+        metalView.folderCoordinator = self
         backdropView.onReadyChange = { [weak self] isReady in
             guard let self else { return }
             if !isReady {
                 self.pendingBackdropPlates = nil
             }
-            let isNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
-            self.backgroundFolderHostView.usesNativeGlassBlur = isNativeGlassBlur
-            self.backgroundFolderHostView.usesUnifiedBackdropBlur = !isNativeGlassBlur
-                && isReady && (IconRenderQuality.current == .quality)
+            self.syncFolderBlurMode(isReady: isReady)
             self.metalView.handleBackdropReady(isReady: isReady)
-        }
-        metalView.onFolderDepthBackdropDismiss = { [weak self] in
-            guard let self else { return }
-            self.pendingBackdropPlates = nil
-            self.backdropView.dismiss()
-            self.backgroundFolderHostView.resetSinkTransform()
-            self.foregroundFolderHostView.setAllPlatesHidden(true)
-        }
-        metalView.onFolderTransitionWillSettle = { [weak self] generation in
-            guard let self else { return }
-            guard generation == self.metalView.folderTransitionGeneration else { return }
-            if self.store.openedFolderID == nil {
-                self.pendingBackdropPlates = nil
-                self.backdropView.hideVisuals()
-                self.backgroundFolderHostView.resetSinkTransform()
-                self.foregroundFolderHostView.setAllPlatesHidden(true)
-                self.dragFolderHostView.removeAllPlates()
-            }
-        }
-        metalView.onFolderTransitionEnd = { [weak self] generation in
-            guard let self else { return }
-            guard generation == self.metalView.folderTransitionGeneration else { return }
-            guard !self.metalView.isFolderTransitionActive else { return }
-            if self.store.openedFolderID == nil {
-                self.pendingBackdropPlates = nil
-                self.backdropView.dismiss()
-                self.backgroundFolderHostView.resetSinkTransform()
-                self.foregroundFolderHostView.setAllPlatesHidden(true)
-                self.dragFolderHostView.removeAllPlates()
-            }
         }
         metalView.onAppearanceCrossfadeProgress = { [weak self] progress, fromApp, toApp in
             guard let self else { return }
@@ -752,11 +548,214 @@ final class LaunchpadContainerView: NSView {
     }
 
     @objc private func renderQualityChangedNote() {
+        syncFolderBlurMode()
+    }
+
+    // MARK: - LaunchpadFolderCoordinating
+
+    private func syncFolderBlurMode(isReady: Bool? = nil) {
         let isNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
-        backgroundFolderHostView.usesNativeGlassBlur = isNativeGlassBlur
-        backgroundFolderHostView.usesUnifiedBackdropBlur = !isNativeGlassBlur
-            && (IconRenderQuality.current == .quality)
-            && backdropView.isReady && !backdropView.isHidden
+        let ready = isReady ?? (backdropView.isReady && !backdropView.isHidden)
+        let unified = !isNativeGlassBlur && (IconRenderQuality.current == .quality) && ready
+        if backgroundFolderHostView.usesNativeGlassBlur != isNativeGlassBlur {
+            backgroundFolderHostView.usesNativeGlassBlur = isNativeGlassBlur
+        }
+        if backgroundFolderHostView.usesUnifiedBackdropBlur != unified {
+            backgroundFolderHostView.usesUnifiedBackdropBlur = unified
+        }
+    }
+
+    private func isVisibleBackgroundPlate(_ plate: FolderPlateModel, excluding excludedID: String? = nil) -> Bool {
+        !plate.id.hasPrefix("opened-folder")
+            && !plate.isIsolated
+            && plate.id != excludedID
+            && plate.rect.width >= 1
+            && plate.rect.height >= 1
+            && plate.alpha > 0.005
+    }
+
+    private func resetFolderPresentationVisuals(dismissBackdrop: Bool, clearDragPlates: Bool) {
+        pendingBackdropPlates = nil
+        if dismissBackdrop {
+            backdropView.dismiss()
+        } else {
+            backdropView.hideVisuals()
+        }
+        backgroundFolderHostView.resetSinkTransform()
+        foregroundFolderHostView.setAllPlatesHidden(true)
+        if clearDragPlates {
+            dragFolderHostView.removeAllPlates()
+        }
+    }
+
+    var isDepthBackdropActive: Bool {
+        backdropView.isReady && !backdropView.isHidden
+    }
+
+    var isDepthBackdropBaking: Bool {
+        backdropView.isBaking
+    }
+
+    var isDepthBackdropFailed: Bool {
+        backdropView.bakeFailed
+    }
+
+    func updateFolderPlates(_ plates: [FolderPlateModel], backdropAlpha: Float) -> Set<String> {
+        let fgPlates = plates.filter { $0.id.hasPrefix("opened-folder") }
+        let dragPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && $0.isIsolated }
+        let bgPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && !$0.isIsolated }
+
+        if let pending = pendingBackdropPlates,
+           pending.folderID == metalView.activeFolderTransitionID,
+           !fgPlates.isEmpty,
+           metalView.isFolderTransitionActive {
+            syncFolderBlurMode()
+            backgroundFolderHostView.update(plates: pending.plates, removeUnused: true)
+            backgroundFolderHostView.setPlateHidden(true, for: pending.folderID)
+            pendingBackdropPlates = nil
+        }
+
+        let retainsDepthPlates = IconRenderQuality.current == .quality
+            && isDepthBackdropActive
+            && (store.openedFolderID != nil || metalView.isFolderTransitionActive)
+        let shouldRemoveUnused = !retainsDepthPlates
+        var bgSeedImages: [String: [String: CGImage]]?
+        if let settling = metalView.settlingFolderPreviewSeeds, !settling.images.isEmpty {
+            bgSeedImages = [settling.folderID: settling.images]
+        }
+        if !bgPlates.isEmpty || shouldRemoveUnused {
+            backgroundFolderHostView.update(
+                plates: bgPlates,
+                removeUnused: shouldRemoveUnused,
+                seedImagesByID: bgSeedImages
+            )
+        }
+
+        var fgSeedImages: [String: [String: CGImage]] = [:]
+        if metalView.isFolderTransitionActive,
+           let sourceID = metalView.activeFolderTransitionID {
+            var seedImages: [String: CGImage] = metalView.activeFolderTransitionRetainedPreviews ?? [:]
+            let sourcePreviews = backgroundFolderHostView.previewImages(for: sourceID)
+            seedImages.merge(sourcePreviews) { current, _ in current }
+            if !seedImages.isEmpty {
+                fgSeedImages["opened-folder-" + sourceID] = seedImages
+                fgSeedImages["opened-folder"] = seedImages
+            }
+        }
+        let foregroundOwnedPreviewIDs = foregroundFolderHostView.update(
+            plates: fgPlates,
+            seedImagesByID: fgSeedImages,
+            tracksPreviewOwnership: true
+        )
+        dragFolderHostView.update(plates: dragPlates, removeUnused: true)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if backdropAlpha > 0.005 {
+            fullScreenDimView.frame = bounds
+            fullScreenDimView.alphaValue = CGFloat(backdropAlpha)
+            fullScreenDimView.isHidden = false
+        } else {
+            fullScreenDimView.alphaValue = 0
+            fullScreenDimView.isHidden = true
+        }
+        CATransaction.commit()
+        return foregroundOwnedPreviewIDs
+    }
+
+    func areClosingFolderPreviewsReady(for folderID: String) -> Bool {
+        backgroundFolderHostView.hasReadyPreviews(for: folderID)
+    }
+
+    func lookupFolderPreviewImages(for folderID: String) -> [String: CGImage] {
+        backgroundFolderHostView.previewImages(for: folderID)
+    }
+
+    func lookupForegroundFolderPreviewImages(for folderID: String) -> [String: CGImage] {
+        let specific = foregroundFolderHostView.previewImages(for: "opened-folder-" + folderID)
+        if !specific.isEmpty { return specific }
+        return foregroundFolderHostView.previewImages(for: "opened-folder")
+    }
+
+    func updateFolderTitleTransition(_ state: FolderTitleTransitionState?) {
+        folderTitleView.update(state: state)
+    }
+
+    func bakeFolderTransitionBackdrop(
+        folderID: String,
+        generation: UInt64,
+        rootItems: [LaunchpadItem],
+        pageOffset: Double,
+        canvasScale: CGFloat,
+        canvasPan: CGPoint,
+        canvasAdaptive: Bool
+    ) {
+        guard let device = metalView.device else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let isAlreadyOpen = store.openedFolderID != nil
+            && !metalView.isPreparingFolderOpen
+            && !metalView.isFolderTransitionActive
+        backdropView.bake(
+            device: device,
+            commandQueue: metalView.commandQueue,
+            boundsSize: bounds.size,
+            scale: scale,
+            initialProgress: isAlreadyOpen ? 1.0 : 0.0,
+            initialMaterialProgress: isAlreadyOpen ? 1.0 : 0.0
+        ) { [weak self] commandBuffer, targetTexture in
+            guard let self, generation == self.metalView.folderTransitionGeneration else { return }
+            let bgPlates = self.metalView.renderBackdropRootGrid(
+                to: targetTexture,
+                commandBuffer: commandBuffer,
+                excluding: folderID,
+                items: rootItems,
+                pageOffset: pageOffset,
+                canvasScale: canvasScale,
+                canvasPan: canvasPan,
+                canvasAdaptive: canvasAdaptive
+            )
+            let isNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
+            let maskRects = isNativeGlassBlur
+                ? []
+                : bgPlates.compactMap { self.isVisibleBackgroundPlate($0, excluding: folderID) ? $0.rect : nil }
+            self.backdropView.setFolderMaskRects(maskRects)
+            if self.metalView.isFolderTransitionActive || !self.metalView.isPreparingFolderOpen {
+                if !bgPlates.isEmpty {
+                    self.syncFolderBlurMode()
+                    self.backgroundFolderHostView.update(plates: bgPlates, removeUnused: true)
+                    self.backgroundFolderHostView.setPlateHidden(true, for: folderID)
+                }
+            } else {
+                self.pendingBackdropPlates = (folderID: folderID, plates: bgPlates)
+            }
+        }
+    }
+
+    func updateFolderTransitionProgress(_ progress: CGFloat, materialProgress: CGFloat) {
+        backdropView.updateProgress(progress, materialProgress: materialProgress)
+        syncFolderBlurMode()
+        let sink = FolderDepthBackdropView.sinkTransform(progress: progress)
+        backgroundFolderHostView.applySinkTransform(
+            sink.transform,
+            progress: progress,
+            materialProgress: materialProgress
+        )
+    }
+
+    func dismissFolderDepthBackdrop() {
+        resetFolderPresentationVisuals(dismissBackdrop: true, clearDragPlates: false)
+    }
+
+    func folderTransitionWillSettle(generation: UInt64) {
+        guard generation == metalView.folderTransitionGeneration, store.openedFolderID == nil else { return }
+        resetFolderPresentationVisuals(dismissBackdrop: false, clearDragPlates: true)
+    }
+
+    func folderTransitionDidEnd(generation: UInt64) {
+        guard generation == metalView.folderTransitionGeneration,
+              !metalView.isFolderTransitionActive,
+              store.openedFolderID == nil else { return }
+        resetFolderPresentationVisuals(dismissBackdrop: true, clearDragPlates: true)
     }
 
     @objc private func presentationNote(_ note: Notification) {

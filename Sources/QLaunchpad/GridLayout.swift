@@ -318,27 +318,14 @@ struct GridMetrics {
         hitRadiusScale: CGFloat = 0.62
     ) -> (page: Int, localIndex: Int)? {
         let topPoint = CGPoint(x: point.x, y: size.height - point.y)
-
-        // Find nearest page whose grid could contain this x.
-        let relative = (topPoint.x - gridLeft) / max(size.width, 1) + pageOffset
-        let page = Int(floor(relative + 1e-6))
-        guard page >= 0 else { return nil }
-
-        let pageShift = CGFloat(Double(page) - pageOffset) * size.width
-        let localX = topPoint.x - gridLeft - pageShift
-        let localY = topPoint.y - gridTop
-        let column = Int(floor(localX / cellWidth))
-        let row = Int(floor(localY / cellHeight))
-        guard row >= 0, row < Self.rows, column >= 0, column < Self.columns else { return nil }
+        guard let cell = gridCell(topPoint: topPoint, pageOffset: pageOffset) else { return nil }
 
         // Require hit near the icon (not the entire cell).
-        let iconCx = cellWidth * (CGFloat(column) + 0.5)
-        let iconCy = cellHeight * (CGFloat(row) + 0.5)
-        let dx = localX - iconCx
-        let dy = localY - iconCy
+        let dx = cell.localX - cellWidth * (CGFloat(cell.column) + 0.5)
+        let dy = cell.localY - cellHeight * (CGFloat(cell.row) + 0.5)
         let hitRadius = iconSize * hitRadiusScale
         guard (dx * dx + dy * dy) <= hitRadius * hitRadius else { return nil }
-        return (page, row * Self.columns + column)
+        return (cell.page, cell.row * Self.columns + cell.column)
     }
 
     /// Hit-test that returns the grid slot for the containing cell (including gaps and padding),
@@ -347,6 +334,14 @@ struct GridMetrics {
         topPoint: CGPoint,
         pageOffset: Double
     ) -> (page: Int, localIndex: Int)? {
+        guard let cell = gridCell(topPoint: topPoint, pageOffset: pageOffset) else { return nil }
+        return (cell.page, cell.row * Self.columns + cell.column)
+    }
+
+    private func gridCell(
+        topPoint: CGPoint,
+        pageOffset: Double
+    ) -> (page: Int, column: Int, row: Int, localX: CGFloat, localY: CGFloat)? {
         let relative = (topPoint.x - gridLeft) / max(size.width, 1) + pageOffset
         let page = Int(floor(relative + 1e-6))
         guard page >= 0 else { return nil }
@@ -357,6 +352,6 @@ struct GridMetrics {
         let column = Int(floor(localX / cellWidth))
         let row = Int(floor(localY / cellHeight))
         guard row >= 0, row < Self.rows, column >= 0, column < Self.columns else { return nil }
-        return (page, row * Self.columns + column)
+        return (page, column, row, localX, localY)
     }
 }

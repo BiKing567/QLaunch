@@ -106,9 +106,10 @@ final class TextAtlas: @unchecked Sendable {
 
         let uiFont = CTFontCreateWithName(fontName as CFString, pixelFontSize, nil)
 
-        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
-        let textColor = CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1])!
-        let shadowColor = CGColor(colorSpace: colorSpace, components: [0, 0, 0, Self.shadowOpacity])!
+        let colorSpace = IconPixelHelpers.displayP3
+        let textColor = CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1]) ?? NSColor.white.cgColor
+        let shadowColor = CGColor(colorSpace: colorSpace, components: [0, 0, 0, Self.shadowOpacity])
+            ?? NSColor(white: 0, alpha: Self.shadowOpacity).cgColor
         let rasterBytesPerPixel = 4
         let textureBytesPerPixel = options.useUnorm8 ? 4 : 4 * MemoryLayout<Float16>.size
 
@@ -210,8 +211,7 @@ final class TextAtlas: @unchecked Sendable {
         func beginSheet() -> Bool {
             guard let context = Self.makeGammaContext(
                 width: atlasWidth,
-                height: atlasHeight,
-                colorSpace: colorSpace
+                height: atlasHeight
             ) else { return false }
             currentContext = context
             linearSheet = options.useUnorm8
@@ -310,7 +310,6 @@ final class TextAtlas: @unchecked Sendable {
                     shadowOffset: shadowOffsetPx,
                     shadowBlur: shadowBlurPx,
                     shadowColor: shadowColor,
-                    colorSpace: colorSpace,
                     linearSheet: &linearSheet,
                     atlasWidth: atlasWidth
                 )
@@ -338,20 +337,9 @@ final class TextAtlas: @unchecked Sendable {
         finishSheet()
     }
 
-    private static func configureTextRaster(_ context: CGContext) {
-        context.setShouldSmoothFonts(false)
-        context.setAllowsFontSmoothing(false)
-        context.setShouldAntialias(true)
-        context.setAllowsAntialiasing(true)
-        context.setAllowsFontSubpixelPositioning(true)
-        context.setAllowsFontSubpixelQuantization(true)
-        context.textMatrix = .identity
-    }
-
     private static func makeGammaContext(
         width: Int,
-        height: Int,
-        colorSpace: CGColorSpace
+        height: Int
     ) -> CGContext? {
         guard let context = CGContext(
             data: nil,
@@ -359,11 +347,17 @@ final class TextAtlas: @unchecked Sendable {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
-            space: colorSpace,
+            space: IconPixelHelpers.displayP3,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
         context.clear(CGRect(x: 0, y: 0, width: width, height: height))
-        configureTextRaster(context)
+        context.setShouldSmoothFonts(false)
+        context.setAllowsFontSmoothing(false)
+        context.setShouldAntialias(true)
+        context.setAllowsAntialiasing(true)
+        context.setAllowsFontSubpixelPositioning(true)
+        context.setAllowsFontSubpixelQuantization(true)
+        context.textMatrix = .identity
         return context
     }
 
@@ -410,13 +404,12 @@ final class TextAtlas: @unchecked Sendable {
         shadowOffset: CGSize,
         shadowBlur: CGFloat,
         shadowColor: CGColor,
-        colorSpace: CGColorSpace,
         linearSheet: inout [Float16],
         atlasWidth: Int
     ) {
         guard
-            let shadowCtx = makeGammaContext(width: width, height: height, colorSpace: colorSpace),
-            let textCtx = makeGammaContext(width: width, height: height, colorSpace: colorSpace)
+            let shadowCtx = makeGammaContext(width: width, height: height),
+            let textCtx = makeGammaContext(width: width, height: height)
         else { return }
 
         let dest = CGRect(x: 0, y: 0, width: width, height: height)

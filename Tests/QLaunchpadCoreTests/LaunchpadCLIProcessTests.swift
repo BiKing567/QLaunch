@@ -3,7 +3,25 @@ import XCTest
 @testable import QLaunchpadCore
 
 final class LaunchpadCLIProcessTests: XCTestCase {
-    private let dryRunDomain = "com.qzrzz.qlaunchpad.tests.cli-dry-run"
+    private let dryRunDomain = "com.qzrzz.qlaunchpad.tests.cli.\(UUID().uuidString)"
+    private let cliHomeDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("qlaunch-cli-tests-\(UUID().uuidString)", isDirectory: true)
+
+    private var backupURL: URL {
+        cliHomeDirectory.appendingPathComponent("Library/Application Support/QLaunch/layout.backup.json")
+    }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let home = cliHomeDirectory
+        try FileManager.default.createDirectory(
+            at: backupURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        addTeardownBlock {
+            try FileManager.default.removeItem(at: home)
+        }
+    }
 
     override func tearDown() {
         clearLayoutDomain(dryRunDomain)
@@ -208,16 +226,7 @@ final class LaunchpadCLIProcessTests: XCTestCase {
         XCTAssertEqual(exportedPages[1].id, "cli-page-2")
         XCTAssertEqual(exportedPages[1].itemIDs, secondPageApps)
 
-        let backupURL = LaunchpadPreferenceStore.layoutBackupFileURL(domain: dryRunDomain)
-        let backupExistedBefore = FileManager.default.fileExists(atPath: backupURL.path)
-        let previousBackupData = backupExistedBefore ? try? Data(contentsOf: backupURL) : nil
-        defer {
-            if let previousBackupData {
-                try? previousBackupData.write(to: backupURL, options: .atomic)
-            } else if !backupExistedBefore {
-                try? FileManager.default.removeItem(at: backupURL)
-            }
-        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupURL.path))
 
         // Keep pre-import custom pages active in the domain so `import` also proves
         // its pre-import backup preserves paginationType and custom page boundaries.
@@ -228,7 +237,7 @@ final class LaunchpadCLIProcessTests: XCTestCase {
                 LaunchpadCustomPage(id: "imported-page-a", itemIDs: firstPageApps),
                 LaunchpadCustomPage(id: "imported-page-b", itemIDs: secondPageApps),
             ] + trailingPages,
-            items: appIDs.map { .app(id: $0) }
+            items: (secondPageApps + firstPageApps + appIDs.dropFirst(2)).map { .app(id: $0) }
         )
         let importData = try LaunchpadLayoutDocument.makeEncoder(pretty: false).encode(importDoc)
         let importJSON = try XCTUnwrap(String(data: importData, encoding: .utf8))
@@ -245,9 +254,9 @@ final class LaunchpadCLIProcessTests: XCTestCase {
         let storedPages = try LaunchpadPreferenceStore.decodePages(storedPagesData)
         XCTAssertGreaterThanOrEqual(storedPages.count, 2)
         XCTAssertEqual(storedPages[0].id, "imported-page-a")
-        XCTAssertEqual(storedPages[0].itemIDs, firstPageApps)
+        XCTAssertEqual(storedPages[0].itemIDs, secondPageApps)
         XCTAssertEqual(storedPages[1].id, "imported-page-b")
-        XCTAssertEqual(storedPages[1].itemIDs, secondPageApps)
+        XCTAssertEqual(storedPages[1].itemIDs, firstPageApps)
 
         let backupData = try Data(contentsOf: backupURL)
         let backupDoc = try LaunchpadLayoutDocument.makeDecoder().decode(
@@ -256,6 +265,45 @@ final class LaunchpadCLIProcessTests: XCTestCase {
         )
         XCTAssertEqual(backupDoc.paginationType, .customPages)
         XCTAssertEqual(backupDoc.pages?.first?.id, "cli-page-1")
+    }
+
+    func testCustomPagingMergeAppendsAppsReferencedOnlyByStalePages() throws {
+        let export = try runCLI(["export", "--domain", dryRunDomain, "--compact", "--no-catalog"])
+        XCTAssertEqual(export.exitCode, 0, export.stderr)
+        let baseline = try LaunchpadLayoutDocument.makeDecoder().decode(
+            LaunchpadLayoutDocument.self, from: Data(export.stdout.utf8)
+        )
+        let appIDs = baseline.items.compactMap { item -> String? in
+            if case .app(let id) = item { return id }
+            return nil
+        }
+        guard appIDs.count >= 2 else {
+            throw XCTSkip("Requires at least 2 scanned apps for custom paging CLI test")
+        }
+        let first = appIDs[0]
+        let leftover = appIDs[1]
+        let document = LaunchpadLayoutDocument(
+            paginationType: .customPages,
+            pages: [LaunchpadCustomPage(id: "merge-page", itemIDs: [leftover, first])],
+            items: [.app(id: first)],
+            hidden: Array(appIDs.dropFirst(2))
+        )
+        let json = try LaunchpadLayoutDocument.makeEncoder(pretty: false).encode(document)
+        let stdin = String(decoding: json, as: UTF8.self)
+        let args = ["import", "--merge", "--domain", dryRunDomain, "--in", "-"]
+        let dryRun = try runCLI(args + ["--dry-run"], stdin: stdin)
+        XCTAssertEqual(dryRun.exitCode, 0, dryRun.stderr)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupURL.path))
+
+        let applied = try runCLI(args, stdin: stdin)
+        XCTAssertEqual(applied.exitCode, 0, applied.stderr)
+        XCTAssertTrue(applied.stdout.contains("appendedLeftover: \(leftover)\n"), applied.stdout)
+        XCTAssertEqual(dryRun.stdout, applied.stdout + "wouldWriteDomain: \(dryRunDomain)\n")
+        let stored = LaunchpadPreferenceStore.readLayout(domain: dryRunDomain)
+        let storedPages = try LaunchpadPreferenceStore.decodePages(XCTUnwrap(stored.pagesData))
+        XCTAssertEqual(stored.itemOrder, [first, leftover])
+        XCTAssertEqual(storedPages.first?.id, "merge-page")
+        XCTAssertEqual(storedPages.flatMap(\.itemIDs), [first, leftover])
     }
 
     func testNoPathsFolderIDAndReplaceRecoversCorruptPages() throws {
@@ -308,12 +356,12 @@ final class LaunchpadCLIProcessTests: XCTestCase {
         XCTAssertEqual(dryRun.exitCode, 0, dryRun.stderr)
         XCTAssertEqual(LaunchpadPreferenceStore.readLayout(domain: dryRunDomain).pagesData, corrupt.pagesData)
 
-        let backupURL = LaunchpadPreferenceStore.layoutBackupFileURL(domain: dryRunDomain)
-        let backup = try? Data(contentsOf: backupURL)
+        let backup = try Data(contentsOf: XCTUnwrap(canonicalFixtureURL()))
+        try backup.write(to: backupURL, options: .atomic)
         let replace = try runCLI(["import", "--replace", "--domain", dryRunDomain, "--in", "-"], stdin: export.stdout)
         XCTAssertEqual(replace.exitCode, 0, replace.stderr)
         XCTAssertTrue(replace.stderr.contains("skipping layout backup"), replace.stderr)
-        XCTAssertEqual(try? Data(contentsOf: backupURL), backup)
+        XCTAssertEqual(try Data(contentsOf: backupURL), backup)
         let recovered = LaunchpadPreferenceStore.readLayout(domain: dryRunDomain)
         let recoveredPages = try LaunchpadPreferenceStore.decodePages(XCTUnwrap(recovered.pagesData))
         XCTAssertEqual(recoveredPages, pages)
@@ -330,6 +378,9 @@ final class LaunchpadCLIProcessTests: XCTestCase {
         let process = Process()
         process.executableURL = binary
         process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["CFFIXED_USER_HOME"] = cliHomeDirectory.path
+        process.environment = environment
         let stdout = Pipe()
         let stderr = Pipe()
         process.standardOutput = stdout

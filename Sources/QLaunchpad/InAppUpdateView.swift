@@ -108,32 +108,18 @@ struct InAppUpdateView: View {
         switch updater.inAppUpdateState {
         case .available:
             HStack {
-                Button("在浏览器中查看") {
-                    if let url = URL(string: release.htmlURL) {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-                .buttonStyle(.link)
-                .font(.system(size: 12))
-
+                browserLinkButton("在浏览器中查看")
                 Spacer()
-
-                Button("稍后") {
-                    updater.closeUpdateWindow()
-                }
-                .keyboardShortcut(.cancelAction)
+                Button("稍后") { updater.closeUpdateWindow() }
+                    .keyboardShortcut(.cancelAction)
 
                 if release.downloadAssetURL != nil {
-                    Button("立即更新") {
-                        updater.startInAppUpdate(for: release)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
+                    Button("立即更新") { updater.startInAppUpdate(for: release) }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                 } else {
                     Button("前往网页下载") {
-                        if let url = URL(string: release.htmlURL) {
-                            NSWorkspace.shared.open(url)
-                        }
+                        openReleasePage()
                         updater.closeUpdateWindow()
                     }
                     .buttonStyle(.borderedProminent)
@@ -150,24 +136,17 @@ struct InAppUpdateView: View {
                     Text("正在下载更新… \(formatBytes(written)) / \(total > 0 ? formatBytes(total) : "未知") (\(Int(progress * 100))%)")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-
                     Spacer()
-
-                    Button("取消") {
-                        updater.cancelInAppUpdate()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    Button("取消") { updater.cancelInAppUpdate() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
             }
 
         case let .installing(status):
             HStack(spacing: 12) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(status)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.primary)
+                ProgressView().controlSize(.small)
+                Text(status).font(.system(size: 12.5, weight: .medium))
                 Spacer()
             }
 
@@ -183,26 +162,25 @@ struct InAppUpdateView: View {
                 }
 
                 HStack {
-                    Button("在浏览器中下载") {
-                        if let url = URL(string: release.htmlURL) {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                    .buttonStyle(.link)
-                    .font(.system(size: 12))
-
+                    browserLinkButton("在浏览器中下载")
                     Spacer()
-
-                    Button("关闭") {
-                        updater.closeUpdateWindow()
-                    }
-
-                    Button("重试") {
-                        updater.startInAppUpdate(for: release)
-                    }
-                    .buttonStyle(.borderedProminent)
+                    Button("关闭") { updater.closeUpdateWindow() }
+                    Button("重试") { updater.startInAppUpdate(for: release) }
+                        .buttonStyle(.borderedProminent)
                 }
             }
+        }
+    }
+
+    private func browserLinkButton(_ title: String) -> some View {
+        Button(title, action: openReleasePage)
+            .buttonStyle(.link)
+            .font(.system(size: 12))
+    }
+
+    private func openReleasePage() {
+        if let url = URL(string: release.htmlURL) {
+            NSWorkspace.shared.open(url)
         }
     }
 

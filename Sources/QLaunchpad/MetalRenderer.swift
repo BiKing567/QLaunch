@@ -206,6 +206,31 @@ private final class SelectionOverlayView: NSView {
 // MARK: - Launchpad Metal view
 
 @MainActor
+protocol LaunchpadFolderCoordinating: AnyObject {
+    func updateFolderPlates(_ plates: [FolderPlateModel], backdropAlpha: Float) -> Set<String>
+    func updateFolderTitleTransition(_ state: FolderTitleTransitionState?)
+    func bakeFolderTransitionBackdrop(
+        folderID: String,
+        generation: UInt64,
+        rootItems: [LaunchpadItem],
+        pageOffset: Double,
+        canvasScale: CGFloat,
+        canvasPan: CGPoint,
+        canvasAdaptive: Bool
+    )
+    func updateFolderTransitionProgress(_ progress: CGFloat, materialProgress: CGFloat)
+    func folderTransitionWillSettle(generation: UInt64)
+    func folderTransitionDidEnd(generation: UInt64)
+    func dismissFolderDepthBackdrop()
+    var isDepthBackdropActive: Bool { get }
+    var isDepthBackdropBaking: Bool { get }
+    var isDepthBackdropFailed: Bool { get }
+    func areClosingFolderPreviewsReady(for folderID: String) -> Bool
+    func lookupFolderPreviewImages(for folderID: String) -> [String: CGImage]
+    func lookupForegroundFolderPreviewImages(for folderID: String) -> [String: CGImage]
+}
+
+@MainActor
 final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     private let folderDrawableProvider = FolderDrawableProvider()
     private var hasDrawnFolderFrame = false
@@ -458,28 +483,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     private var interactivePresentationCompletion: (() -> Void)?
     var onInteractiveDismissProgress: ((CGFloat) -> Void)?
     var onInteractiveDismissEnd: ((Bool) -> Void)?
-    var onUpdateFolderPlates: (([FolderPlateModel], Float) -> Set<String>)?
-    var onUpdateFolderTitleTransition: ((FolderTitleTransitionState?) -> Void)?
     private var currentFolderTitleState: FolderTitleTransitionState?
-    var onFolderTransitionBakeBackdrop: ((
-        _ folderID: String,
-        _ generation: UInt64,
-        _ rootItems: [LaunchpadItem],
-        _ rootPageOffset: Double,
-        _ canvasScale: CGFloat,
-        _ canvasPan: CGPoint,
-        _ canvasAdaptive: Bool
-    ) -> Void)?
-    var onFolderTransitionProgress: ((CGFloat, CGFloat) -> Void)?
-    var onFolderTransitionWillSettle: ((UInt64) -> Void)?
-    var onFolderTransitionEnd: ((UInt64) -> Void)?
-    var onFolderDepthBackdropDismiss: (() -> Void)?
-    var isDepthBackdropActive: (() -> Bool)?
-    var isDepthBackdropBaking: (() -> Bool)?
-    var isDepthBackdropFailed: (() -> Bool)?
-    var areClosingFolderPreviewsReady: ((String) -> Bool)?
-    var onLookupFolderPreviewImages: ((String) -> [String: CGImage])?
-    var onLookupForegroundFolderPreviewImages: ((String) -> [String: CGImage])?
+    weak var folderCoordinator: LaunchpadFolderCoordinating?
     private(set) var settlingFolderPreviewSeeds: (folderID: String, images: [String: CGImage])?
     var isFolderCloseInputLocked = false
     private var isMouseDownSwallowedDuringLock = false
@@ -1075,7 +1080,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             // A fourth-order superellipse closely follows the continuous rounded
             // silhouette used by modern macOS app icons.
             float2 p = abs(in.uv - 0.5) * 2.0;
-            float shape = pow(p.x, 4.0) + pow(p.y, 4.0);
+            float2 p2 = p * p;
+            float shape = p2.x * p2.x + p2.y * p2.y;
             float feather = max(fwidth(shape) * 0.75, 0.002);
             float coverage = 1.0 - smoothstep(1.0 - feather, 1.0 + feather, shape);
             float a = coverage * 0.34 * in.alpha;
@@ -1860,15 +1866,11 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         if let bundleID = notification.userInfo?["bundleIdentifier"] as? String {
             let matchingApps = store.apps.filter { $0.bundleIdentifier == bundleID }
             for app in matchingApps {
-                let rev = CustomIconStore.shared.iconRevision(for: app)
-                _ = iconTextures.ensureTexture(for: app)
-                iconTextures.invalidate(for: app.id, keepingRevision: rev)
+                iconTextures.refreshCustomIcon(for: app)
             }
         } else if let appID = notification.userInfo?["appID"] as? String {
             if let app = store.app(withID: appID) {
-                let rev = CustomIconStore.shared.iconRevision(for: app)
-                _ = iconTextures.ensureTexture(for: app)
-                iconTextures.invalidate(for: appID, keepingRevision: rev)
+                iconTextures.refreshCustomIcon(for: app)
             } else {
                 iconTextures.invalidate(for: appID)
             }
@@ -1880,6 +1882,11 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         }
         needsDisplay = true
         startDisplayLink()
+    }
+
+    private func clearFolderOverlayState() {
+        _ = folderCoordinator?.updateFolderPlates([], backdropAlpha: 0)
+        folderCoordinator?.updateFolderTitleTransition(nil)
     }
 
     /// Drop GPU caches and rebuild off the main thread so Settings stays responsive.
@@ -1911,7 +1918,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         if quality == .quality {
             syncFolderDepthBackdropIfNeeded()
         } else {
-            onFolderDepthBackdropDismiss?()
+            folderCoordinator?.dismissFolderDepthBackdrop()
         }
 
         scheduleResourcePrewarmingIfNeeded(prune: true)
@@ -1934,8 +1941,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         lastTextSignature = nil
         cachedResidentTextAtlasItems = nil
         folderAppInfoCache.removeAll()
-        _ = onUpdateFolderPlates?([], 0)
-        onUpdateFolderTitleTransition?(nil)
+        clearFolderOverlayState()
         resourcePrewarmSignature = nil
         lastTextureWindowPage = -1
         isResourcePrewarmingPaused = false
@@ -2522,7 +2528,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
         let textureStore = iconTextures
 
-        resourcePrewarmTask = Task.detached(priority: .utility) { [self] in
+        resourcePrewarmTask = Task.detached(priority: .utility) { [weak self] in
             for app in firstPageApps {
                 guard !Task.isCancelled else { return }
                 autoreleasepool { _ = textureStore.ensureTexture(for: app) }
@@ -2534,8 +2540,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
             // Reveal the visible batch once. Remaining off-page resident bakes
             // must not wake the main thread once per completed texture.
-            guard !Task.isCancelled else { return }
-            await refreshAfterPriorityPrewarming(expectedSignature: signature)
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshAfterPriorityPrewarming(expectedSignature: signature)
 
             for app in remainingApps {
                 guard !Task.isCancelled else { return }
@@ -2550,7 +2556,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             }
 
             guard !Task.isCancelled else { return }
-            await finishResourcePrewarming(expectedSignature: signature)
+            await self.finishResourcePrewarming(expectedSignature: signature)
         }
     }
 
@@ -2646,7 +2652,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         }
         let textureStore = iconTextures
 
-        resourcePrewarmTask = Task.detached(priority: .utility) { [self] in
+        resourcePrewarmTask = Task.detached(priority: .utility) { [weak self] in
             for app in priorityApps {
                 guard !Task.isCancelled else { return }
                 autoreleasepool { _ = textureStore.texture(for: app, allowCreate: true) }
@@ -2656,8 +2662,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 autoreleasepool { _ = AppIconImageProvider.shared.prepare(app: folderApp) }
             }
 
-            guard !Task.isCancelled else { return }
-            await finishResourcePrewarming(expectedSignature: signature)
+            guard !Task.isCancelled, let self else { return }
+            await self.finishResourcePrewarming(expectedSignature: signature)
         }
     }
 
@@ -3291,7 +3297,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 frozenPageOffset = pending.rootPageOffset
                 lastFolderSource = nil
                 folderDrawableProvider.invalidate()
-                onFolderDepthBackdropDismiss?()
+                folderCoordinator?.dismissFolderDepthBackdrop()
                 lastDisplaySignature = signature
                 return true
             } else if nextFolderID == pending.folderID {
@@ -3322,8 +3328,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
         if let nextFolderID, displayedFolderID == nil {
             if IconRenderQuality.current == .quality,
-               isDepthBackdropActive?() != true,
-               isDepthBackdropFailed?() != true {
+               folderCoordinator?.isDepthBackdropActive != true,
+               folderCoordinator?.isDepthBackdropFailed != true {
                 prepareAndBakeFolderBackdrop(folderID: nextFolderID, target: target, signature: signature)
                 lastDisplaySignature = signature
                 return true
@@ -3393,14 +3399,14 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         }
         folderTransitionGeneration &+= 1
         disarmFolderTransitionPresentationGate()
-        onFolderTransitionBakeBackdrop?(
-            folderID,
-            folderTransitionGeneration,
-            rootItems,
-            rootPageOffset,
-            rootCanvasScale,
-            rootCanvasPan,
-            rootCanvasAdaptive
+        folderCoordinator?.bakeFolderTransitionBackdrop(
+            folderID: folderID,
+            generation: folderTransitionGeneration,
+            rootItems: rootItems,
+            pageOffset: rootPageOffset,
+            canvasScale: rootCanvasScale,
+            canvasPan: rootCanvasPan,
+            canvasAdaptive: rootCanvasAdaptive
         )
         startDisplayLink()
     }
@@ -3502,16 +3508,16 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         prepareFolderTransitionResources(folderID: folderID, folderItems: target, prewarmItems: target)
         store.setFolderTransitionActive(true)
         if IconRenderQuality.current == .quality,
-           isDepthBackdropActive?() != true,
-           isDepthBackdropBaking?() != true {
-            onFolderTransitionBakeBackdrop?(
-                folderID,
-                folderTransitionGeneration,
-                rootItems,
-                rootPageOffset,
-                rootCanvasScale,
-                rootCanvasPan,
-                rootCanvasAdaptive
+           folderCoordinator?.isDepthBackdropActive != true,
+           folderCoordinator?.isDepthBackdropBaking != true {
+            folderCoordinator?.bakeFolderTransitionBackdrop(
+                folderID: folderID,
+                generation: folderTransitionGeneration,
+                rootItems: rootItems,
+                pageOffset: rootPageOffset,
+                canvasScale: rootCanvasScale,
+                canvasPan: rootCanvasPan,
+                canvasAdaptive: rootCanvasAdaptive
             )
         }
         startDisplayLink()
@@ -3617,7 +3623,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             }
         }
         let appName = effectiveAppearance.name.rawValue
-        let nativePreviewMap = onLookupFolderPreviewImages?(folderID)
+        let nativePreviewMap = folderCoordinator?.lookupFolderPreviewImages(for: folderID)
         var retainedImages: [CGImage] = []
         var retainedMap: [String: CGImage] = [:]
         for app in previewApps {
@@ -3690,7 +3696,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         }
 
         if IconRenderQuality.current == .quality {
-            onFolderTransitionProgress?(transition.progress, transition.currentMaterialProgress)
+            folderCoordinator?.updateFolderTransitionProgress(transition.progress, materialProgress: transition.currentMaterialProgress)
         }
         if raw >= 1 {
             transition.progress = transition.targetProgress
@@ -3724,7 +3730,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         }
         let previewsReady: Bool
         if transition.direction == .closing {
-            previewsReady = areClosingFolderPreviewsReady?(transition.folderID) ?? true
+            previewsReady = folderCoordinator?.areClosingFolderPreviewsReady(for: transition.folderID) ?? true
         } else {
             previewsReady = true
         }
@@ -3741,7 +3747,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let open = store.openedFolderID != nil && !store.isSearching
         if !open, let transition = folderTransition, transition.direction == .closing {
             var seeds = transition.retainedPreviewImagesByAppID
-            if let foregroundSeeds = onLookupForegroundFolderPreviewImages?(transition.folderID) {
+            if let foregroundSeeds = folderCoordinator?.lookupForegroundFolderPreviewImages(for: transition.folderID) {
                 seeds.merge(foregroundSeeds) { current, _ in current }
             }
             settlingFolderPreviewSeeds = seeds.isEmpty ? nil : (folderID: transition.folderID, images: seeds)
@@ -3827,8 +3833,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
               !store.isSearching,
               folderTransition == nil,
               pendingFolderOpen == nil,
-              isDepthBackdropBaking?() != true,
-              isDepthBackdropFailed?() != true else {
+              folderCoordinator?.isDepthBackdropBaking != true,
+              folderCoordinator?.isDepthBackdropFailed != true else {
             return
         }
         let rootItems = store.displayItems
@@ -3837,16 +3843,16 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let pan = lastFolderSource?.canvasPan ?? canvasPan
         let adaptive = lastFolderSource?.canvasAdaptive ?? canvasStateUsesAdaptiveLayout
 
-        onFolderTransitionBakeBackdrop?(
-            folderID,
-            folderTransitionGeneration,
-            rootItems,
-            rootPageOffset,
-            scale,
-            pan,
-            adaptive
+        folderCoordinator?.bakeFolderTransitionBackdrop(
+            folderID: folderID,
+            generation: folderTransitionGeneration,
+            rootItems: rootItems,
+            pageOffset: rootPageOffset,
+            canvasScale: scale,
+            canvasPan: pan,
+            canvasAdaptive: adaptive
         )
-        onFolderTransitionProgress?(1.0, 1.0)
+        folderCoordinator?.updateFolderTransitionProgress(1.0, materialProgress: 1.0)
         needsDisplay = true
         startDisplayLink()
     }
@@ -4064,7 +4070,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         activeFolderCardMetricsForScissor = nil
         guard let transition = folderTransition else { return }
         let local = min(max(transition.progress, 0), 1)
-        let hasBackdrop = (IconRenderQuality.current == .quality) && (isDepthBackdropActive?() ?? false)
+        let hasBackdrop = (IconRenderQuality.current == .quality) && (folderCoordinator?.isDepthBackdropActive ?? false)
         if !hasBackdrop {
             let recede = 1 - 0.09 * local
             // Drop the root grid quickly so it does not sit under the flying icons.
@@ -4166,7 +4172,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
         // Resolve the foreground preview owner from the plate update for this frame.
         let backdropAlpha = Float(local) * 0.28 * alphaScale
-        let foregroundOwnedPreviewIDs = onUpdateFolderPlates?(folderPlates, backdropAlpha) ?? []
+        let foregroundOwnedPreviewIDs = folderCoordinator?.updateFolderPlates(folderPlates, backdropAlpha: backdropAlpha) ?? []
 
         let showLabels = UserDefaults.standard.object(forKey: "showLabels") as? Bool ?? true
         let itemScale = transition.sourceSize / max(metrics.iconSize, 1)
@@ -4196,15 +4202,18 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             ? alphaScale * 0.95
             : alphaScale * Float(local) * 0.95) * currentFolderFade
 
-        let sourceLabelCenter: CGPoint
+        let titleCenterX = transition.sourceCenter.x
+        let labelHeight = textAtlas.layouts[transition.folderID].map {
+            labelsBySheet.indices.contains($0.sheet) ? $0.heightPoints * 0.5 * startScale : 11 * startScale
+        } ?? (11 * startScale)
+        let sourceLabelCenter = CGPoint(
+            x: titleCenterX,
+            y: transition.sourceCenter.y + transition.sourceSize * 0.5 + 6 + labelHeight
+        )
+        let currentCenter = folderMix(sourceLabelCenter, targetTitleCenter, local)
+
         if let label = textAtlas.layouts[transition.folderID],
            labelsBySheet.indices.contains(label.sheet) {
-            sourceLabelCenter = CGPoint(
-                x: transition.sourceCenter.x,
-                y: transition.sourceCenter.y + transition.sourceSize * 0.5
-                    + 6 + label.heightPoints * 0.5 * startScale
-            )
-            let currentCenter = folderMix(sourceLabelCenter, targetTitleCenter, local)
             let snapToPixels = local == 0 && abs(currentScale - 1) < 0.001
             let size = snapToPixels
                 ? pixelAlignedLabelSize(label)
@@ -4225,36 +4234,19 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     )
                 )
             }
-
-            let formalTitleAlpha = baseTitleAlpha * Float(crossfadeT)
-            let folderName = store.folder(withID: transition.folderID)?.name ?? ""
-            currentFolderTitleState = FolderTitleTransitionState(
-                folderID: transition.folderID,
-                folderName: folderName,
-                center: currentCenter,
-                scale: formalTitleScale,
-                alpha: CGFloat(formalTitleAlpha),
-                targetRect: cardMetrics.titleRect,
-                isFullyOpen: false
-            )
-        } else {
-            sourceLabelCenter = CGPoint(
-                x: transition.sourceCenter.x,
-                y: transition.sourceCenter.y + transition.sourceSize * 0.5 + 6 + 11 * startScale
-            )
-            let currentCenter = folderMix(sourceLabelCenter, targetTitleCenter, local)
-            let formalTitleAlpha = baseTitleAlpha * Float(crossfadeT)
-            let folderName = store.folder(withID: transition.folderID)?.name ?? ""
-            currentFolderTitleState = FolderTitleTransitionState(
-                folderID: transition.folderID,
-                folderName: folderName,
-                center: currentCenter,
-                scale: formalTitleScale,
-                alpha: CGFloat(formalTitleAlpha),
-                targetRect: cardMetrics.titleRect,
-                isFullyOpen: false
-            )
         }
+
+        let formalTitleAlpha = baseTitleAlpha * Float(crossfadeT)
+        let folderName = store.folder(withID: transition.folderID)?.name ?? ""
+        currentFolderTitleState = FolderTitleTransitionState(
+            folderID: transition.folderID,
+            folderName: folderName,
+            center: currentCenter,
+            scale: formalTitleScale,
+            alpha: CGFloat(formalTitleAlpha),
+            targetRect: cardMetrics.titleRect,
+            isFullyOpen: false
+        )
 
         let fullUV = SIMD4<Float>(0, 0, 1, 1)
         let miniSize = FolderPreviewLayout.miniSize(in: transition.sourceSize)
@@ -4291,32 +4283,24 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
                 // Tail-end culling: non-preview icons fade out quickly when collapsing
                 // and should not draw once clustered near the collapsed center.
-                let iconAlpha: CGFloat
-                if isPreviewIcon {
-                    iconAlpha = 1.0
-                } else {
-                    let fadeThreshold: CGFloat = 0.20
-                    if local <= fadeThreshold {
-                        continue
-                    }
-                    iconAlpha = min(1.0, (local - fadeThreshold) / (1.0 - fadeThreshold))
+                guard let pose = folderTransitionItemPose(
+                    index: index,
+                    local: local,
+                    transition: transition,
+                    destination: destination,
+                    activePage: activePage,
+                    miniSize: miniSize,
+                    midX: midX,
+                    midY: midY,
+                    snapScale: windowScale
+                ) else {
+                    continue
                 }
-
-                let destCenter = destination.centers.indices.contains(index)
-                    ? destination.centers[index]
-                    : CGPoint(x: midX, y: midY)
-                let fromCenter: CGPoint
-                let fromSize: CGFloat
-                if isPreviewIcon {
-                    let geometry = previewGeometry(index: index)
-                    fromCenter = geometry.center
-                    fromSize = geometry.size
-                } else {
-                    fromCenter = transition.sourceCenter
-                    fromSize = destination.iconSize * 0.18
-                }
-                let center = folderMix(fromCenter, destCenter, local)
-                let size = folderMix(fromSize, destination.iconSize, local)
+                let iconAlpha: CGFloat = isPreviewIcon
+                    ? 1.0
+                    : min(1.0, (local - 0.20) / 0.80)
+                let center = pose.center
+                let size = pose.size
                 let texture = iconTextures.cachedTexture(for: app)
                 let iconAlphaScale: Float = isPreviewIcon ? currentFolderFade : 1.0
                 let drawnAlpha = alphaScale * Float(iconAlpha) * iconAlphaScale
@@ -4398,15 +4382,16 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         // phase-0 start frame is the one first-frame waiters will reveal.
         if isHoldingPresentationPrime {
             if clearDrawableIfAvailable() {
-                _ = onUpdateFolderPlates?([], 0)
-                onUpdateFolderTitleTransition?(nil)
+                clearFolderOverlayState()
             }
             return
         }
 
         // Layout / render-quality changes need a matching raster size. Clears
         // the previous cache when the pixel edge length changes.
-        iconTextures.configure(for: GridLayoutPreset.current)
+        let framePreset = GridLayoutPreset.current
+        let quality = IconRenderQuality.current
+        iconTextures.configure(for: framePreset)
 
         // If apps just arrived, populate the grid immediately (no empty first open).
         if displayedItems.isEmpty, !store.activeDisplayItems.isEmpty {
@@ -4421,11 +4406,10 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         noteDisplayChangeIfNeeded()
         synchronizeCanvasStateIfNeeded(itemCount: displayedItems.count)
 
-        if store.openedFolderID != nil, !store.isSearching, folderTransition == nil, pendingFolderOpen == nil, IconRenderQuality.current == .quality, isDepthBackdropActive?() != true, isDepthBackdropBaking?() != true, isDepthBackdropFailed?() != true {
+        if store.openedFolderID != nil, !store.isSearching, folderTransition == nil, pendingFolderOpen == nil, quality == .quality, folderCoordinator?.isDepthBackdropActive != true, folderCoordinator?.isDepthBackdropBaking != true, folderCoordinator?.isDepthBackdropFailed != true {
             syncFolderDepthBackdropIfNeeded()
         }
 
-        let quality = IconRenderQuality.current
         if quality.usesLazyTextureLoading {
             if !isFolderTransitionActive && !isPreparingFolderOpen {
                 // Low-memory: also react to search/folder list identity, not just page.
@@ -4622,8 +4606,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 } else {
                     // Panel closed — free GPU icon textures so RSS does not stay elevated.
                     releaseIconGPUResources()
-                    _ = onUpdateFolderPlates?([], 0)
-                    onUpdateFolderTitleTransition?(nil)
+                    clearFolderOverlayState()
                     isInteractivePresentationActive = false
                 }
             }
@@ -4647,8 +4630,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let gridAlpha = presentAlpha * max(contentTransitionAlpha, 0)
         guard gridAlpha > 0.001 else {
             encoder.endEncoding()
-            _ = onUpdateFolderPlates?([], 0)
-            onUpdateFolderTitleTransition?(nil)
+            clearFolderOverlayState()
             // A folder/search swap ends fade-out at alpha 0 in the same
             // draw. Clearing here blanks the layer until the next atlas
             // rebuild finishes — quality text bake made that a long hitch.
@@ -4663,11 +4645,15 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         }
 
         let frameSlot = inFlightFrames[nextFrameIndex]
-        nextFrameIndex = (nextFrameIndex + 1) % inFlightFrameCount
         // Never overwrite this slot while its previous command buffer is using it.
-        // With three slots, this normally returns immediately and only applies
-        // backpressure when the GPU falls more than two frames behind.
-        frameSlot.availability.wait()
+        // Guard against indefinite main-thread stalls if the GPU becomes unresponsive.
+        if frameSlot.availability.wait(timeout: .now() + .milliseconds(150)) == .timedOut {
+            encoder.endEncoding()
+            startDisplayLink()
+            needsDisplay = true
+            return
+        }
+        nextFrameIndex = (nextFrameIndex + 1) % inFlightFrameCount
 
         let metrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
         let midX = bounds.midX
@@ -4682,7 +4668,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         iconDrawNextTextures.removeAll(keepingCapacity: true)
         iconSprites.removeAll(keepingCapacity: true)
         if iconSprites.capacity == 0 {
-            let maximumVisibleSprites = GridLayoutPreset.current.isInfiniteCanvas
+            let maximumVisibleSprites = framePreset.isInfiniteCanvas
                 ? displayedItems.count * 2 + 1
                 : GridMetrics.pageCapacity * 3 + 1
             iconDrawTextures.reserveCapacity(maximumVisibleSprites)
@@ -4732,28 +4718,18 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 labelsBySheet: &labelsBySheet,
                 folderPlates: &folderPlates
             )
-            _ = onUpdateFolderPlates?(folderPlates, backdropAlpha)
+            _ = folderCoordinator?.updateFolderPlates(folderPlates, backdropAlpha: backdropAlpha)
         }
-        onUpdateFolderTitleTransition?(currentFolderTitleState)
+        folderCoordinator?.updateFolderTitleTransition(currentFolderTitleState)
         refreshSelectionOverlay()
         prepareFrameResources(frameSlot)
 
         var uniforms = FrameUniforms(
             viewport: SIMD2(Float(bounds.width), Float(bounds.height)),
             drawable: SIMD2(Float(drawableSize.width), Float(drawableSize.height)),
-            mode: SIMD2(IconRenderQuality.current.shaderQualityMode, Float(appearanceCrossfadeProgress))
+            mode: SIMD2(quality.shaderQualityMode, Float(appearanceCrossfadeProgress))
         )
-
-        encoder.setVertexBytes(
-            &uniforms,
-            length: MemoryLayout<FrameUniforms>.stride,
-            index: 1
-        )
-        encoder.setFragmentBytes(
-            &uniforms,
-            length: MemoryLayout<FrameUniforms>.stride,
-            index: 1
-        )
+        bindFrameUniforms(&uniforms, on: encoder)
 
         let fullScissor = MTLScissorRect(
             x: 0,
@@ -4779,44 +4755,12 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             if let cardScissor, regularCount > 0 {
                 encoder.setScissorRect(cardScissor)
             }
-            for index in 0..<regularCount {
-                let texture = iconDrawTextures[index]
-                let nextTexture = iconDrawNextTextures.indices.contains(index) ? iconDrawNextTextures[index] : texture
-                encoder.setVertexBuffer(
-                    iconBuffer,
-                    offset: index * MemoryLayout<SpriteInstance>.stride,
-                    index: 0
-                )
-                encoder.setFragmentTexture(texture, index: 0)
-                encoder.setFragmentTexture(nextTexture, index: 1)
-                encoder.drawPrimitives(
-                    type: .triangle,
-                    vertexStart: 0,
-                    vertexCount: 6,
-                    instanceCount: 1
-                )
-            }
+            encodeBatchedIcons(in: 0..<regularCount, buffer: iconBuffer, encoder: encoder)
             if regularCount < iconSprites.count {
                 if cardScissor != nil {
                     encoder.setScissorRect(fullScissor)
                 }
-                for index in regularCount..<iconSprites.count {
-                    let texture = iconDrawTextures[index]
-                    let nextTexture = iconDrawNextTextures.indices.contains(index) ? iconDrawNextTextures[index] : texture
-                    encoder.setVertexBuffer(
-                        iconBuffer,
-                        offset: index * MemoryLayout<SpriteInstance>.stride,
-                        index: 0
-                    )
-                    encoder.setFragmentTexture(texture, index: 0)
-                    encoder.setFragmentTexture(nextTexture, index: 1)
-                    encoder.drawPrimitives(
-                        type: .triangle,
-                        vertexStart: 0,
-                        vertexCount: 6,
-                        instanceCount: 1
-                    )
-                }
+                encodeBatchedIcons(in: regularCount..<iconSprites.count, buffer: iconBuffer, encoder: encoder)
             }
         }
 
@@ -4848,7 +4792,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
         encoder.endEncoding()
         if isSettlingDesktop {
-            onFolderTransitionWillSettle?(pendingFolderTransitionGeneration)
+            folderCoordinator?.folderTransitionWillSettle(generation: pendingFolderTransitionGeneration)
         }
         attachFirstFrameCompletion(to: commandBuffer)
         let frameSemaphore = frameSlot.availability
@@ -4875,7 +4819,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                         currentGeneration: self.folderTransitionGeneration
                     ) else { return }
                     self.folderCloseRetry.cancel()
-                    self.onFolderTransitionEnd?(gen)
+                    self.folderCoordinator?.folderTransitionDidEnd(generation: gen)
                     self.isFolderCloseInputLocked = false
                     self.stopDisplayLinkIfIdle()
                 }
@@ -5214,50 +5158,67 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         return Float(x * x * (3 - 2 * x))
     }
 
+    /// Collapse consecutive icon/focus sprites sharing identical texture pairs
+    /// into a single instanced draw call.
+    private func encodeBatchedIcons(
+        in range: Range<Int>,
+        buffer: MTLBuffer,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        let stride = MemoryLayout<SpriteInstance>.stride
+        var runStart = range.lowerBound
+        while runStart < range.upperBound {
+            let tex = iconDrawTextures[runStart]
+            let nextTex = iconDrawNextTextures.indices.contains(runStart) ? iconDrawNextTextures[runStart] : tex
+            var runEnd = runStart + 1
+            while runEnd < range.upperBound {
+                let candTex = iconDrawTextures[runEnd]
+                let candNext = iconDrawNextTextures.indices.contains(runEnd) ? iconDrawNextTextures[runEnd] : candTex
+                guard candTex === tex && candNext === nextTex else { break }
+                runEnd += 1
+            }
+            encoder.setVertexBuffer(buffer, offset: runStart * stride, index: 0)
+            encoder.setFragmentTexture(tex, index: 0)
+            encoder.setFragmentTexture(nextTex, index: 1)
+            encoder.drawPrimitives(
+                type: .triangle,
+                vertexStart: 0,
+                vertexCount: 6,
+                instanceCount: runEnd - runStart
+            )
+            runStart = runEnd
+        }
+    }
+
     /// - Parameter allowCreate: `false` during interactive frames so paging never
     ///   stalls on CG→Metal uploads (those run on the icon bake queue).
     private func iconTexture(
         for item: LaunchpadItem,
         appearanceName: String? = nil,
         allowFallback: Bool = true,
-        allowCreate: Bool = false
+        allowCreate: Bool = false,
+        quality: IconRenderQuality? = nil,
+        pixelSize: Int? = nil
     ) -> MTLTexture? {
         switch item {
         case .app(let app):
             return allowCreate
                 ? iconTextures.texture(for: app, allowCreate: true)
-                : iconTextures.cachedTexture(for: app, appearanceName: appearanceName, allowFallback: allowFallback)
+                : iconTextures.cachedTexture(
+                    for: app,
+                    appearanceName: appearanceName,
+                    allowFallback: allowFallback,
+                    quality: quality,
+                    pixelSize: pixelSize
+                )
         case .folder:
             return nil
         }
     }
 
-    func prewarmSunkFolderTextures(for plates: [FolderPlateModel]) {
-        guard !QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled else { return }
-        guard let device, !plates.isEmpty else { return }
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let isFloat16 = !IconRenderQuality.current.usesUnorm8Drawable
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let appearanceName = effectiveAppearance.name.rawValue
-        for plate in plates {
-            guard !plate.id.hasPrefix("opened-folder"),
-                  !plate.isIsolated,
-                  plate.rect.width >= 1,
-                  plate.rect.height >= 1,
-                  plate.alpha > 0.005 else {
-                continue
-            }
-            _ = FolderPreviewCompositeCache.shared.sunkFolderTexture(
-                device: device,
-                plate: plate,
-                scale: scale,
-                appearanceName: appearanceName,
-                isDark: isDark,
-                isFloat16: isFloat16,
-                fallbackImages: onLookupFolderPreviewImages?(plate.id),
-                allowCreateMissingIcons: false
-            )
-        }
+    private func bindFrameUniforms(_ uniforms: inout FrameUniforms, on encoder: MTLRenderCommandEncoder) {
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<FrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<FrameUniforms>.stride, index: 1)
     }
 
     /// Renders the root grid into an offscreen texture for the depth backdrop blur effect.
@@ -5353,7 +5314,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 appearanceName: appearanceName,
                 isDark: isDark,
                 isFloat16: isFloat16,
-                fallbackImages: onLookupFolderPreviewImages?(plate.id),
+                fallbackImages: folderCoordinator?.lookupFolderPreviewImages(for: plate.id),
                 allowCreateMissingIcons: true
             ) {
                 let sprite = SpriteInstance.label(
@@ -5383,8 +5344,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             drawable: SIMD2(Float(destinationTexture.width), Float(destinationTexture.height)),
             mode: SIMD2(qualityMode, 0)
         )
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<FrameUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<FrameUniforms>.stride, index: 1)
+        bindFrameUniforms(&uniforms, on: encoder)
 
         // 1. Draw icons & 9-grid mini-icons
         let iconPipeline = destinationTexture.pixelFormat == .rgba16Float ? iconPipelineFloat16 : iconPipelineUnorm8
@@ -5400,7 +5360,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 1)
         }
 
-        // 2. Draw labels
+        // 2. Draw labels (instanced per atlas sheet instead of 1 draw call per label)
         let textPipeline = destinationTexture.pixelFormat == .rgba16Float ? textPipelineFloat16 : textPipelineUnorm8
         encoder.setRenderPipelineState(textPipeline)
         encoder.setFragmentSamplerState(textSampler, index: 0)
@@ -5408,9 +5368,29 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             let sheetSprites = labelsBySheet[sheetIndex]
             guard !sheetSprites.isEmpty, sheetIndex < textAtlas.sheets.count else { continue }
             encoder.setFragmentTexture(textAtlas.sheets[sheetIndex], index: 0)
-            for var sprite in sheetSprites {
-                encoder.setVertexBytes(&sprite, length: MemoryLayout<SpriteInstance>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 1)
+            let byteLength = sheetSprites.count * MemoryLayout<SpriteInstance>.stride
+            if byteLength <= 4096 {
+                sheetSprites.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    encoder.setVertexBytes(base, length: byteLength, index: 0)
+                    encoder.drawPrimitives(
+                        type: .triangle,
+                        vertexStart: 0,
+                        vertexCount: 6,
+                        instanceCount: sheetSprites.count
+                    )
+                }
+            } else if let buffer = sheetSprites.withUnsafeBytes({ raw -> MTLBuffer? in
+                guard let base = raw.baseAddress else { return nil }
+                return device.makeBuffer(bytes: base, length: byteLength, options: .storageModeShared)
+            }) {
+                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                encoder.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: 6,
+                    instanceCount: sheetSprites.count
+                )
             }
         }
 
@@ -5466,7 +5446,10 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             currentFolderTitleState = nil
         }
 
-        let infiniteCanvas = GridLayoutPreset.current.isInfiniteCanvas && activeCardMetrics == nil
+        let preset = GridLayoutPreset.current
+        let renderQuality = IconRenderQuality.current
+        let iconPixelSize = preset.iconPixelSize(for: renderQuality)
+        let infiniteCanvas = preset.isInfiniteCanvas && activeCardMetrics == nil
         let useCustomPaging = store.isRootCustomPaging && !isOpenedFolder && !infiniteCanvas && !store.isSearching
         let cap = if let cardMetrics = activeCardMetrics {
             cardMetrics.pageCapacity
@@ -5477,7 +5460,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         } else if store.openedFolderID == nil {
             store.pageCapacity
         } else {
-            GridLayoutPreset.current.columns * GridLayoutPreset.current.exportedRows(itemCount: items.count)
+            preset.columns * preset.exportedRows(itemCount: items.count)
         }
         let pages = if infiniteCanvas {
             1
@@ -5527,22 +5510,39 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let showLabels = UserDefaults.standard.object(forKey: "showLabels") as? Bool ?? true
         // Full-image UV for per-icon textures.
         let fullUV = SIMD4<Float>(0, 0, 1, 1)
+        let viewportRect = CGRect(origin: .zero, size: bounds.size)
+        let hoverProgress = smoothstep(dragHoverProgress)
+        let collapseProgress: CGFloat = multiDragStartedAt.map {
+            smoothstep(min(1, CGFloat((now - $0) / 0.18)))
+        } ?? 0
+        let expandProgress: CGFloat = multiReleaseStartedAt.map {
+            smoothstep(min(1, CGFloat((now - $0) / dragReleaseDuration)))
+        } ?? 1
+        let dragSourceItemID: String? = dragSource.flatMap {
+            displayedItems.indices.contains($0) ? displayedItems[$0].id : nil
+        }
+        var focusSprites: [SpriteInstance] = []
         var draggedIconDraw: (texture: MTLTexture, nextTexture: MTLTexture, sprite: SpriteInstance)?
         let pileAnchorID = draggedAppID ?? dragReleaseAnimation?.itemID
-        let pileLayerIDs = Array(items.compactMap { item -> String? in
-            selectedItemIDs.contains(item.id) && item.id != pileAnchorID ? item.id : nil
-        }.prefix(3))
+        var pileLayerIDs: [String] = []
+        if !selectedItemIDs.isEmpty {
+            pileLayerIDs.reserveCapacity(3)
+            for item in items where selectedItemIDs.contains(item.id) && item.id != pileAnchorID {
+                pileLayerIDs.append(item.id)
+                if pileLayerIDs.count == 3 { break }
+            }
+        }
         var pileIconDraws: [(layer: Int, texture: MTLTexture, nextTexture: MTLTexture, sprite: SpriteInstance)] = []
 
         for page in first...last {
-            let pageItems: [LaunchpadItem]
+            let pageItems: ArraySlice<LaunchpadItem>
             if useCustomPaging {
-                pageItems = store.rootItems(onPage: page)
+                pageItems = store.rootItems(onPage: page)[...]
             } else {
                 let start = page * cap
                 let end = min(start + cap, items.count)
                 if start >= end { continue }
-                pageItems = Array(items[start..<end])
+                pageItems = items[start..<end]
             }
             guard !pageItems.isEmpty else { continue }
             for (local, item) in pageItems.enumerated() {
@@ -5709,18 +5709,18 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 if let crossfade = activeAppearanceCrossfade {
                     let fromName = crossfade.fromAppearance.name.rawValue
                     let toName = crossfade.toAppearance.name.rawValue
-                    let fromTex = iconTexture(for: item, appearanceName: fromName, allowFallback: false, allowCreate: false)
-                        ?? iconTexture(for: item, allowFallback: true, allowCreate: false)
-                    let toTex = iconTexture(for: item, appearanceName: toName, allowFallback: false, allowCreate: false)
+                    let fromTex = iconTexture(for: item, appearanceName: fromName, allowFallback: false, allowCreate: false, quality: renderQuality, pixelSize: iconPixelSize)
+                        ?? iconTexture(for: item, allowFallback: true, allowCreate: false, quality: renderQuality, pixelSize: iconPixelSize)
+                    let toTex = iconTexture(for: item, appearanceName: toName, allowFallback: false, allowCreate: false, quality: renderQuality, pixelSize: iconPixelSize)
                         ?? fromTex
                     texture = fromTex
                     nextTexture = toTex
                 } else if let targetName = pendingTargetAppearance?.name.rawValue {
-                    let baseTex = iconTexture(for: item, allowFallback: true, allowCreate: false)
+                    let baseTex = iconTexture(for: item, allowFallback: true, allowCreate: false, quality: renderQuality, pixelSize: iconPixelSize)
                     texture = baseTex
-                    nextTexture = iconTexture(for: item, appearanceName: targetName, allowFallback: false, allowCreate: false) ?? baseTex
+                    nextTexture = iconTexture(for: item, appearanceName: targetName, allowFallback: false, allowCreate: false, quality: renderQuality, pixelSize: iconPixelSize) ?? baseTex
                 } else {
-                    let baseTex = iconTexture(for: item, allowFallback: true, allowCreate: false)
+                    let baseTex = iconTexture(for: item, allowFallback: true, allowCreate: false, quality: renderQuality, pixelSize: iconPixelSize)
                     texture = baseTex
                     nextTexture = baseTex
                 }
@@ -5733,12 +5733,6 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     hasTexture: hasTexture,
                     now: now
                 )
-                let collapseProgress: CGFloat = multiDragStartedAt.map {
-                    smoothstep(min(1, CGFloat((now - $0) / 0.18)))
-                } ?? 0
-                let expandProgress: CGFloat = multiReleaseStartedAt.map {
-                    smoothstep(min(1, CGFloat((now - $0) / dragReleaseDuration)))
-                } ?? 1
                 let drawnAlpha = alpha * reveal
                     * (isCollapsedSibling ? Float(1 - collapseProgress) : 1)
                     * (isExpandingSibling ? Float(expandProgress) : 1)
@@ -5746,7 +5740,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 // Preserve the exact 40% pressed opacity while the launched
                 // icon fades. Clearing dragSource on mouse-up must not briefly
                 // restore full brightness and produce a visible flash.
-                let isSourceItem = dragSource.flatMap { displayedItems.indices.contains($0) ? displayedItems[$0].id == itemID : false } ?? false
+                let isSourceItem = dragSourceItemID == itemID
                 let pressed = !isDragged
                     && contentTransitionPhase == .idle
                     && !style.suppressPerIconMotion
@@ -5755,7 +5749,6 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     * (viewTransitionActive ? 1 : contentScale)
                     * entrance.scale * zoom.iconScale
                     * style.extraIconScale
-                let hoverProgress = smoothstep(dragHoverProgress)
                 let isHoverVisualTarget = dragHoverVisualTargetID == itemID
                     && draggedAppID != itemID
                 let isFolderDropTarget = isHoverVisualTarget && folder != nil
@@ -5771,13 +5764,12 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                         width: padSize,
                         height: padSize
                     )
-                    let currentFolder = store.folder(withID: folder.id) ?? folder
-                    let members = currentFolder.appIDs.compactMap { store.app(withID: $0) }
-                    let isFolderHoverTarget = isHoverVisualTarget || itemID == dragHoverTargetID || itemID == groupingCandidateID
-                    let incomingAppID = isFolderHoverTarget ? draggedAppID : nil
                     let isIsolated = isDragged || isCollapsedSibling || isReturning || isExpandingSibling
-                    let viewportRect = CGRect(origin: .zero, size: bounds.size)
                     if isIsolated || padRect.insetBy(dx: -32, dy: -32).intersects(viewportRect) {
+                        let currentFolder = store.folder(withID: folder.id) ?? folder
+                        let members = currentFolder.appIDs.compactMap { store.app(withID: $0) }
+                        let isFolderHoverTarget = isHoverVisualTarget || itemID == dragHoverTargetID || itemID == groupingCandidateID
+                        let incomingAppID = isFolderHoverTarget ? draggedAppID : nil
                         folderPlates.append(
                             FolderPlateModel(
                                 id: itemID,
@@ -5825,15 +5817,11 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                    !style.suppressPerIconMotion,
                    !isDragged,
                    (isSelectedAtRest || isKeyboardFocused) {
-                    let focusTexture = texture ?? fallbackTexture
-                    let nextFocusTexture = nextTexture ?? focusTexture
-                    // Insert at the front so the focus plate is encoded before
-                    // every icon and can never cover a neighbouring sprite.
-                    iconDrawTextures.insert(focusTexture, at: 0)
-                    iconDrawNextTextures.insert(nextFocusTexture, at: 0)
-                    iconSprites.insert(
-                        .focus(center: c, size: iconSize * 1.06, alpha: drawnAlpha),
-                        at: 0
+                    // Collect focus plates separately to avoid per-item O(N) front
+                    // inserts; `ql_icon_fragment` draws `kind < 0.5` procedurally so
+                    // all focus plates batch into one draw call via `fallbackTexture`.
+                    focusSprites.append(
+                        .focus(center: c, size: iconSize * 1.06, alpha: drawnAlpha)
                     )
                 }
 
@@ -5915,6 +5903,12 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     )
                 }
             }
+        }
+        if !focusSprites.isEmpty {
+            let count = focusSprites.count
+            iconDrawTextures.insert(contentsOf: repeatElement(fallbackTexture, count: count), at: 0)
+            iconDrawNextTextures.insert(contentsOf: repeatElement(fallbackTexture, count: count), at: 0)
+            iconSprites.insert(contentsOf: focusSprites, at: 0)
         }
         clippedFolderIconCount = isOpenedFolder ? iconSprites.count : 0
         activeFolderCardMetricsForScissor = isOpenedFolder ? activeCardMetrics : nil
@@ -6488,6 +6482,66 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         return index
     }
 
+    private func folderTransitionItemPose(
+        index: Int,
+        local: CGFloat,
+        transition: FolderTransition,
+        destination: (centers: [CGPoint], iconSize: CGFloat, cardMetrics: FolderCardMetrics),
+        activePage: Int,
+        miniSize: CGFloat,
+        midX: CGFloat,
+        midY: CGFloat,
+        snapScale: CGFloat?
+    ) -> (center: CGPoint, size: CGFloat)? {
+        let isPreviewIcon = (activePage == 0 && index < FolderPreviewLayout.capacity)
+        if !isPreviewIcon, local <= 0.20 {
+            return nil
+        }
+        let destCenter = destination.centers.indices.contains(index)
+            ? destination.centers[index]
+            : CGPoint(x: midX, y: midY)
+        let fromCenter: CGPoint
+        let fromSize: CGFloat
+        if isPreviewIcon {
+            let rawCenter = FolderPreviewLayout.miniCenter(
+                index: index,
+                folderCenter: transition.sourceCenter,
+                folderSize: transition.sourceSize,
+                yIncreasesDown: true
+            )
+            if let scale = snapScale {
+                let originX = ((rawCenter.x - miniSize * 0.5) * scale).rounded() / scale
+                let originY = ((rawCenter.y - miniSize * 0.5) * scale).rounded() / scale
+                let snappedSize = (miniSize * scale).rounded() / scale
+                fromCenter = CGPoint(x: originX + snappedSize * 0.5, y: originY + snappedSize * 0.5)
+                fromSize = snappedSize
+            } else {
+                fromCenter = rawCenter
+                fromSize = miniSize
+            }
+        } else {
+            fromCenter = transition.sourceCenter
+            fromSize = destination.iconSize * 0.18
+        }
+        return (
+            center: folderMix(fromCenter, destCenter, local),
+            size: folderMix(fromSize, destination.iconSize, local)
+        )
+    }
+
+    private func postDismissNotification(openingAppID: String? = nil) {
+        let userInfo: [AnyHashable: Any]? = openingAppID.map { ["openingAppID": $0] }
+        NotificationCenter.default.post(name: .qlaunchpadDismiss, object: nil, userInfo: userInfo)
+    }
+
+    private func launchAppAndDismiss(_ app: AppInfo) {
+        store.recordAppLaunch(app)
+        postDismissNotification(openingAppID: app.id)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            QLaunchAppLauncher.open(app)
+        }
+    }
+
     private func handleQuickIconClick(item: LaunchpadItem) {
         switch item {
         case .app(let app):
@@ -6496,11 +6550,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             if folderTransition != nil {
                 finishFolderTransition()
             }
-            NotificationCenter.default.post(
-                name: .qlaunchpadDismiss,
-                object: nil,
-                userInfo: ["openingAppID": app.id]
-            )
+            postDismissNotification(openingAppID: app.id)
             QLaunchAppLauncher.open(app)
         case .folder(let folder):
             if animatingPresentation {
@@ -6548,33 +6598,22 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
             if pageStartIndex < pageEndIndex {
                 for index in pageStartIndex..<pageEndIndex {
-                    let isPreviewIcon = (activePage == 0 && index < FolderPreviewLayout.capacity)
-                    if !isPreviewIcon, local <= 0.20 {
+                    guard let pose = folderTransitionItemPose(
+                        index: index,
+                        local: local,
+                        transition: transition,
+                        destination: destination,
+                        activePage: activePage,
+                        miniSize: miniSize,
+                        midX: midX,
+                        midY: midY,
+                        snapScale: nil
+                    ) else {
                         continue
                     }
                     let item = transition.folderItems[index]
-                    let destCenter = destination.centers.indices.contains(index)
-                        ? destination.centers[index]
-                        : CGPoint(x: midX, y: midY)
-                    let fromCenter: CGPoint
-                    let fromSize: CGFloat
-                    if activePage == 0 && index < FolderPreviewLayout.capacity {
-                        fromCenter = FolderPreviewLayout.miniCenter(
-                            index: index,
-                            folderCenter: transition.sourceCenter,
-                            folderSize: transition.sourceSize,
-                            yIncreasesDown: true
-                        )
-                        fromSize = miniSize
-                    } else {
-                        fromCenter = transition.sourceCenter
-                        fromSize = destination.iconSize * 0.18
-                    }
-                    let currentCenter = folderMix(fromCenter, destCenter, local)
-                    let currentSize = folderMix(fromSize, destination.iconSize, local)
-                    let radius = max(currentSize * 0.9, destination.iconSize * 0.85, 60)
-
-                    let visualDist = hypot(topPoint.x - currentCenter.x, topPoint.y - currentCenter.y)
+                    let radius = max(pose.size * 0.9, destination.iconSize * 0.85, 60)
+                    let visualDist = hypot(topPoint.x - pose.center.x, topPoint.y - pose.center.y)
 
                     if visualDist <= radius {
                         if bestFolderItem == nil || visualDist < bestFolderItem!.distance {
@@ -7481,15 +7520,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
     @objc private func openContextMenuApp() {
         guard let app = contextMenuApp else { return }
-        NotificationCenter.default.post(
-            name: .qlaunchpadDismiss,
-            object: nil,
-            userInfo: ["openingAppID": app.id]
-        )
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            QLaunchAppLauncher.open(app)
-        }
-        store.recordAppLaunch(app)
+        launchAppAndDismiss(app)
     }
 
     @objc private func revealContextMenuApp() {
@@ -7932,7 +7963,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             // moves past the drag threshold, the same gesture remains a page
             // pan and must not dismiss the Launchpad on mouse-up.
             if !didDrag {
-                NotificationCenter.default.post(name: .qlaunchpadDismiss, object: nil)
+                postDismissNotification()
             } else if shouldHintAutoLayoutReorder {
                 presentAutoLayoutReorderHintIfNeeded()
             }
@@ -7961,15 +7992,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 return
             }
             guard let app = store.app(withID: draggedAppID) else { return }
-            store.recordAppLaunch(app)
-            NotificationCenter.default.post(
-                name: .qlaunchpadDismiss,
-                object: nil,
-                userInfo: ["openingAppID": app.id]
-            )
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                QLaunchAppLauncher.open(app)
-            }
+            launchAppAndDismiss(app)
             return
         }
 
@@ -8104,15 +8127,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 return
             }
             guard case .app(let app) = item else { return }
-            store.recordAppLaunch(app)
-            NotificationCenter.default.post(
-                name: .qlaunchpadDismiss,
-                object: nil,
-                userInfo: ["openingAppID": app.id]
-            )
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                QLaunchAppLauncher.open(app)
-            }
+            launchAppAndDismiss(app)
         }
     }
 

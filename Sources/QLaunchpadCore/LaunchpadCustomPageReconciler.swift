@@ -24,6 +24,50 @@ public enum LaunchpadCustomPageReconciler {
         return recovered
     }
 
+    /// Uses the order of imported root items and retains the custom page boundaries
+    /// indicated by the number of distinct imported items referenced by each page.
+    public static func reconcileCLIImport(
+        pages: [LaunchpadCustomPage],
+        importedRootItemIDs: ArraySlice<String>,
+        appendedLeftover: [String],
+        capacity: Int
+    ) -> [LaunchpadCustomPage] {
+        var remainingPageItemIDs = Set(importedRootItemIDs)
+        var remainingRootItems = importedRootItemIDs
+        var orderedPages = pages.map { page in
+            let count = page.itemIDs.reduce(into: 0) { count, id in
+                if remainingPageItemIDs.remove(id) != nil {
+                    count += 1
+                }
+            }
+            let itemIDs = Array(remainingRootItems.prefix(count))
+            remainingRootItems = remainingRootItems.dropFirst(count)
+            return LaunchpadCustomPage(id: page.id, itemIDs: itemIDs)
+        }
+        if pages.last?.itemIDs.isEmpty == true && (!remainingRootItems.isEmpty || !appendedLeftover.isEmpty) {
+            orderedPages.append(LaunchpadCustomPage())
+        }
+        return reconcile(
+            pages: orderedPages,
+            rootItemIDs: Array(importedRootItemIDs) + appendedLeftover,
+            capacity: capacity
+        )
+    }
+
+    /// Preserves imported page assignments while appending merge leftovers after imported items.
+    public static func reconcileGUIImport(
+        pages: [LaunchpadCustomPage],
+        rootItemIDs: [String],
+        appendedLeftover: [String],
+        capacity: Int
+    ) -> [LaunchpadCustomPage] {
+        let leftovers = Set(appendedLeftover)
+        let importedPages = pages.map { page in
+            LaunchpadCustomPage(id: page.id, itemIDs: page.itemIDs.filter { !leftovers.contains($0) })
+        }
+        return reconcile(pages: importedPages, rootItemIDs: rootItemIDs, capacity: capacity)
+    }
+
     /// Reconciles an array of custom pages against a current list of root items.
     ///
     /// - Parameters:

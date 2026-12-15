@@ -45,7 +45,7 @@ bun run layout:validate -- --in "$HOME/Library/Application Support/QLaunch/qlaun
 | --- | --- | --- |
 | `kind` | 是 | 恒为 `qlaunchpad.layout` |
 | `schemaVersion` | 是 | 接受 `1` 和 `2`。当前导出使用 `2` |
-| `paginationType`、`pages` | 否 | v1 和 v2 均接受这两个字段。`continuous` 按容量分页，`customPages` 按 `pages[].itemIDs` 指定页面及页内顺序。每个页面的 `id` 必须唯一 |
+| `paginationType`、`pages` | 否 | v1 和 v2 均接受这两个字段。`continuous` 按容量分页。`customPages` 在 CLI 导入时用 `pages[].itemIDs` 计算各页的占位数，用 `items` 决定全局顺序。GUI 的布局导入按 `pages[].itemIDs` 指定的成员归页。每页的 `id` 必须唯一 |
 | `exportedAt` | 否 | ISO-8601 UTC。导入忽略 |
 | `appVersion` | 否 | 导出时的 `CFBundleShortVersionString`。导入忽略 |
 | `grid` | 否 | **只读快照**。含 `preset` / `columns` / `rows` / `pageCapacity`。连续分页时按 `pageCapacity` 把根顺序切成页。导入 **不** 修改 `gridLayoutPreset` |
@@ -90,7 +90,7 @@ bun run layout:validate -- --in "$HOME/Library/Application Support/QLaunch/qlaun
 }
 ```
 
-第一页 = `items[0 ..< grid.pageCapacity]`。不要假设 24：`4x2-256` → 8，`5x4-128` → 20，默认 `6x4-128` → 24，`7x5-128` / `7x5-64` → 35，`8x7-64` → 56。`infinite-canvas-128` / `infinite-canvas-256` 均使用 `16 × N` 且只有一个逻辑页面，`N` 按导出项数量向上取整；两者只改变图标的最大缩放尺寸。
+连续分页的第一页取 `items` 中前 `grid.pageCapacity` 项。不要假设 24：`4x2-256` → 8，`5x4-128` → 20，默认 `6x4-128` → 24，`7x5-128` / `7x5-64` → 35，`8x7-64` → 56。`infinite-canvas-128` / `infinite-canvas-256` 均使用 `16 × N` 且只有一个逻辑页面，`N` 按导出项数量向上取整；两者只改变图标的最大缩放尺寸。
 
 ## 导出语义
 
@@ -134,10 +134,11 @@ CLI 标志：
    - `hidden: []`（键在、数组空）→ 整表替换为空，现网 hidden 全部取消（`--replace` 仍会把 leftover 藏起来）。
    - `hidden` 为非空数组 → `hiddenBaseline` = 解析成功的 id 整表替换；`items ∩ hidden` 已在步骤 1 拒绝。
 7. `leftoverIDs` = 扫描结果中既不在 `claimedIDs`、也不在 `hiddenBaseline` 的 id（排序：`name` `localizedCaseInsensitiveCompare`，再 `path`）。
-   - `--merge`（默认）：`finalHidden = hiddenBaseline`；leftover 在 reconcile 时追加到根末尾。
+   - `--merge`（默认）：`finalHidden = hiddenBaseline`；leftover 按上述顺序追加到根末尾。
    - `--replace`：先 `finalHidden = hiddenBaseline ∪ leftoverIDs`，再 **一次** reconcile，leftover 不可见。
 8. 一次 `LaunchpadLayoutReconciler.reconcile`。空文件夹丢弃；未出现在顺序里的 folder 插在 leftover apps **之前**。
-9. 非 `--dry-run`：与磁盘不同才写三键；导入前把当前布局写成单槽备份（fail-open）。写成功后发 `DistributedNotificationCenter` 通知（`object` = 域；`userInfo` 仅诊断：`source` / `schemaVersion`）。**通知里没有布局文档**；已运行 GUI 用 CFPreferences 重读本域后热更新。
+9. CLI 自定义分页保留页 ID、页顺序和显式空页。每页只统计首次出现且对应已导入根项的 `itemIDs`，按这个数量从根顺序分配。没有分配到页的根项继续排在后面，`--merge` 的额外应用排在最后。要让应用落在指定页面，编辑 `pages[].itemIDs` 及对应的跨页 `items` 顺序。
+10. 非 `--dry-run`：与磁盘不同才写偏好；导入前把当前布局写成单槽备份（fail-open）。写成功后发 `DistributedNotificationCenter` 通知（`object` = 域；`userInfo` 仅诊断：`source` / `schemaVersion`）。**通知里没有布局文档**；已运行 GUI 用 CFPreferences 重读本域后热更新。
 
 | 情况 | `--merge`（默认） | `--replace` | `--strict`（可与二者之一组合） |
 | --- | --- | --- | --- |
@@ -153,7 +154,7 @@ CLI 标志：
 | 省略 folder `id` 键 | 生成 `folder-<UUID>` | 同左 | 允许 |
 | folder `id` 出现但为空 / 空白 | validate 拒绝（exit 2） | 同左 | 同左 |
 
-`--dry-run`：跑完校验与合并，打印报告，**不写**偏好、不备份、不发通知。
+`--dry-run`：跑完校验、合并和分页，打印报告，**不写**偏好、不备份、不发通知。
 
 报告（stdout；`--dry-run` 另有 `wouldWriteDomain`）：
 
@@ -279,7 +280,7 @@ bun run layout:import -- --in "$HOME/Library/Application Support/QLaunch/qlaunch
 
 - 禁止嵌套文件夹。
 - 禁止发明 catalog 里没有的 id。
-- 第一页 = `items[0 ..< grid.pageCapacity]`。
+- 连续分页按 `grid.pageCapacity` 分页。自定义分页调整页界时，同步更新 `pages[].itemIDs` 和 `items`。
 - 副本应用的 id 含 `#` 和绝对路径，必须原样复制。
 - 禁止 `open -a`。禁止无域标志的裸 `swift run`。
 - 必须先 `--dry-run --strict`。默认 `--merge`。仅在用户明确要求时使用 `--replace`。

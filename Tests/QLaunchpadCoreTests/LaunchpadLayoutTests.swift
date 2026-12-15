@@ -478,6 +478,62 @@ final class LaunchpadLayoutTests: XCTestCase {
         XCTAssertEqual(pages[1].itemIDs, ["com.example.B"])
     }
 
+    func testCLIImportUsesItemsOrderAcrossCustomPageBoundaries() throws {
+        let scanned = known(("A", "A", "/A.app"), ("B", "B", "/B.app"))
+        let document = LaunchpadLayoutDocument(
+            paginationType: .customPages,
+            pages: [
+                LaunchpadCustomPage(id: "first", itemIDs: ["A"]),
+                LaunchpadCustomPage(id: "empty", itemIDs: []),
+                LaunchpadCustomPage(id: "last", itemIDs: ["B"]),
+            ],
+            items: [.app(id: "B"), .app(id: "A")]
+        )
+        let (applied, report) = try LaunchpadLayoutImporter.apply(
+            document: document, mode: .merge, strict: true, scanned: scanned, currentHidden: []
+        )
+        let pages = LaunchpadCustomPageReconciler.reconcileCLIImport(
+            pages: try XCTUnwrap(applied.pages),
+            importedRootItemIDs: applied.order.prefix(report.importedRootItems),
+            appendedLeftover: report.appendedLeftover,
+            capacity: 4
+        )
+        XCTAssertEqual(pages, [
+            LaunchpadCustomPage(id: "first", itemIDs: ["B"]),
+            LaunchpadCustomPage(id: "empty", itemIDs: []),
+            LaunchpadCustomPage(id: "last", itemIDs: ["A"]),
+        ])
+    }
+
+    func testCLIImportAppendsReportedLeftoversAfterDeclaredRootItems() throws {
+        let scanned = known(("C", "C", "/C.app"), ("B", "B", "/B.app"), ("A", "A", "/A.app"))
+        let document = LaunchpadLayoutDocument(
+            paginationType: .customPages,
+            pages: [
+                LaunchpadCustomPage(id: "first", itemIDs: ["B", "A", "A"]),
+                LaunchpadCustomPage(id: "empty", itemIDs: []),
+            ],
+            items: [.app(id: "A")]
+        )
+        let (applied, report) = try LaunchpadLayoutImporter.apply(
+            document: document, mode: .merge, strict: true, scanned: scanned, currentHidden: []
+        )
+        XCTAssertEqual(report.appendedLeftover, ["B", "C"])
+        let pages = LaunchpadCustomPageReconciler.reconcileCLIImport(
+            pages: try XCTUnwrap(applied.pages),
+            importedRootItemIDs: applied.order.prefix(report.importedRootItems),
+            appendedLeftover: report.appendedLeftover,
+            capacity: 2
+        )
+        XCTAssertEqual(pages.count, 3)
+        XCTAssertEqual(Array(pages.prefix(2)), [
+            LaunchpadCustomPage(id: "first", itemIDs: ["A"]),
+            LaunchpadCustomPage(id: "empty", itemIDs: []),
+        ])
+        XCTAssertEqual(pages.last?.itemIDs, report.appendedLeftover)
+        XCTAssertEqual(pages.flatMap(\.itemIDs), applied.order)
+    }
+
     func testDecodeRejectsMissingOrNullItemsWhileAllowingExplicitEmptyArray() throws {
         let missingItems = #"{"kind":"qlaunchpad.layout","schemaVersion":2}"#
         XCTAssertThrowsError(
@@ -506,6 +562,69 @@ final class LaunchpadLayoutTests: XCTestCase {
         )
         XCTAssertTrue(decoded.items.isEmpty)
         XCTAssertNoThrow(try LaunchpadLayoutImporter.validate(decoded))
+    }
+
+    func testSanitizedIDMapStripsPathsAndDisambiguatesDuplicates() {
+        let apps = [
+            LaunchpadKnownApp(
+                id: "com.example.App#/Applications/Work/App.app",
+                bundleIdentifier: "com.example.App",
+                name: "App",
+                path: "/Applications/Work/App.app"
+            ),
+            LaunchpadKnownApp(
+                id: "com.example.App#/Users/alice/Apps/App.app",
+                bundleIdentifier: "com.example.App",
+                name: "App",
+                path: "/Users/alice/Apps/App.app"
+            ),
+            LaunchpadKnownApp(
+                id: "com.example.App#/Volumes/External/App.app",
+                bundleIdentifier: "com.example.App",
+                name: "App",
+                path: "/Volumes/External/App.app"
+            ),
+            LaunchpadKnownApp(
+                id: "com.example.Plain",
+                bundleIdentifier: "com.example.Plain",
+                name: "Plain",
+                path: "/Applications/Plain.app"
+            ),
+        ]
+
+        let idMap = LaunchpadLayoutExporter.buildSanitizedIDMap(for: apps, includePaths: false)
+        XCTAssertEqual(idMap["com.example.Plain"], "com.example.Plain")
+        XCTAssertEqual(idMap["com.example.App#/Applications/Work/App.app"], "com.example.App#App.app")
+        XCTAssertEqual(idMap["com.example.App#/Users/alice/Apps/App.app"], "com.example.App#App.app#2")
+        XCTAssertEqual(idMap["com.example.App#/Volumes/External/App.app"], "com.example.App#App.app#3")
+
+        XCTAssertEqual(
+            LaunchpadLayoutExporter.sanitizeID(
+                "com.example.App#/Users/alice/Apps/App.app",
+                idMap: idMap,
+                includePaths: false
+            ),
+            "com.example.App#App.app#2"
+        )
+        XCTAssertEqual(
+            LaunchpadLayoutExporter.sanitizeID(
+                "com.example.Unmapped#/tmp/Custom/Tool.app",
+                idMap: idMap,
+                includePaths: false
+            ),
+            "com.example.Unmapped#Tool.app"
+        )
+
+        let passthroughMap = LaunchpadLayoutExporter.buildSanitizedIDMap(for: apps, includePaths: true)
+        XCTAssertTrue(passthroughMap.isEmpty)
+        XCTAssertEqual(
+            LaunchpadLayoutExporter.sanitizeID(
+                "com.example.App#/Applications/Work/App.app",
+                idMap: passthroughMap,
+                includePaths: true
+            ),
+            "com.example.App#/Applications/Work/App.app"
+        )
     }
 
     private func known(_ items: (String, String, String)...) -> [LaunchpadKnownApp] {

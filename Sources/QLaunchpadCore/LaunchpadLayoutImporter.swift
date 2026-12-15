@@ -122,14 +122,14 @@ public enum LaunchpadLayoutImporter {
             finalHidden = hiddenBaseline
         }
 
+        let leftoverInOrder = mode == .merge ? leftoverIDs : []
         let reconciled = LaunchpadLayoutReconciler.reconcile(
             apps: scanned,
             folders: proposedFolders,
-            order: proposedOrder,
+            order: proposedOrder + leftoverInOrder,
             hidden: finalHidden
         )
 
-        let leftoverInOrder = mode == .merge ? leftoverIDs : []
         let report = LaunchpadLayoutReport(
             importedRootItems: reconciled.order.count - leftoverInOrder.count,
             importedFolders: reconciled.folders.count,

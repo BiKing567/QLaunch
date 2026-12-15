@@ -124,8 +124,12 @@ final class Updater: ObservableObject {
                     return
                 }
 
-                // 过滤草稿，获取最新 release
-                let validReleases = jsonArray.filter { ($0["draft"] as? Bool) != true }
+                // 过滤草稿；稳定版用户默认跳过预发布版本，预发布测试用户仍可接收。
+                let allowPrerelease = currentVersionString.contains("-")
+                let validReleases = jsonArray.filter { release in
+                    guard (release["draft"] as? Bool) != true else { return false }
+                    return allowPrerelease || (release["prerelease"] as? Bool) != true
+                }
                 guard let latest = validReleases.first else {
                     if !isBackground {
                         showUpToDateAlert()
@@ -371,6 +375,10 @@ final class Updater: ObservableObject {
         )
     }
 
+    nonisolated private static func updateError(_ code: Int, _ message: String) -> NSError {
+        NSError(domain: "InAppUpdate", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
     nonisolated private static func verifyCodeSeal(at bundleURL: URL) throws {
         let (status, output) = try runCommand(
             "/usr/bin/codesign",
@@ -378,9 +386,7 @@ final class Updater: ObservableObject {
         )
         guard status == 0 else {
             let errStr = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw NSError(domain: "InAppUpdate", code: 11, userInfo: [
-                NSLocalizedDescriptionKey: "更新包签名完整性校验失败: \(errStr.isEmpty ? "代码签名无效或被篡改" : errStr)"
-            ])
+            throw updateError(11, "更新包签名完整性校验失败: \(errStr.isEmpty ? "代码签名无效或被篡改" : errStr)")
         }
     }
 
@@ -394,16 +400,12 @@ final class Updater: ObservableObject {
         guard FileManager.default.fileExists(atPath: infoPlistURL.path),
               let plistData = try? Data(contentsOf: infoPlistURL),
               let plist = (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any] else {
-            throw NSError(domain: "InAppUpdate", code: 5, userInfo: [
-                NSLocalizedDescriptionKey: "更新包结构错误，缺少或无法解析 Info.plist"
-            ])
+            throw updateError(5, "更新包结构错误，缺少或无法解析 Info.plist")
         }
 
         // 2. CFBundleIdentifier 匹配校验
         guard let candidateBundleID = plist["CFBundleIdentifier"] as? String, !candidateBundleID.isEmpty else {
-            throw NSError(domain: "InAppUpdate", code: 6, userInfo: [
-                NSLocalizedDescriptionKey: "更新包缺少 CFBundleIdentifier"
-            ])
+            throw updateError(6, "更新包缺少 CFBundleIdentifier")
         }
         let runningBundleID = Bundle.main.bundleIdentifier
         let expectedBundleIDs: Set<String> = {
@@ -413,32 +415,24 @@ final class Updater: ObservableObject {
             return ["com.qzrzz.qlaunchpad", "com.qzrzz.qlaunchpad.dev"]
         }()
         guard expectedBundleIDs.contains(candidateBundleID) else {
-            throw NSError(domain: "InAppUpdate", code: 6, userInfo: [
-                NSLocalizedDescriptionKey: "更新包 Bundle ID 不匹配 (期望: \(expectedBundleIDs.joined(separator: " 或 ")), 实际: \(candidateBundleID))"
-            ])
+            throw updateError(6, "更新包 Bundle ID 不匹配 (期望: \(expectedBundleIDs.joined(separator: " 或 ")), 实际: \(candidateBundleID))")
         }
 
         // 3. CFBundleExecutable 与主可执行文件完整性
         let executableName = (plist["CFBundleExecutable"] as? String) ?? "QLaunchpad"
         let executableURL = stagedAppURL.appendingPathComponent("Contents/MacOS/\(executableName)")
         guard FileManager.default.fileExists(atPath: executableURL.path) else {
-            throw NSError(domain: "InAppUpdate", code: 7, userInfo: [
-                NSLocalizedDescriptionKey: "更新包主可执行文件不存在: \(executableName)"
-            ])
+            throw updateError(7, "更新包主可执行文件不存在: \(executableName)")
         }
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
-            throw NSError(domain: "InAppUpdate", code: 7, userInfo: [
-                NSLocalizedDescriptionKey: "更新包主可执行文件不可执行: \(executableName)"
-            ])
+            throw updateError(7, "更新包主可执行文件不可执行: \(executableName)")
         }
 
         // 4. 版本号有效性与发布版本匹配
         let candidateShortVersion = plist["CFBundleShortVersionString"] as? String
         guard let candidateVersion = candidateShortVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
               !candidateVersion.isEmpty else {
-            throw NSError(domain: "InAppUpdate", code: 8, userInfo: [
-                NSLocalizedDescriptionKey: "更新包缺少有效的版本信息 (CFBundleShortVersionString)"
-            ])
+            throw updateError(8, "更新包缺少有效的版本信息 (CFBundleShortVersionString)")
         }
 
         func normalizeVersion(_ v: String) -> String {
@@ -455,13 +449,9 @@ final class Updater: ObservableObject {
             let normalizedExpected = normalizeVersion(expected)
             if normalizedCandidate != normalizedExpected {
                 if VersionComparator.isVersion(normalizedExpected, greaterThan: normalizedCandidate) {
-                    throw NSError(domain: "InAppUpdate", code: 8, userInfo: [
-                        NSLocalizedDescriptionKey: "更新包版本低于期望版本 (期望: \(expected), 实际: \(candidateVersion))"
-                    ])
+                    throw updateError(8, "更新包版本低于期望版本 (期望: \(expected), 实际: \(candidateVersion))")
                 }
-                throw NSError(domain: "InAppUpdate", code: 8, userInfo: [
-                    NSLocalizedDescriptionKey: "更新包版本与发布版本不匹配 (期望: \(expected), 实际: \(candidateVersion))"
-                ])
+                throw updateError(8, "更新包版本与发布版本不匹配 (期望: \(expected), 实际: \(candidateVersion))")
             }
         }
 
@@ -472,9 +462,7 @@ final class Updater: ObservableObject {
            let currentVer = currentPlist["CFBundleShortVersionString"] as? String {
             let normalizedCurrent = normalizeVersion(currentVer)
             if VersionComparator.isVersion(normalizedCurrent, greaterThan: normalizedCandidate) {
-                throw NSError(domain: "InAppUpdate", code: 8, userInfo: [
-                    NSLocalizedDescriptionKey: "更新包版本低于当前安装版本，禁止降级 (当前: \(currentVer), 更新包: \(candidateVersion))"
-                ])
+                throw updateError(8, "更新包版本低于当前安装版本，禁止降级 (当前: \(currentVer), 更新包: \(candidateVersion))")
             }
         }
 
@@ -485,9 +473,7 @@ final class Updater: ObservableObject {
         let candidateSig = try queryCodeSignature(at: stagedAppURL)
         if let codeIdentifier = candidateSig.identifier, !codeIdentifier.isEmpty {
             guard expectedBundleIDs.contains(codeIdentifier) else {
-                throw NSError(domain: "InAppUpdate", code: 6, userInfo: [
-                    NSLocalizedDescriptionKey: "更新包签名 Identifier 不匹配 (期望: \(expectedBundleIDs.joined(separator: " 或 ")), 实际: \(codeIdentifier))"
-                ])
+                throw updateError(6, "更新包签名 Identifier 不匹配 (期望: \(expectedBundleIDs.joined(separator: " 或 ")), 实际: \(codeIdentifier))")
             }
         }
         let sourceForCurrentSig = Bundle.main.bundleURL.pathExtension == "app"
@@ -498,29 +484,21 @@ final class Updater: ObservableObject {
         if let current = currentSig {
             if let currentTeam = current.teamIdentifier {
                 guard candidateSig.teamIdentifier == currentTeam else {
-                    throw NSError(domain: "InAppUpdate", code: 12, userInfo: [
-                        NSLocalizedDescriptionKey: "更新包签名 Team ID 不匹配 (期望: \(currentTeam), 实际: \(candidateSig.teamIdentifier ?? "无"))"
-                    ])
+                    throw updateError(12, "更新包签名 Team ID 不匹配 (期望: \(currentTeam), 实际: \(candidateSig.teamIdentifier ?? "无"))")
                 }
                 if current.isDeveloperID {
                     guard candidateSig.isDeveloperID else {
-                        throw NSError(domain: "InAppUpdate", code: 13, userInfo: [
-                            NSLocalizedDescriptionKey: "更新包未由 Developer ID Application 签名，禁止覆盖正式发布版本"
-                        ])
+                        throw updateError(13, "更新包未由 Developer ID Application 签名，禁止覆盖正式发布版本")
                     }
                 }
             } else if current.isDeveloperID {
                 guard candidateSig.isDeveloperID else {
-                    throw NSError(domain: "InAppUpdate", code: 13, userInfo: [
-                        NSLocalizedDescriptionKey: "更新包未由 Developer ID Application 签名"
-                    ])
+                    throw updateError(13, "更新包未由 Developer ID Application 签名")
                 }
             } else {
                 // 当前是本地开发/测试版 (adhoc)，更新包须为 Developer ID 或 adhoc
                 if !candidateSig.isDeveloperID && !candidateSig.isAdHoc {
-                    throw NSError(domain: "InAppUpdate", code: 14, userInfo: [
-                        NSLocalizedDescriptionKey: "更新包签名不属于已知可信签名类型"
-                    ])
+                    throw updateError(14, "更新包签名不属于已知可信签名类型")
                 }
             }
         }
@@ -618,7 +596,8 @@ final class Updater: ObservableObject {
         TARGET_DIR="\(targetDirPath)"
         TARGET_NAME="\(targetName)"
         STAGING="${TARGET_DIR}/.${TARGET_NAME}.staging.$$"
-        BACKUP="${TARGET_DIR}/.${TARGET_NAME}.backup.$$"
+        BACKUP_NAME=".${TARGET_NAME}.backup.$$"
+        BACKUP="${TARGET_DIR}/${BACKUP_NAME}"
         LOGFILE="${TEMPDIR}/update.log"
 
         log() {
@@ -655,21 +634,46 @@ final class Updater: ObservableObject {
             exit 1
         fi
 
-        # 4. 执行原子重命名替换；若旧应用存在，先移入 BACKUP
+        # 4. 优先通过内核原子交换替换 (消除 TARGET 短暂缺失窗口)，失败时回退两步重命名
+        PROMOTED=0
         MOVED_OLD=0
         if [ -e "$TARGET" ]; then
-            log "Backing up current app to $BACKUP..."
-            if mv "$TARGET" "$BACKUP"; then
+            log "Attempting atomic swap via NSFileManager.replaceItemAt..."
+            if TARGET="$TARGET" STAGING="$STAGING" BACKUP_NAME="$BACKUP_NAME" /usr/bin/osascript -l JavaScript -e '
+                ObjC.import("Foundation");
+                var env = $.NSProcessInfo.processInfo.environment;
+                var fm = $.NSFileManager.defaultManager;
+                var target = $.NSURL.fileURLWithPath(ObjC.unwrap(env.objectForKey("TARGET")));
+                var staging = $.NSURL.fileURLWithPath(ObjC.unwrap(env.objectForKey("STAGING")));
+                var bname = ObjC.unwrap(env.objectForKey("BACKUP_NAME"));
+                if (!fm.replaceItemAtURLWithItemAtURLBackupItemNameOptionsResultingItemURLError(target, staging, bname, 2, null, null)) { $.exit(1); }
+            ' >> "$LOGFILE" 2>&1; then
+                PROMOTED=1
                 MOVED_OLD=1
             else
-                log "Error: Failed to move current app to backup"
-                rm -rf "$STAGING"
-                exit 1
+                log "Atomic swap unavailable, falling back to two-step rename..."
+                if [ ! -e "$STAGING" ]; then
+                    log "Error: Staging missing after failed atomic swap"
+                    exit 1
+                fi
+                if mv "$TARGET" "$BACKUP"; then
+                    MOVED_OLD=1
+                else
+                    log "Error: Failed to move current app to backup"
+                    rm -rf "$STAGING"
+                    exit 1
+                fi
             fi
         fi
 
-        log "Promoting staging to $TARGET..."
-        if mv "$STAGING" "$TARGET"; then
+        if [ "$PROMOTED" -eq 0 ]; then
+            log "Promoting staging to $TARGET..."
+            if mv "$STAGING" "$TARGET"; then
+                PROMOTED=1
+            fi
+        fi
+
+        if [ "$PROMOTED" -eq 1 ]; then
             /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
             log "Launching updated app at $TARGET..."
             if /usr/bin/open "$TARGET"; then
@@ -726,30 +730,30 @@ final class Updater: ObservableObject {
     }
 
     private func showUpToDateAlert() {
-        let alert = NSAlert()
-        if let appIcon = appIconImage {
-            alert.icon = appIcon
-        }
-        alert.messageText = "已是最新版本"
-        alert.informativeText = "QLaunch \(currentVersionString) 当前已是最新版本，无需更新。"
-        alert.addButton(withTitle: "好")
-        alert.alertStyle = .informational
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
+        showAlert(
+            title: "已是最新版本",
+            message: "QLaunch \(currentVersionString) 当前已是最新版本，无需更新。",
+            style: .informational
+        )
     }
 
     private func showErrorAlert() {
+        showAlert(
+            title: "检查更新失败",
+            message: "无法连接至 GitHub 获取更新信息，请检查网络连接或稍后重试。",
+            style: .warning
+        )
+    }
+
+    private func showAlert(title: String, message: String, style: NSAlert.Style) {
         let alert = NSAlert()
         if let appIcon = appIconImage {
             alert.icon = appIcon
         }
-        alert.messageText = "检查更新失败"
-        alert.informativeText = "无法连接至 GitHub 获取更新信息，请检查网络连接或稍后重试。"
+        alert.messageText = title
+        alert.informativeText = message
         alert.addButton(withTitle: "好")
-        alert.alertStyle = .warning
+        alert.alertStyle = style
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
             alert.beginSheetModal(for: window)
         } else {

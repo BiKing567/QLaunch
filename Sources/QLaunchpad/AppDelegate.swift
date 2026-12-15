@@ -81,79 +81,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installHotCorner()
         installTrackpadGesture()
         installStatusItem()
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(dismissRequested(_:)),
-            name: .qlaunchpadDismiss,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(openSettings),
-            name: .qlaunchpadOpenSettings,
-            object: nil
-        )
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(screensChanged),
-            name: NSApplication.didChangeScreenParametersNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(appearanceChanged),
-            name: .qlaunchpadAppearanceChanged,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(backgroundChanged),
-            name: .qlaunchpadBackgroundChanged,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(languageChanged),
-            name: .qlaunchpadLanguageChanged,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(gridLayoutChanged),
-            name: .qlaunchpadGridLayoutChanged,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(hotKeyRecordingChanged(_:)),
-            name: .qlaunchpadHotKeyRecordingChanged,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(hotCornerChanged),
-            name: .qlaunchpadHotCornerChanged,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(trackpadGestureChanged),
-            name: .qlaunchpadTrackpadGestureChanged,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(showSystemDockChanged),
-            name: .qlaunchpadShowSystemDockChanged,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(appWindowDidBecomeKey(_:)),
-            name: NSWindow.didBecomeKeyNotification,
-            object: nil
-        )
+        let defaultObservers: [(Notification.Name, Selector)] = [
+            (.qlaunchpadDismiss, #selector(dismissRequested(_:))),
+            (.qlaunchpadOpenSettings, #selector(openSettings)),
+            (NSApplication.didChangeScreenParametersNotification, #selector(screensChanged)),
+            (.qlaunchpadAppearanceChanged, #selector(appearanceChanged)),
+            (.qlaunchpadBackgroundChanged, #selector(backgroundChanged)),
+            (.qlaunchpadLanguageChanged, #selector(languageChanged)),
+            (.qlaunchpadGridLayoutChanged, #selector(gridLayoutChanged)),
+            (.qlaunchpadHotKeyRecordingChanged, #selector(hotKeyRecordingChanged(_:))),
+            (.qlaunchpadHotCornerChanged, #selector(hotCornerChanged)),
+            (.qlaunchpadTrackpadGestureChanged, #selector(trackpadGestureChanged)),
+            (.qlaunchpadShowSystemDockChanged, #selector(showSystemDockChanged)),
+            (NSWindow.didBecomeKeyNotification, #selector(appWindowDidBecomeKey(_:))),
+        ]
+        for (name, selector) in defaultObservers {
+            NotificationCenter.default.addObserver(self, selector: selector, name: name, object: nil)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(systemDidWake),
@@ -317,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// System Settings. Hide the fullscreen overlay so those windows are
     /// not covered.
     func applicationDidResignActive(_ notification: Notification) {
+        guard !isInteractiveOpening, !isInteractiveDismissing else { return }
         if settingsWindow?.isVisible == true || store.showSystemDock {
             dismissLaunchpad()
         }
@@ -731,10 +676,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         interactiveTakeoverBaseProgress = store.presentationProgress
         presentationGeneration &+= 1
         containerView.cancelInteractiveFinishing()
-        isInteractiveFinishing = false
+        resetPresentationFlags()
+    }
+
+    private func resetPresentationFlags() {
         isAnimating = false
+        isInteractiveFinishing = false
         isInteractiveOpening = false
         isInteractiveDismissing = false
+    }
+
+    private func prepareLaunchpadPanel(for screen: NSScreen) {
+        updateSafeInsets(for: screen)
+        launchpadPanel.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+        launchpadPanel.setFrame(screen.frame, display: false)
+        launchpadPanel.animationBehavior = .none
     }
 
     private func beginInteractiveOpen() {
@@ -750,10 +706,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.beginPresenting()
         store.presentationProgress = baseProgress
 
-        updateSafeInsets(for: screen)
-        launchpadPanel.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
-        launchpadPanel.setFrame(screen.frame, display: false)
-        launchpadPanel.animationBehavior = .none
+        prepareLaunchpadPanel(for: screen)
         containerView.prepareForInteractiveShow(on: screen, style: animationStyle, initialProgress: baseProgress)
 
         launchpadPanel.alphaValue = 1
@@ -842,10 +795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = true
         containerView.metal.beginPresentationHold()
 
-        updateSafeInsets(for: screen)
-        launchpadPanel.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
-        launchpadPanel.setFrame(screen.frame, display: false)
-        launchpadPanel.animationBehavior = .none
+        prepareLaunchpadPanel(for: screen)
         containerView.prepareForShow(on: screen, animationStyle: animationStyle)
 
         launchpadPanel.alphaValue = 1
@@ -930,9 +880,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         ignoreLaunchReopen = false
-        isInteractiveFinishing = false
-        isInteractiveOpening = false
-        isInteractiveDismissing = false
+        resetPresentationFlags()
         isAnimating = true
         presentationGeneration &+= 1
         let generation = presentationGeneration
@@ -989,10 +937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.markHidden()
         containerView.syncHiddenRootState()
         LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = false
-        isAnimating = false
-        isInteractiveFinishing = false
-        isInteractiveOpening = false
-        isInteractiveDismissing = false
+        resetPresentationFlags()
         syncSettingsWindowLevel()
         updateStatusMenu()
     }

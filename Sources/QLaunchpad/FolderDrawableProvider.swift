@@ -21,29 +21,43 @@ final class FolderDrawableProvider {
     private var inFlightGeneration: UInt64?
     private var pendingReady: (@MainActor () -> Void)?
     private var generation: UInt64 = 0
-    private var expectedLayer: ObjectIdentifier?
-    private var expectedSize: CGSize = .zero
-    private var expectedFormat: MTLPixelFormat = .invalid
+    private struct LayerDescriptor: Equatable {
+        let identity: ObjectIdentifier
+        let size: CGSize
+        let format: MTLPixelFormat
+
+        init(layer: CAMetalLayer) {
+            self.identity = ObjectIdentifier(layer)
+            self.size = layer.drawableSize
+            self.format = layer.pixelFormat
+        }
+
+        var isDrawableSizeValid: Bool {
+            size.width >= 1 && size.height >= 1
+        }
+    }
+
+    private var expectedDescriptor: LayerDescriptor?
+
+    private func syncDescriptor(for layer: CAMetalLayer) -> LayerDescriptor? {
+        let descriptor = LayerDescriptor(layer: layer)
+        if descriptor != expectedDescriptor {
+            invalidate()
+            expectedDescriptor = descriptor
+        }
+        return descriptor.isDrawableSizeValid ? descriptor : nil
+    }
 
     func takeOrRequest(
         from layer: CAMetalLayer,
         ready: @escaping @MainActor () -> Void
     ) -> CAMetalDrawable? {
-        let size = layer.drawableSize
-        let format = layer.pixelFormat
-        let identity = ObjectIdentifier(layer)
-        if identity != expectedLayer || size != expectedSize || format != expectedFormat {
-            invalidate()
-            expectedLayer = identity
-            expectedSize = size
-            expectedFormat = format
-        }
-        guard size.width >= 1, size.height >= 1 else { return nil }
+        guard let descriptor = syncDescriptor(for: layer) else { return nil }
         if let drawable = readyDrawable {
             readyDrawable = nil
-            if drawable.texture.width == Int(size.width.rounded()),
-               drawable.texture.height == Int(size.height.rounded()),
-               drawable.texture.pixelFormat == format {
+            if drawable.texture.width == Int(descriptor.size.width.rounded()),
+               drawable.texture.height == Int(descriptor.size.height.rounded()),
+               drawable.texture.pixelFormat == descriptor.format {
                 requestNext(layer: layer, ready: nil)
                 return drawable
             }
@@ -56,16 +70,7 @@ final class FolderDrawableProvider {
         from layer: CAMetalLayer,
         ready: (@MainActor () -> Void)? = nil
     ) {
-        let size = layer.drawableSize
-        let format = layer.pixelFormat
-        let identity = ObjectIdentifier(layer)
-        if identity != expectedLayer || size != expectedSize || format != expectedFormat {
-            invalidate()
-            expectedLayer = identity
-            expectedSize = size
-            expectedFormat = format
-        }
-        guard size.width >= 1, size.height >= 1 else { return }
+        guard syncDescriptor(for: layer) != nil else { return }
         if readyDrawable != nil { return }
         requestNext(layer: layer, ready: ready)
     }
@@ -102,13 +107,11 @@ final class FolderDrawableProvider {
     }
 
     func invalidate() {
-        guard readyDrawable != nil || expectedLayer != nil else { return }
+        guard readyDrawable != nil || expectedDescriptor != nil else { return }
         // Keep a pending acquisition exclusive until its callback returns.
         generation &+= 1
         readyDrawable = nil
         pendingReady = nil
-        expectedLayer = nil
-        expectedSize = .zero
-        expectedFormat = .invalid
+        expectedDescriptor = nil
     }
 }
