@@ -93,8 +93,15 @@ internal struct AppearanceGenerationState {
 /// One slice inside a chunked `MTLTexture` 2D array so multiple icons share
 /// one fragment binding and draw in a single instanced Metal call.
 struct IconTextureSlice: @unchecked Sendable {
-    let texture: MTLTexture
-    let slice: UInt32
+    fileprivate let allocation: TextureSlicePool<IconChunkDescriptor, MTLTexture>.Allocation
+
+    var texture: MTLTexture { allocation.backing }
+    var slice: UInt32 { allocation.slice }
+}
+
+private struct IconChunkDescriptor: Equatable {
+    let pixelSize: Int
+    let pixelFormat: MTLPixelFormat
 }
 
 /// One linear Display P3 texture slice per app.
@@ -121,23 +128,6 @@ final class IconTextureStore: @unchecked Sendable {
         let iconRevision: UInt64
     }
 
-    private final class ArrayChunk {
-        let texture: MTLTexture
-        let capacity: Int
-        let pixelSize: Int
-        let pixelFormat: MTLPixelFormat
-        var freeSlices: [Int]
-        var activeCount: Int = 0
-
-        init(texture: MTLTexture, capacity: Int, pixelSize: Int, pixelFormat: MTLPixelFormat) {
-            self.texture = texture
-            self.capacity = capacity
-            self.pixelSize = pixelSize
-            self.pixelFormat = pixelFormat
-            self.freeSlices = Array((0..<capacity).reversed())
-        }
-    }
-
     private enum RasterizedPixels {
         case float16(context: CGContext, data: UnsafeMutableRawPointer, bytesPerRow: Int)
         case unorm8(bytes: [UInt8], bytesPerRow: Int)
@@ -153,7 +143,7 @@ final class IconTextureStore: @unchecked Sendable {
     private let device: MTLDevice
     private let iconCache = AppIconCache()
     private let cacheLock = NSCondition()
-    private var chunks: [ArrayChunk] = []
+    private var slicePool = TextureSlicePool<IconChunkDescriptor, MTLTexture>()
     private var cache: [CacheKey: IconTextureSlice] = [:]
     /// O(1) fallback index keyed by appID for appearance transitions when the
     /// exact target-appearance texture has not finished baking yet.
@@ -214,47 +204,25 @@ final class IconTextureStore: @unchecked Sendable {
         pixelSize: Int,
         capacity: Int
     ) -> IconTextureSlice? {
-        let chunk: ArrayChunk
-        if let existing = chunks.first(where: {
-            $0.pixelFormat == pixelFormat && $0.pixelSize == pixelSize && !$0.freeSlices.isEmpty
-        }) {
-            chunk = existing
-        } else {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        let descriptor = IconChunkDescriptor(pixelSize: pixelSize, pixelFormat: pixelFormat)
+        let allocation = slicePool.allocate(descriptor: descriptor, capacity: capacity) {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: pixelFormat,
                 width: pixelSize,
                 height: pixelSize,
                 mipmapped: false
             )
-            descriptor.textureType = .type2DArray
-            descriptor.arrayLength = capacity
-            descriptor.usage = [.shaderRead]
-            descriptor.storageMode = .shared
-            guard let texture = device.makeTexture(descriptor: descriptor) else {
-                return nil
-            }
-            let created = ArrayChunk(
-                texture: texture,
-                capacity: capacity,
-                pixelSize: pixelSize,
-                pixelFormat: pixelFormat
-            )
-            chunks.append(created)
-            chunk = created
+            desc.textureType = .type2DArray
+            desc.arrayLength = capacity
+            desc.usage = [.shaderRead]
+            desc.storageMode = .shared
+            return device.makeTexture(descriptor: desc)
         }
-        guard let slice = chunk.freeSlices.popLast() else { return nil }
-        chunk.activeCount += 1
-        return IconTextureSlice(texture: chunk.texture, slice: UInt32(slice))
+        return allocation.map(IconTextureSlice.init(allocation:))
     }
 
     private func releaseSliceLocked(_ entry: IconTextureSlice) {
-        guard let chunkIndex = chunks.firstIndex(where: { $0.texture === entry.texture }) else { return }
-        let chunk = chunks[chunkIndex]
-        chunk.freeSlices.append(Int(entry.slice))
-        chunk.activeCount -= 1
-        if chunk.activeCount <= 0 {
-            chunks.remove(at: chunkIndex)
-        }
+        slicePool.release(entry.allocation)
     }
 
     private func removeCachedValueLocked(forKey key: CacheKey) {
@@ -267,7 +235,7 @@ final class IconTextureStore: @unchecked Sendable {
         pixelSize = requestedPixelSize
         cachedQualityRaw = quality.rawValue
         cache.removeAll(keepingCapacity: true)
-        chunks.removeAll(keepingCapacity: false)
+        slicePool.removeAll()
         fallbackByAppID.removeAll(keepingCapacity: true)
         inflightBakes.removeAll(keepingCapacity: true)
         cacheLock.broadcast()
@@ -319,7 +287,7 @@ final class IconTextureStore: @unchecked Sendable {
     func clear() {
         cacheLock.lock()
         cache.removeAll(keepingCapacity: true)
-        chunks.removeAll(keepingCapacity: false)
+        slicePool.removeAll()
         fallbackByAppID.removeAll(keepingCapacity: true)
         inflightBakes.removeAll(keepingCapacity: true)
         allowedAppIDs = nil
@@ -391,11 +359,12 @@ final class IconTextureStore: @unchecked Sendable {
         appearanceName: String? = nil,
         allowFallback: Bool = true,
         quality overrideQuality: IconRenderQuality? = nil,
-        pixelSize overridePixelSize: Int? = nil
+        pixelSize overridePixelSize: Int? = nil,
+        iconRevision overrideRevision: UInt64? = nil
     ) -> IconTextureSlice? {
         let quality = overrideQuality ?? IconRenderQuality.current
         let requestedPixelSize = overridePixelSize ?? GridLayoutPreset.current.iconPixelSize(for: quality)
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = overrideRevision ?? CustomIconStore.shared.iconRevision(for: app)
         cacheLock.lock()
         defer { cacheLock.unlock() }
         guard pixelSize == requestedPixelSize, cachedQualityRaw == quality.rawValue else {

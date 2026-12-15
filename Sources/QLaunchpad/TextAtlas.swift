@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import Metal
+import QLaunchpadCore
 
 /// One rasterized app name: tight UV + on-screen size in **points**.
 struct LabelLayout: Sendable {
@@ -186,7 +187,7 @@ final class TextAtlas: @unchecked Sendable {
                 min($0.pixelWidth, options.maxWidth),
                 min($0.pixelHeight, options.maxHeight)
             ) }
-            let fitted = Self.compactAtlasSize(
+            let fitted = TextAtlasPacking.compactAtlasSize(
                 glyphs: sizes,
                 maxWidth: options.maxWidth,
                 maxHeight: options.maxHeight
@@ -471,62 +472,5 @@ final class TextAtlas: @unchecked Sendable {
     private static func srgbToLinear(_ encoded: Float) -> Float {
         if encoded <= 0.04045 { return encoded / 12.92 }
         return pow((encoded + 0.055) / 1.055, 2.4)
-    }
-
-    private static func nextPowerOfTwo(_ value: Int) -> Int {
-        var size = 64
-        while size < value { size *= 2 }
-        return size
-    }
-
-    /// Pack into the smallest POT sheet that holds every glyph (one sheet if possible).
-    private static func compactAtlasSize(
-        glyphs: [(width: Int, height: Int)],
-        maxWidth: Int,
-        maxHeight: Int
-    ) -> (width: Int, height: Int) {
-        var packWidth = min(512, maxWidth)
-        while true {
-            let packed = simulatePack(glyphs, atlasWidth: packWidth, atlasHeight: maxHeight)
-            if packed.sheetCount == 1 {
-                let height = min(maxHeight, nextPowerOfTwo(max(packed.usedHeight, 64)))
-                return (packWidth, height)
-            }
-            if packWidth >= maxWidth {
-                return (maxWidth, maxHeight)
-            }
-            packWidth = min(maxWidth, packWidth * 2)
-        }
-    }
-
-    private static func simulatePack(
-        _ glyphs: [(width: Int, height: Int)],
-        atlasWidth: Int,
-        atlasHeight: Int
-    ) -> (sheetCount: Int, usedHeight: Int) {
-        var sheets = 1
-        var cursorX = 0
-        var cursorY = 0
-        var rowHeight = 0
-        var usedHeight = 0
-        for glyph in glyphs {
-            let width = min(glyph.width, atlasWidth)
-            let height = min(glyph.height, atlasHeight)
-            if cursorX + width > atlasWidth {
-                cursorX = 0
-                cursorY += rowHeight
-                rowHeight = 0
-            }
-            if cursorY + height > atlasHeight {
-                sheets += 1
-                cursorX = 0
-                cursorY = 0
-                rowHeight = 0
-            }
-            cursorX += width
-            rowHeight = max(rowHeight, height)
-            usedHeight = max(usedHeight, cursorY + rowHeight)
-        }
-        return (sheets, max(usedHeight, 64))
     }
 }
