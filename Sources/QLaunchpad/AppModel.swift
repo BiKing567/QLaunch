@@ -606,11 +606,9 @@ final class AppStore: ObservableObject {
     private var scrollAccumulated: Double = 0
     private var lastScrollTime: CFTimeInterval = 0
     /// Locked for the whole trackpad gesture so noisy Y samples cannot reverse X.
-    private var scrollAxis: PageScrollAxis = .undecided
+    private var scrollAxis: LaunchpadPageSnap.PageScrollAxis = .undecided
     private var scrollAxisAccumX: Double = 0
     private var scrollAxisAccumY: Double = 0
-    /// After finger-up settle, leftover trackpad momentum must not start a new flip.
-    private var ignoreScrollMomentum = false
     private var lastDiscreteWheelAcceptedAt: CFTimeInterval = -.infinity
     private let discreteWheelCooldown: CFTimeInterval = 0.8
     /// Un-rubber-banded page at mouse-down. Pointer X maps 1:1 onto this origin.
@@ -631,12 +629,6 @@ final class AppStore: ObservableObject {
     /// Blocked icon-drags while an automatic layout is active. The hint is
     /// shown on the second attempt so a single accidental drag stays quiet.
     private var autoLayoutReorderHintAttempts = 0
-
-    private enum PageScrollAxis {
-        case undecided
-        case horizontal
-        case vertical
-    }
 
     /// Points of scroll delta that equal one full page turn.
     private let pageScrollUnit: Double = 320
@@ -1649,7 +1641,6 @@ final class AppStore: ObservableObject {
 
     private func beginPageGesture(isScroll: Bool) {
         isKeyboardNavigationActive = false
-        ignoreScrollMomentum = false
         isPageGestureActive = true
         pageVelocity = 0
         lastScrollTime = CACurrentMediaTime()
@@ -1710,9 +1701,9 @@ final class AppStore: ObservableObject {
         }
 
         let began = phase.contains(.began)
+        let changed = phase.contains(.changed)
         let ended = phase.contains(.ended) || phase.contains(.cancelled)
-        let inMomentum = momentumPhase.contains(.began) || momentumPhase.contains(.changed)
-        let momentumEnded = momentumPhase.contains(.ended) || momentumPhase.contains(.cancelled)
+        let isPureMomentum = phase.isEmpty && !momentumPhase.isEmpty
 
         let isDiscreteWheel = LaunchpadPageSnap.isDiscreteWheel(
             isPrecise: isPrecise,
@@ -1750,13 +1741,19 @@ final class AppStore: ObservableObject {
             return
         }
 
+        // Launchpad snaps on finger lift. Ignore post-lift inertia events and
+        // never let a prior gesture's momentum cancellation abort a new touch.
+        if isPureMomentum {
+            return
+        }
+
         if began {
+            beginPageGesture(isScroll: true)
+        } else if changed && !isPageGestureActive {
             beginPageGesture(isScroll: true)
         }
 
-        // Finger-up already snapped. AppKit still sends a decaying momentum
-        // stream — applying it starts another flip from between two pages.
-        if ignoreScrollMomentum && !began {
+        guard isPageGestureActive else {
             return
         }
 
@@ -1765,17 +1762,13 @@ final class AppStore: ObservableObject {
         let axisBefore = scrollAxis
         scrollAxisAccumX += Double(deltaX)
         scrollAxisAccumY += Double(deltaY)
-        if scrollAxis == .undecided {
-            let absX = abs(scrollAxisAccumX)
-            let absY = abs(scrollAxisAccumY)
-            if absX >= scrollAxisLockPoints || absY >= scrollAxisLockPoints {
-                if absX >= absY * 1.2 {
-                    scrollAxis = .horizontal
-                } else if absY >= absX * 1.2 {
-                    scrollAxis = .vertical
-                }
-            }
-        }
+        scrollAxis = LaunchpadPageSnap.resolveScrollAxis(
+            current: scrollAxis,
+            accumX: scrollAxisAccumX,
+            accumY: scrollAxisAccumY,
+            lockPoints: scrollAxisLockPoints,
+            ended: ended
+        )
 
         let justLocked = axisBefore == .undecided && scrollAxis != .undecided
         let trackedDelta: Double
@@ -1805,8 +1798,7 @@ final class AppStore: ObservableObject {
             }
         }
 
-        if ended && !inMomentum || momentumEnded {
-            ignoreScrollMomentum = true
+        if ended {
             settlePage(withVelocity: pageVelocity)
         }
     }
@@ -1830,82 +1822,34 @@ final class AppStore: ObservableObject {
     /// Snap to nearest page, biased by flick velocity (Launchpad-style).
     /// Logical `pageOffset` jumps to the target; the Metal layer springs visually.
     func settlePage(withVelocity velocity: Double = 0) {
-        let minPage = 0.0
-        let maxPage = Double(max(pageCount - 1, 0))
-        var page: Double
-        // Flick threshold ≈ 0.85 pages/sec.
-        if velocity > LaunchpadPageSnap.trackpadFlickThreshold {
-            page = floor(pageOffset + 0.08) + 1
-        } else if velocity < -LaunchpadPageSnap.trackpadFlickThreshold {
-            page = ceil(pageOffset - 0.08) - 1
-        } else {
-            page = pageOffset.rounded()
-        }
-
-        if let wrapped = wrappedLoopPageIfNeeded(
-            origin: pageScrollOrigin,
-            delta: scrollAccumulated,
-            velocity: velocity,
-            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
-            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
-        ) {
-            page = wrapped
-        } else if loopPages && pageCount > 1 {
-            if page > maxPage {
-                page = 0
-            } else if page < minPage {
-                page = maxPage
-            }
-        } else {
-            page = min(max(page, minPage), maxPage)
-        }
-
-        applySettledPage(page)
-    }
-
-    /// Mouse empty-area pan: lower commit / flick thresholds than trackpad.
-    private func settleMousePagePan(withVelocity velocity: Double) {
-        if let wrapped = wrappedLoopPageIfNeeded(
-            origin: pagePanOrigin,
-            delta: pageOffset - pagePanOrigin,
-            velocity: velocity,
-            flickThreshold: LaunchpadPageSnap.mouseFlickThreshold,
-            commitThreshold: LaunchpadPageSnap.mouseCommitThreshold
-        ) {
-            applySettledPage(wrapped)
-            return
-        }
-
         applySettledPage(
             LaunchpadPageSnap.settledPage(
                 offset: pageOffset,
-                origin: pagePanOrigin,
+                origin: pageScrollOrigin,
+                accumulatedDelta: scrollAccumulated,
                 velocity: velocity,
                 pageCount: pageCount,
-                flickThreshold: LaunchpadPageSnap.mouseFlickThreshold,
-                commitThreshold: LaunchpadPageSnap.mouseCommitThreshold
+                loopPages: loopPages,
+                flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+                commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
             )
         )
     }
 
-    private func wrappedLoopPageIfNeeded(
-        origin: Double,
-        delta: Double,
-        velocity: Double,
-        flickThreshold: Double,
-        commitThreshold: Double
-    ) -> Double? {
-        guard loopPages && pageCount > 1 else { return nil }
-        let maxPage = Double(max(pageCount - 1, 0))
-        let flickedForward = velocity > flickThreshold && delta >= -0.02
-        let flickedBack = velocity < -flickThreshold && delta <= 0.02
-        if origin >= maxPage && (delta > commitThreshold || flickedForward) {
-            return 0
-        }
-        if origin <= 0 && (delta < -commitThreshold || flickedBack) {
-            return maxPage
-        }
-        return nil
+    /// Mouse empty-area pan: lower commit / flick thresholds than trackpad.
+    private func settleMousePagePan(withVelocity velocity: Double) {
+        applySettledPage(
+            LaunchpadPageSnap.settledPage(
+                offset: pageOffset,
+                origin: pagePanOrigin,
+                accumulatedDelta: scrollAccumulated,
+                velocity: velocity,
+                pageCount: pageCount,
+                loopPages: loopPages,
+                flickThreshold: LaunchpadPageSnap.mouseFlickThreshold,
+                commitThreshold: LaunchpadPageSnap.mouseCommitThreshold
+            )
+        )
     }
 
     private func applySettledPage(_ page: Double) {

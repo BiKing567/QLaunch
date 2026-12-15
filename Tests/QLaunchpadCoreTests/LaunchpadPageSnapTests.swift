@@ -193,4 +193,161 @@ final class LaunchpadPageSnapTests: XCTestCase {
             0
         )
     }
+
+    func testFastTrackpadFlickAcrossPageWithLoopPagesDoesNotWrapBackToStart() {
+        // Reproduces the 2-page loopPages wrap-back bug when flicking past 0.92 or into rubber-band.
+        let nearEnd = LaunchpadPageSnap.settledPage(
+            offset: 0.95,
+            origin: 0,
+            accumulatedDelta: 1.05,
+            velocity: 20,
+            pageCount: 2,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(nearEnd, 1)
+
+        let rubberBanded = LaunchpadPageSnap.settledPage(
+            offset: 1.15,
+            origin: 0,
+            accumulatedDelta: 2.0,
+            velocity: 20,
+            pageCount: 2,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(rubberBanded, 1)
+    }
+
+    func testFastTrackpadFlickBackwardWithLoopPagesDoesNotWrapBackToLastPage() {
+        let nearStart = LaunchpadPageSnap.settledPage(
+            offset: 0.05,
+            origin: 1,
+            accumulatedDelta: -1.05,
+            velocity: -20,
+            pageCount: 2,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(nearStart, 0)
+
+        let rubberBanded = LaunchpadPageSnap.settledPage(
+            offset: -0.10,
+            origin: 1,
+            accumulatedDelta: -1.05,
+            velocity: -20,
+            pageCount: 2,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(rubberBanded, 0)
+    }
+
+    func testLoopPagesWrapsWhenGestureStartsAtBoundary() {
+        let slowFromLast = LaunchpadPageSnap.settledPage(
+            offset: 1.2,
+            origin: 1,
+            accumulatedDelta: 0.6,
+            velocity: 0.2,
+            pageCount: 2,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(slowFromLast, 0)
+
+        let flickFromLast = LaunchpadPageSnap.settledPage(
+            offset: 1.08,
+            origin: 1,
+            accumulatedDelta: 0.15,
+            velocity: 3.0,
+            pageCount: 2,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(flickFromLast, 0)
+
+        let slowFromFirst = LaunchpadPageSnap.settledPage(
+            offset: -0.2,
+            origin: 0,
+            accumulatedDelta: -0.6,
+            velocity: -0.2,
+            pageCount: 2,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(slowFromFirst, 1)
+
+        let flickFromFirst = LaunchpadPageSnap.settledPage(
+            offset: -0.08,
+            origin: 0,
+            accumulatedDelta: -0.15,
+            velocity: -3.0,
+            pageCount: 2,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(flickFromFirst, 1)
+    }
+
+    func testFastFlickInFourPageLayoutAdvancesOnePageWithoutOvershooting() {
+        let page = LaunchpadPageSnap.settledPage(
+            offset: 0.95,
+            origin: 0,
+            accumulatedDelta: 0.95,
+            velocity: 20,
+            pageCount: 4,
+            loopPages: true,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(page, 1)
+    }
+
+    func testPullBackReversalCancelsPageTurn() {
+        let page = LaunchpadPageSnap.settledPage(
+            offset: 0.65,
+            origin: 0,
+            accumulatedDelta: 0.65,
+            velocity: -2.0,
+            pageCount: 4,
+            loopPages: false,
+            flickThreshold: LaunchpadPageSnap.trackpadFlickThreshold,
+            commitThreshold: LaunchpadPageSnap.trackpadCommitThreshold
+        )
+        XCTAssertEqual(page, 0)
+    }
+
+    func testResolveScrollAxisHandlesDominantAndDiagonalSwipes() {
+        XCTAssertEqual(
+            LaunchpadPageSnap.resolveScrollAxis(current: .undecided, accumX: 12, accumY: 2),
+            .horizontal
+        )
+        XCTAssertEqual(
+            LaunchpadPageSnap.resolveScrollAxis(current: .undecided, accumX: 2, accumY: 12),
+            .vertical
+        )
+        // At ~45 degrees below tie-breaker distance (2 * lockPoints = 16), stay undecided while moving.
+        XCTAssertEqual(
+            LaunchpadPageSnap.resolveScrollAxis(current: .undecided, accumX: 11, accumY: 10),
+            .undecided
+        )
+        // Past 2 * lockPoints, break diagonal deadlock in favor of dominant axis.
+        XCTAssertEqual(
+            LaunchpadPageSnap.resolveScrollAxis(current: .undecided, accumX: 16, accumY: 15),
+            .horizontal
+        )
+        // Short diagonal swipe at gesture end (>= lockPoints) also resolves.
+        XCTAssertEqual(
+            LaunchpadPageSnap.resolveScrollAxis(current: .undecided, accumX: 9, accumY: 8, ended: true),
+            .horizontal
+        )
+    }
 }
