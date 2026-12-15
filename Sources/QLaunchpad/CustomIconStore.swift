@@ -3,6 +3,7 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import QLaunchpadCore
 
 extension Notification.Name {
@@ -22,9 +23,25 @@ final class CustomIconStore: @unchecked Sendable {
 
     private let domain: String
     private let lock = NSLock()
+    private let globalRevisionLock = OSAllocatedUnfairLock<UInt64>(initialState: 1)
     private var manifest: CustomIconManifest
     private var revisions: [String: UInt64] = [:]
     private var latestRevision: UInt64 = 1
+
+    struct RevisionSnapshot: Sendable {
+        let globalRevision: UInt64
+        private let revisions: [String: UInt64]
+
+        init(globalRevision: UInt64, revisions: [String: UInt64]) {
+            self.globalRevision = globalRevision
+            self.revisions = revisions
+        }
+
+        func revision(for appID: String, bundleIdentifier: String) -> UInt64 {
+            guard !revisions.isEmpty else { return 0 }
+            return max(revisions[appID] ?? 0, revisions[bundleIdentifier] ?? 0)
+        }
+    }
     private let imageCache = NSCache<NSString, NSImage>()
     private let cgImageCache = NSCache<NSString, CGImage>()
     private let ioQueue = DispatchQueue(label: "com.qzrzz.qlaunchpad.custom-icons.io", qos: .userInitiated)
@@ -68,6 +85,16 @@ final class CustomIconStore: @unchecked Sendable {
             bundleIdentifier: app.bundleIdentifier,
             in: manifest
         ) != nil
+    }
+
+    var globalRevision: UInt64 {
+        globalRevisionLock.withLock { $0 }
+    }
+
+    func revisionSnapshot() -> RevisionSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return RevisionSnapshot(globalRevision: latestRevision, revisions: revisions)
     }
 
     func iconRevision(for app: AppInfo) -> UInt64 {
@@ -216,6 +243,7 @@ final class CustomIconStore: @unchecked Sendable {
             updatedAt: Date().timeIntervalSince1970
         )
         latestRevision &+= 1
+        globalRevisionLock.withLock { $0 = latestRevision }
         revisions[staged.targetKey] = latestRevision
         let nsKey = staged.targetKey as NSString
         imageCache.setObject(staged.image, forKey: nsKey)
@@ -243,6 +271,7 @@ final class CustomIconStore: @unchecked Sendable {
         }
         manifest.icons.removeValue(forKey: key)
         latestRevision &+= 1
+        globalRevisionLock.withLock { $0 = latestRevision }
         revisions[key] = latestRevision
         let nsKey = key as NSString
         imageCache.removeObject(forKey: nsKey)
@@ -267,6 +296,7 @@ final class CustomIconStore: @unchecked Sendable {
         let allKeys = Array(manifest.icons.keys)
         manifest.icons.removeAll()
         latestRevision &+= 1
+        globalRevisionLock.withLock { $0 = latestRevision }
         for k in allKeys {
             revisions[k] = latestRevision
             let nsKey = k as NSString

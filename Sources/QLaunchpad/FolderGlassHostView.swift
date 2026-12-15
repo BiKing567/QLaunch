@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import os
 import QLaunchpadCore
 import QuartzCore
 
@@ -256,6 +257,15 @@ final class AppIconImageProvider: @unchecked Sendable {
     private var inflightCallbacks: [String: InflightRequest] = [:]
     private var requestEpoch: UInt64 = 0
     private var appearanceState = AppearanceGenerationState()
+    private let cacheVersionLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    var cacheVersion: UInt64 {
+        cacheVersionLock.withLock { $0 }
+    }
+
+    private func bumpCacheVersion() {
+        cacheVersionLock.withLock { $0 &+= 1 }
+    }
 
     private init() {
         // Budget: ~48 MB (sufficient for 256px retina mini preview caches)
@@ -272,6 +282,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         inflightCallbacks.removeAll()
         requestEpoch &+= 1
         lock.unlock()
+        bumpCacheVersion()
     }
 
     func setTargetAppearance(_ appearance: NSAppearance, generation: UInt64) {
@@ -280,6 +291,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         inflightCallbacks.removeAll()
         requestEpoch &+= 1
         lock.unlock()
+        bumpCacheVersion()
     }
 
     private func parseCacheKey(_ key: String) -> (path: String, appearanceName: String, revision: UInt64)? {
@@ -323,6 +335,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         inflightCallbacks.removeAll()
         requestEpoch &+= 1
         lock.unlock()
+        bumpCacheVersion()
     }
 
     private func cacheKey(for app: AppInfo, appearanceName: String, revision: UInt64) -> NSString {
@@ -524,6 +537,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         let cost = image.bytesPerRow * image.height
         cache.setObject(image, forKey: key, cost: cost)
         cachedKeys.insert(key as String)
+        bumpCacheVersion()
         return image
     }
 
@@ -534,6 +548,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         inflightCallbacks.removeAll()
         requestEpoch &+= 1
         lock.unlock()
+        bumpCacheVersion()
     }
 }
 
@@ -578,6 +593,8 @@ private final class FolderGlassPlateItemView: NSView {
         var scale: CGFloat = -1
         var incomingDropAppID: String? = nil
         var appearanceName: String? = nil
+        var customIconGlobalRevision: UInt64 = 0
+        var imageCacheVersion: UInt64 = 0
 
         func matchesWithTolerance(_ other: PlatePreviewState, ignoreBoundsAndIconSize: Bool) -> Bool {
             let boundsMatch = ignoreBoundsAndIconSize || (
@@ -1070,7 +1087,9 @@ private final class FolderGlassPlateItemView: NSView {
         previewVisible: Bool,
         iconSize: CGFloat,
         incomingDropAppID: String?,
-        seedImages: [String: CGImage]? = nil
+        seedImages: [String: CGImage]? = nil,
+        customIconGlobalRevision: UInt64 = CustomIconStore.shared.globalRevision,
+        imageCacheVersion: UInt64 = AppIconImageProvider.shared.cacheVersion
     ) {
         currentMembers = members
         currentPreviewVisible = previewVisible
@@ -1121,9 +1140,43 @@ private final class FolderGlassPlateItemView: NSView {
         }
 
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let displayMembers = Array(members.prefix(FolderPreviewLayout.capacity))
-        let memberIDs = displayMembers.map(\.id)
         let appearanceName = effectiveAppearance.name.rawValue
+        let isCompositeActive = isCompositePreviewActive
+        let membersPrefix = members.prefix(FolderPreviewLayout.capacity)
+
+        let boundsMatchFast = isCompositeActive || (
+            abs(currentBounds.size.width - previewState.boundsSize.width) < 0.05
+                && abs(currentBounds.size.height - previewState.boundsSize.height) < 0.05
+                && abs(iconSize - previewState.iconSize) < 0.05
+        )
+        let membersMatchFast = membersPrefix.count == previewState.memberIDs.count
+            && zip(membersPrefix, previewState.memberIDs).allSatisfy { $0.id == $1 }
+        let basicStateMatches = boundsMatchFast
+            && membersMatchFast
+            && previewVisible == previewState.previewVisible
+            && abs(scale - previewState.scale) < 0.001
+            && incomingDropAppID == previewState.incomingDropAppID
+            && appearanceName == previewState.appearanceName
+            && customIconGlobalRevision == previewState.customIconGlobalRevision
+
+        if basicStateMatches {
+            if isCompositeActive {
+                return
+            }
+            if imageCacheVersion == previewState.imageCacheVersion {
+                if let seedImages, !seedImages.isEmpty {
+                    applyMissingSeedImages(
+                        seedImages,
+                        displayMembers: Array(membersPrefix),
+                        incomingDropAppID: incomingDropAppID
+                    )
+                }
+                return
+            }
+        }
+
+        let displayMembers = Array(membersPrefix)
+        let memberIDs = displayMembers.map(\.id)
         let currentRevisions = displayMembers.map { CustomIconStore.shared.iconRevision(for: $0) }
         let nextPreviewState = PlatePreviewState(
             boundsSize: currentBounds.size,
@@ -1133,20 +1186,22 @@ private final class FolderGlassPlateItemView: NSView {
             iconSize: iconSize,
             scale: scale,
             incomingDropAppID: incomingDropAppID,
-            appearanceName: appearanceName
+            appearanceName: appearanceName,
+            customIconGlobalRevision: customIconGlobalRevision,
+            imageCacheVersion: imageCacheVersion
         )
 
-        let isCompositeActive = isCompositePreviewActive
-        let allTargetImagesReady = areAllPreviewImagesReady(
+        let needsPromotionToComposite = !isCompositeActive && areAllPreviewImagesReady(
             displayMembers: displayMembers,
             incomingDropAppID: incomingDropAppID,
             appearanceName: appearanceName
         )
-        let needsPromotionToComposite = !isCompositeActive && allTargetImagesReady
         let contentUnchanged = !needsPromotionToComposite
             && nextPreviewState.matchesWithTolerance(previewState, ignoreBoundsAndIconSize: isCompositeActive)
 
         if contentUnchanged {
+            previewState.customIconGlobalRevision = customIconGlobalRevision
+            previewState.imageCacheVersion = imageCacheVersion
             if !isCompositeActive, let seedImages, !seedImages.isEmpty {
                 applyMissingSeedImages(
                     seedImages,
@@ -1643,6 +1698,8 @@ final class FolderGlassHostView: NSView {
                 }
             }
 
+            let customIconGlobalRevision = CustomIconStore.shared.globalRevision
+            let imageCacheVersion = AppIconImageProvider.shared.cacheVersion
             var activeIDs = Set<String>()
             for plate in plates {
                 guard plate.rect.width >= 1, plate.rect.height >= 1, plate.alpha > 0.005 else {
@@ -1676,7 +1733,9 @@ final class FolderGlassHostView: NSView {
                     previewVisible: plate.previewVisible,
                     iconSize: plate.iconSize,
                     incomingDropAppID: plate.incomingDropAppID,
-                    seedImages: seedImages
+                    seedImages: seedImages,
+                    customIconGlobalRevision: customIconGlobalRevision,
+                    imageCacheVersion: imageCacheVersion
                 )
                 if tracksPreviewOwnership {
                     ownedPreviewIDs.formUnion(item.resolvePreviewFrame())
