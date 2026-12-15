@@ -1,7 +1,8 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import {
   collectSparkleAttachments,
   r2PublicUrl,
@@ -142,6 +143,50 @@ test("发布入口在调用发布器前拒绝无签名主 ZIP", async () => {
     name: "QLaunch", version: "1.0.7", build: "11", repository: "test/test",
     dmgPath, zipPath, appcastPath, notesPath: join(dir, "missing.md"), deltaPaths: [],
   })).rejects.toThrow("唯一签名主附件");
+});
+
+test("补发仅在 ZIP 的字节与 Sparkle 签名匹配时调用发布器", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qlaunch-qrls-verify-"));
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const sparklePublicKey = publicKey.export({ format: "jwk" }).x!;
+  const original = Buffer.from("signed ZIP bytes");
+  const replacement = Buffer.from("edited ZIP bytes");
+  const signature = sign(null, original, privateKey).toString("base64");
+  const appcast = sampleAppcast.replace("zip-sig", signature);
+  const publish = mock(async (_options: unknown) => ({ version: "1.0.7" }));
+  mock.module("qrls", () => ({ qrls: publish }));
+  const input = {
+    name: "QLaunch", version: "1.0.7", build: "11", repository: "test/test",
+    dmgPath: join(dir, "QLaunch-1.0.7.dmg"),
+    zipPath: join(dir, "QLaunch-1.0.7.zip"),
+    appcastPath: join(dir, "appcast.xml"),
+    notesPath: join(dir, "missing.md"),
+    deltaPaths: [],
+    sparklePublicKey: Buffer.from(sparklePublicKey, "base64url").toString("base64"),
+  };
+  try {
+    writeFileSync(input.dmgPath, "dmg");
+    writeFileSync(input.appcastPath, appcast);
+    writeFileSync(input.zipPath, replacement);
+    expect(statSync(input.zipPath).size).toBe(original.length);
+    await expect(publishWithQrls(input)).rejects.toThrow("Ed25519 签名校验失败");
+    expect(publish).not.toHaveBeenCalled();
+
+    writeFileSync(input.zipPath, original);
+    await expect(publishWithQrls(input)).resolves.toEqual({ version: "1.0.7" });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({
+      variants: {
+        "macos-arm": {
+          main: { data: input.dmgPath, name: "QLaunch-1.0.7.dmg" },
+          files: [{ data: input.zipPath, name: "QLaunch-1.0.7.zip", edSignature: signature }],
+        },
+      },
+      sparkle: expect.objectContaining({ existingAppcast: appcast }),
+    }));
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 });
 
 

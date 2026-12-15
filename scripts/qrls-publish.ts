@@ -3,6 +3,7 @@
  * Sparkle 签名与 delta 仍由本仓库 generate_appcast 生成，这里只负责上传和改写 enclosure URL。
  */
 import { existsSync, readFileSync } from "node:fs";
+import { createPublicKey, verify } from "node:crypto";
 import { basename } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -156,6 +157,23 @@ export interface IQrlsPublishInput extends IQrlsPublishFiles {
   changelog?: string;
   force?: boolean;
   statePath?: string;
+  sparklePublicKey?: string;
+}
+
+type SparkleSignatures = {
+  zipSignature: string;
+  deltas: Array<{ name: string; edSignature?: string; deltaFromVersion?: string }>;
+};
+
+function readSparkleAppcast(appcastPath: string): string {
+  if (!existsSync(appcastPath)) {
+    throw new Error("缺少 Sparkle appcast: " + appcastPath);
+  }
+  const xml = readFileSync(appcastPath, "utf8");
+  if (xml.includes("<!-- unsigned local appcast")) {
+    throw new Error(`发布产物 ${appcastPath} 是未签名的本地占位 appcast，禁止发布`);
+  }
+  return xml;
 }
 
 /**
@@ -168,14 +186,17 @@ export function readSparkleSignatures(
   build: string,
   version: string,
   zipName: string,
-): {
-  zipSignature: string;
-  deltas: Array<{ name: string; edSignature?: string; deltaFromVersion?: string }>;
-} {
-  if (!existsSync(appcastPath)) {
-    throw new Error("缺少 Sparkle appcast: " + appcastPath);
-  }
-  const items = parseSparkleAppcast(readFileSync(appcastPath, "utf8"), version, build);
+): SparkleSignatures {
+  return parseSparkleSignatures(readSparkleAppcast(appcastPath), build, version, zipName);
+}
+
+function parseSparkleSignatures(
+  xml: string,
+  build: string,
+  version: string,
+  zipName: string,
+): SparkleSignatures {
+  const items = parseSparkleAppcast(xml, version, build);
   const matches = items.filter((item) =>
     item.buildVersion === build && item.shortVersion === version && item.mainFile.name === zipName,
   );
@@ -205,6 +226,13 @@ export function collectSparkleAttachments(
   version: string,
 ): IFileInput[] {
   const signatures = readSparkleSignatures(files.appcastPath, build, version, basename(files.zipPath));
+  return buildSparkleAttachments(files, signatures);
+}
+
+function buildSparkleAttachments(
+  files: IQrlsPublishFiles,
+  signatures: SparkleSignatures,
+): IFileInput[] {
   const attachments: IFileInput[] = [
     {
       data: files.zipPath,
@@ -235,6 +263,27 @@ export function collectSparkleAttachments(
   return attachments;
 }
 
+function verifySparkleZip(zipPath: string, base64Signature: string, base64PublicKey: string): void {
+  const publicKey = Buffer.from(base64PublicKey, "base64");
+  if (publicKey.length !== 32 || publicKey.toString("base64") !== base64PublicKey) {
+    throw new Error("SUPublicEDKey 不是有效的 Ed25519 公钥");
+  }
+  const signature = Buffer.from(base64Signature, "base64");
+  if (signature.length !== 64 || signature.toString("base64") !== base64Signature) {
+    throw new Error(`Sparkle ZIP 的 Ed25519 签名格式无效 (${zipPath})`);
+  }
+
+  // Ed25519 SubjectPublicKeyInfo header followed by the 32-byte Sparkle public key.
+  const key = createPublicKey({
+    key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), publicKey]),
+    format: "der",
+    type: "spki",
+  });
+  if (!verify(null, readFileSync(zipPath), key, signature)) {
+    throw new Error(`Sparkle ZIP 的 Ed25519 签名校验失败 (${zipPath})`);
+  }
+}
+
 /**
  * 调用 QRls：主发 R2，可选同步 GitHub
  * @param input 版本与本地产物
@@ -246,7 +295,12 @@ export async function publishWithQrls(
     throw new Error("QRls 发布缺少已公证的 DMG 或 Sparkle ZIP");
   }
 
-  const attachments = collectSparkleAttachments(input, input.build, input.version);
+  const appcast = readSparkleAppcast(input.appcastPath);
+  const signatures = parseSparkleSignatures(appcast, input.build, input.version, basename(input.zipPath));
+  if (input.sparklePublicKey !== undefined) {
+    verifySparkleZip(input.zipPath, signatures.zipSignature, input.sparklePublicKey);
+  }
+  const attachments = buildSparkleAttachments(input, signatures);
 
   const changelog =
     input.changelog ||
@@ -277,9 +331,7 @@ export async function publishWithQrls(
       publishFeedTo: PUBLISH_GITHUB ? ["r2", "github"] : ["r2"],
       enclosure: "zip",
       mergeExisting: true,
-      existingAppcast: existsSync(input.appcastPath)
-        ? readFileSync(input.appcastPath, "utf8")
-        : undefined,
+      existingAppcast: appcast,
       maximumVersions: 10,
       title: `${input.name} Updates`,
       language: "zh-CN",
