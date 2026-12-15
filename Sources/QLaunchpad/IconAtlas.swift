@@ -90,7 +90,14 @@ internal struct AppearanceGenerationState {
     }
 }
 
-/// One linear Display P3 texture per app.
+/// One slice inside a chunked `MTLTexture` 2D array so multiple icons share
+/// one fragment binding and draw in a single instanced Metal call.
+struct IconTextureSlice: @unchecked Sendable {
+    let texture: MTLTexture
+    let slice: UInt32
+}
+
+/// One linear Display P3 texture slice per app.
 ///
 /// - **Quality:** `RGBA16Float`, normally 4× raster.
 /// - **Performance:** same linear bake, packed as `RGBA8Unorm_srgb`, normally 2× raster.
@@ -114,13 +121,43 @@ final class IconTextureStore: @unchecked Sendable {
         let iconRevision: UInt64
     }
 
+    private final class ArrayChunk {
+        let texture: MTLTexture
+        let capacity: Int
+        let pixelSize: Int
+        let pixelFormat: MTLPixelFormat
+        var freeSlices: [Int]
+        var activeCount: Int = 0
+
+        init(texture: MTLTexture, capacity: Int, pixelSize: Int, pixelFormat: MTLPixelFormat) {
+            self.texture = texture
+            self.capacity = capacity
+            self.pixelSize = pixelSize
+            self.pixelFormat = pixelFormat
+            self.freeSlices = Array((0..<capacity).reversed())
+        }
+    }
+
+    private enum RasterizedPixels {
+        case float16(context: CGContext, data: UnsafeMutableRawPointer, bytesPerRow: Int)
+        case unorm8(bytes: [UInt8], bytesPerRow: Int)
+
+        var pixelFormat: MTLPixelFormat {
+            switch self {
+            case .float16: .rgba16Float
+            case .unorm8: .rgba8Unorm_srgb
+            }
+        }
+    }
+
     private let device: MTLDevice
     private let iconCache = AppIconCache()
     private let cacheLock = NSCondition()
-    private var cache: [CacheKey: MTLTexture] = [:]
+    private var chunks: [ArrayChunk] = []
+    private var cache: [CacheKey: IconTextureSlice] = [:]
     /// O(1) fallback index keyed by appID for appearance transitions when the
     /// exact target-appearance texture has not finished baking yet.
-    private var fallbackByAppID: [String: (key: CacheKey, texture: MTLTexture)] = [:]
+    private var fallbackByAppID: [String: (key: CacheKey, entry: IconTextureSlice)] = [:]
     /// In-flight background bakes use the same complete identity as the cache.
     private var inflightBakes = Set<CacheKey>()
     /// When non-nil, only these app IDs may be baked or retained (page window).
@@ -165,10 +202,72 @@ final class IconTextureStore: @unchecked Sendable {
         cacheLock.unlock()
     }
 
+    private static func chunkCapacity(for quality: IconRenderQuality) -> Int {
+        switch quality {
+        case .quality: 16
+        case .performance, .lowMemory: 64
+        }
+    }
+
+    private func allocateSliceLocked(
+        pixelFormat: MTLPixelFormat,
+        pixelSize: Int,
+        capacity: Int
+    ) -> IconTextureSlice? {
+        let chunk: ArrayChunk
+        if let existing = chunks.first(where: {
+            $0.pixelFormat == pixelFormat && $0.pixelSize == pixelSize && !$0.freeSlices.isEmpty
+        }) {
+            chunk = existing
+        } else {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: pixelFormat,
+                width: pixelSize,
+                height: pixelSize,
+                mipmapped: false
+            )
+            descriptor.textureType = .type2DArray
+            descriptor.arrayLength = capacity
+            descriptor.usage = [.shaderRead]
+            descriptor.storageMode = .shared
+            guard let texture = device.makeTexture(descriptor: descriptor) else {
+                return nil
+            }
+            let created = ArrayChunk(
+                texture: texture,
+                capacity: capacity,
+                pixelSize: pixelSize,
+                pixelFormat: pixelFormat
+            )
+            chunks.append(created)
+            chunk = created
+        }
+        guard let slice = chunk.freeSlices.popLast() else { return nil }
+        chunk.activeCount += 1
+        return IconTextureSlice(texture: chunk.texture, slice: UInt32(slice))
+    }
+
+    private func releaseSliceLocked(_ entry: IconTextureSlice) {
+        guard let chunkIndex = chunks.firstIndex(where: { $0.texture === entry.texture }) else { return }
+        let chunk = chunks[chunkIndex]
+        chunk.freeSlices.append(Int(entry.slice))
+        chunk.activeCount -= 1
+        if chunk.activeCount <= 0 {
+            chunks.remove(at: chunkIndex)
+        }
+    }
+
+    private func removeCachedValueLocked(forKey key: CacheKey) {
+        if let removed = cache.removeValue(forKey: key) {
+            releaseSliceLocked(removed)
+        }
+    }
+
     private func applyPixelSizeAndClearLocked(_ requestedPixelSize: Int, quality: IconRenderQuality) {
         pixelSize = requestedPixelSize
         cachedQualityRaw = quality.rawValue
         cache.removeAll(keepingCapacity: true)
+        chunks.removeAll(keepingCapacity: false)
         fallbackByAppID.removeAll(keepingCapacity: true)
         inflightBakes.removeAll(keepingCapacity: true)
         cacheLock.broadcast()
@@ -205,8 +304,11 @@ final class IconTextureStore: @unchecked Sendable {
         for key in cache.keys where key.appearanceName == name {
             readyAppIDs.insert(key.appID)
         }
-        cache = cache.filter { entry in
-            entry.key.appearanceName == name || !readyAppIDs.contains(entry.key.appID)
+        let staleKeys = cache.keys.filter { key in
+            key.appearanceName != name && readyAppIDs.contains(key.appID)
+        }
+        for key in staleKeys {
+            removeCachedValueLocked(forKey: key)
         }
         rebuildFallbackIndexLocked()
         inflightBakes = inflightBakes.filter { $0.appearanceName == name }
@@ -217,6 +319,7 @@ final class IconTextureStore: @unchecked Sendable {
     func clear() {
         cacheLock.lock()
         cache.removeAll(keepingCapacity: true)
+        chunks.removeAll(keepingCapacity: false)
         fallbackByAppID.removeAll(keepingCapacity: true)
         inflightBakes.removeAll(keepingCapacity: true)
         allowedAppIDs = nil
@@ -233,12 +336,11 @@ final class IconTextureStore: @unchecked Sendable {
         for a in apps {
             knownApps[a.id] = a
         }
-        var removedAny = false
-        for key in cache.keys where sourcePaths[key.appID] != key.sourcePath {
-            cache.removeValue(forKey: key)
-            removedAny = true
+        let staleKeys = cache.keys.filter { sourcePaths[$0.appID] != $0.sourcePath }
+        for key in staleKeys {
+            removeCachedValueLocked(forKey: key)
         }
-        if removedAny {
+        if !staleKeys.isEmpty {
             rebuildFallbackIndexLocked()
         }
     }
@@ -265,8 +367,9 @@ final class IconTextureStore: @unchecked Sendable {
     func retainOnly(appIDs: Set<String>) {
         cacheLock.lock()
         allowedAppIDs = appIDs
-        for key in cache.keys where !appIDs.contains(key.appID) {
-            cache.removeValue(forKey: key)
+        let staleKeys = cache.keys.filter { !appIDs.contains($0.appID) }
+        for key in staleKeys {
+            removeCachedValueLocked(forKey: key)
             fallbackByAppID.removeValue(forKey: key.appID)
         }
         // Drop stale in-flight work for apps that left the window.
@@ -289,7 +392,7 @@ final class IconTextureStore: @unchecked Sendable {
         allowFallback: Bool = true,
         quality overrideQuality: IconRenderQuality? = nil,
         pixelSize overridePixelSize: Int? = nil
-    ) -> MTLTexture? {
+    ) -> IconTextureSlice? {
         let quality = overrideQuality ?? IconRenderQuality.current
         let requestedPixelSize = overridePixelSize ?? GridLayoutPreset.current.iconPixelSize(for: quality)
         let revision = CustomIconStore.shared.iconRevision(for: app)
@@ -314,7 +417,7 @@ final class IconTextureStore: @unchecked Sendable {
            fb.key.sourcePath == app.resourceSourcePath,
            fb.key.pixelSize == requestedPixelSize,
            fb.key.quality == quality.rawValue {
-            return fb.texture
+            return fb.entry
         }
         return nil
     }
@@ -385,7 +488,7 @@ final class IconTextureStore: @unchecked Sendable {
     ///   instead so scrolling stays smooth.
     /// Bake if missing. If another worker already owns this icon, wait on the
     /// condition variable instead of busy-sleeping.
-    func ensureTexture(for app: AppInfo) -> MTLTexture? {
+    func ensureTexture(for app: AppInfo) -> IconTextureSlice? {
         let quality = IconRenderQuality.current
         let requestedPixelSize = GridLayoutPreset.current.iconPixelSize(for: quality)
         let revision = CustomIconStore.shared.iconRevision(for: app)
@@ -427,7 +530,7 @@ final class IconTextureStore: @unchecked Sendable {
         }
     }
 
-    func texture(for app: AppInfo, allowCreate: Bool = true) -> MTLTexture? {
+    func texture(for app: AppInfo, allowCreate: Bool = true) -> IconTextureSlice? {
         let quality = IconRenderQuality.current
         let requestedPixelSize = GridLayoutPreset.current.iconPixelSize(for: quality)
         let revision = CustomIconStore.shared.iconRevision(for: app)
@@ -500,13 +603,13 @@ final class IconTextureStore: @unchecked Sendable {
 
     private func rebuildFallbackIndexLocked() {
         fallbackByAppID.removeAll(keepingCapacity: true)
-        for (key, texture) in cache {
+        for (key, entry) in cache {
             if let existing = fallbackByAppID[key.appID],
                existing.key.appearanceName == appearanceState.currentAppearanceName,
                existing.key.iconRevision >= key.iconRevision {
                 continue
             }
-            fallbackByAppID[key.appID] = (key, texture)
+            fallbackByAppID[key.appID] = (key, entry)
         }
     }
 
@@ -619,7 +722,7 @@ final class IconTextureStore: @unchecked Sendable {
         generation: UInt64? = nil,
         appearance: NSAppearance? = nil,
         expectedRevision: UInt64? = nil
-    ) -> MTLTexture? {
+    ) -> IconTextureSlice? {
         if let expectedRevision, expectedRevision != CustomIconStore.shared.iconRevision(for: app) {
             return nil
         }
@@ -631,7 +734,7 @@ final class IconTextureStore: @unchecked Sendable {
             targetAppearance = appearanceState.currentAppearance
             cacheLock.unlock()
         }
-        guard let texture = makeTexture(
+        guard let rasterized = rasterizeIcon(
             for: app,
             pixelSize: requestedPixelSize,
             quality: quality,
@@ -658,9 +761,42 @@ final class IconTextureStore: @unchecked Sendable {
             return nil
         }
         if let existing = cache[key] { return existing }
-        cache[key] = texture
-        fallbackByAppID[app.id] = (key, texture)
-        return texture
+        guard let entry = allocateSliceLocked(
+            pixelFormat: rasterized.pixelFormat,
+            pixelSize: requestedPixelSize,
+            capacity: Self.chunkCapacity(for: quality)
+        ) else {
+            return nil
+        }
+        let region = MTLRegionMake2D(0, 0, requestedPixelSize, requestedPixelSize)
+        switch rasterized {
+        case .float16(let context, let data, let bytesPerRow):
+            withExtendedLifetime(context) {
+                entry.texture.replace(
+                    region: region,
+                    mipmapLevel: 0,
+                    slice: Int(entry.slice),
+                    withBytes: data,
+                    bytesPerRow: bytesPerRow,
+                    bytesPerImage: bytesPerRow * requestedPixelSize
+                )
+            }
+        case .unorm8(let bytes, let bytesPerRow):
+            bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                entry.texture.replace(
+                    region: region,
+                    mipmapLevel: 0,
+                    slice: Int(entry.slice),
+                    withBytes: base,
+                    bytesPerRow: bytesPerRow,
+                    bytesPerImage: bytesPerRow * requestedPixelSize
+                )
+            }
+        }
+        cache[key] = entry
+        fallbackByAppID[app.id] = (key, entry)
+        return entry
     }
 
     func invalidate(for appID: String, keepingRevision: UInt64? = nil) {
@@ -673,13 +809,13 @@ final class IconTextureStore: @unchecked Sendable {
             return true
         }
         for k in staleKeys {
-            cache.removeValue(forKey: k)
+            removeCachedValueLocked(forKey: k)
             inflightBakes.remove(k)
         }
         if !staleKeys.isEmpty {
             fallbackByAppID.removeValue(forKey: appID)
-            for (key, texture) in cache where key.appID == appID {
-                fallbackByAppID[appID] = (key, texture)
+            for (key, entry) in cache where key.appID == appID {
+                fallbackByAppID[appID] = (key, entry)
                 if key.appearanceName == appearanceState.currentAppearanceName { break }
             }
             cacheLock.broadcast()
@@ -688,58 +824,21 @@ final class IconTextureStore: @unchecked Sendable {
         scheduleBakeNotification()
     }
 
-    private func makeTexture(
+    private func rasterizeIcon(
         for app: AppInfo,
         pixelSize px: Int,
         quality: IconRenderQuality,
         appearance: NSAppearance
-    ) -> MTLTexture? {
+    ) -> RasterizedPixels? {
+        guard let raster = IconPixelHelpers.makeLinearFloat16Context(width: px, height: px) else { return nil }
+        drawIcon(app: app, into: raster.context, pixelSize: px, appearance: appearance)
         switch quality {
         case .quality:
-            return makeLinearFloat16Texture(for: app, pixelSize: px, appearance: appearance)
+            return .float16(context: raster.context, data: raster.data, bytesPerRow: raster.bytesPerRow)
         case .performance, .lowMemory:
-            return makeLinearUNorm8Texture(for: app, pixelSize: px, appearance: appearance)
+            let bytes = encodeSRGBUNorm8(float16: raster.data, pixelSize: px)
+            return .unorm8(bytes: bytes, bytesPerRow: px * 4)
         }
-    }
-
-    // MARK: Quality — RGBA16Float
-
-    private func makeLinearFloat16Texture(
-        for app: AppInfo,
-        pixelSize px: Int,
-        appearance: NSAppearance
-    ) -> MTLTexture? {
-        guard let raster = IconPixelHelpers.makeLinearFloat16Context(width: px, height: px) else { return nil }
-        drawIcon(app: app, into: raster.context, pixelSize: px, appearance: appearance)
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float,
-            width: px,
-            height: px,
-            mipmapped: false
-        )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
-        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-        texture.replace(
-            region: MTLRegionMake2D(0, 0, px, px),
-            mipmapLevel: 0,
-            withBytes: raster.data,
-            bytesPerRow: raster.bytesPerRow
-        )
-        return texture
-    }
-
-    // MARK: Performance — linear Display P3 packed as RGBA8Unorm_srgb
-
-    private func makeLinearUNorm8Texture(
-        for app: AppInfo,
-        pixelSize px: Int,
-        appearance: NSAppearance
-    ) -> MTLTexture? {
-        guard let raster = IconPixelHelpers.makeLinearFloat16Context(width: px, height: px) else { return nil }
-        drawIcon(app: app, into: raster.context, pixelSize: px, appearance: appearance)
-        return makeSRGBUNorm8Texture(device: device, float16: raster.data, pixelSize: px)
     }
 
     private func drawIcon(app: AppInfo, into context: CGContext, pixelSize px: Int, appearance: NSAppearance) {
@@ -764,12 +863,10 @@ final class IconTextureStore: @unchecked Sendable {
     }
 }
 
-private func makeSRGBUNorm8Texture(
-    device: MTLDevice,
+private func encodeSRGBUNorm8(
     float16 data: UnsafeMutableRawPointer,
-    pixelSize px: Int,
-    label: String? = nil
-) -> MTLTexture? {
+    pixelSize px: Int
+) -> [UInt8] {
     let pixelCount = px * px
     var unorm = [UInt8](repeating: 0, count: pixelCount * 4)
     data.withMemoryRebound(to: Float16.self, capacity: pixelCount * 4) { src in
@@ -784,24 +881,5 @@ private func makeSRGBUNorm8Texture(
             pixel += 1
         }
     }
-
-    let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-        pixelFormat: .rgba8Unorm_srgb,
-        width: px,
-        height: px,
-        mipmapped: false
-    )
-    descriptor.usage = [.shaderRead]
-    descriptor.storageMode = .shared
-    guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-    texture.label = label
-    unorm.withUnsafeBytes { raw in
-        texture.replace(
-            region: MTLRegionMake2D(0, 0, px, px),
-            mipmapLevel: 0,
-            withBytes: raw.baseAddress!,
-            bytesPerRow: px * 4
-        )
-    }
-    return texture
+    return unorm
 }

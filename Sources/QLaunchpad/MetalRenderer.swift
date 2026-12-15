@@ -6,9 +6,9 @@ import QLaunchpadCore
 import simd
 import UniformTypeIdentifiers
 
-// MARK: - GPU instance layout (three float4s, 48-byte stride)
+// MARK: - GPU instance layout (four float4/uint4 slots, 64-byte stride)
 
-/// One quad. Keeping every field at `float4` alignment makes the Swift and Metal
+/// One quad. Keeping every field at 16-byte alignment makes the Swift and Metal
 /// layouts identical and also lets individual sprites be addressed safely by a
 /// byte offset in a frame-local buffer.
 private struct SpriteInstance {
@@ -19,12 +19,15 @@ private struct SpriteInstance {
     /// x = kind (0 focus plate, 1 icon, 2 pressed icon, 3 text), y = alpha,
     /// z = 1 snap text origin + size to framebuffer pixels, w = rotation radians
     var kindAlpha: SIMD4<Float>
+    /// x = primary texture array slice, y = crossfade target texture array slice
+    var textureSlices: SIMD4<UInt32> = .zero
 
     static func focus(center: CGPoint, size: CGFloat, alpha: Float) -> SpriteInstance {
         SpriteInstance(
             centerSize: SIMD4(Float(center.x), Float(center.y), Float(size), Float(size)),
             uvRect: SIMD4(0, 0, 1, 1),
-            kindAlpha: SIMD4(0, alpha, 0, 0)
+            kindAlpha: SIMD4(0, alpha, 0, 0),
+            textureSlices: .zero
         )
     }
 
@@ -34,12 +37,15 @@ private struct SpriteInstance {
         uv: SIMD4<Float>,
         alpha: Float,
         pressed: Bool,
-        rotation: CGFloat = 0
+        rotation: CGFloat = 0,
+        slice: UInt32 = 0,
+        nextSlice: UInt32 = 0
     ) -> SpriteInstance {
         SpriteInstance(
             centerSize: SIMD4(Float(center.x), Float(center.y), Float(size), Float(size)),
             uvRect: uv,
-            kindAlpha: SIMD4(pressed ? 2 : 1, alpha, 0, Float(rotation))
+            kindAlpha: SIMD4(pressed ? 2 : 1, alpha, 0, Float(rotation)),
+            textureSlices: SIMD4(slice, nextSlice, 0, 0)
         )
     }
 
@@ -53,7 +59,8 @@ private struct SpriteInstance {
         SpriteInstance(
             centerSize: SIMD4(Float(center.x), Float(center.y), Float(size.width), Float(size.height)),
             uvRect: uv,
-            kindAlpha: SIMD4(3, alpha, snapToPixels ? 1 : 0, 0)
+            kindAlpha: SIMD4(3, alpha, snapToPixels ? 1 : 0, 0),
+            textureSlices: .zero
         )
     }
 
@@ -631,12 +638,21 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             height: 1,
             mipmapped: false
         )
+        fallbackDesc.textureType = .type2DArray
+        fallbackDesc.arrayLength = 1
         fallbackDesc.usage = [.shaderRead]
         guard let fallback = device.makeTexture(descriptor: fallbackDesc) else {
             fatalError("Unable to create fallback texture")
         }
         var blank: UInt32 = 0
-        fallback.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &blank, bytesPerRow: 4)
+        fallback.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            slice: 0,
+            withBytes: &blank,
+            bytesPerRow: 4,
+            bytesPerImage: 4
+        )
         fallbackTexture = fallback
 
         textAtlas = TextAtlas(device: device)
@@ -947,6 +963,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         float4 centerSize; // xy center, zw size (points, top-left y)
         float4 uvRect;     // xy origin, zw size (Metal top-left UV)
         float4 kindAlpha;  // x kind, y alpha, z snap-to-pixel, w rotation
+        uint4 textureSlices; // x primary slice, y crossfade target slice
     };
     struct Uniforms {
         float2 viewport;
@@ -959,6 +976,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         float2 uv;
         float kind;
         float alpha;
+        uint slice0 [[flat]];
+        uint slice1 [[flat]];
     };
 
     // Display P3 uses the sRGB OETF. Convert linear premul → gamma premul so
@@ -1025,18 +1044,21 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         o.uv = s.uvRect.xy + (local + 0.5) * s.uvRect.zw;
         o.kind = s.kindAlpha.x;
         o.alpha = s.kindAlpha.y;
+        o.slice0 = s.textureSlices.x;
+        o.slice1 = s.textureSlices.y;
         return o;
     }
 
     float4 ql_sample_icon_texture(
-        texture2d<float> tex,
+        texture2d_array<float> tex,
+        uint slice,
         sampler samp,
         float2 uv,
         float kind,
         float modeQuality
     ) {
         if (kind > 2.5) {
-            return tex.sample(samp, uv);
+            return tex.sample(samp, uv, slice);
         } else if (modeQuality > 0.5) {
             const float offsets[4] = { -0.75, -0.25, 0.25, 0.75 };
             const float weights[4] = { 1.0, 3.0, 3.0, 1.0 };
@@ -1048,7 +1070,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     float2 sampleUV = uv
                         + pixelDx * offsets[x]
                         + pixelDy * offsets[y];
-                    c += tex.sample(samp, sampleUV) * weights[x] * weights[y];
+                    c += tex.sample(samp, sampleUV, slice) * weights[x] * weights[y];
                 }
             }
             return c * (1.0 / 64.0);
@@ -1058,14 +1080,14 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             float2 uvDy = dfdy(uv);
             float footprint = max(length(uvDx * texSize), length(uvDy * texSize));
             if (footprint <= 1.4) {
-                return tex.sample(samp, uv);
+                return tex.sample(samp, uv, slice);
             } else {
                 const float o = 0.3;
                 return (
-                    tex.sample(samp, uv + uvDx * (-o) + uvDy * (-o))
-                  + tex.sample(samp, uv + uvDx * ( o) + uvDy * (-o))
-                  + tex.sample(samp, uv + uvDx * (-o) + uvDy * ( o))
-                  + tex.sample(samp, uv + uvDx * ( o) + uvDy * ( o))
+                    tex.sample(samp, uv + uvDx * (-o) + uvDy * (-o), slice)
+                  + tex.sample(samp, uv + uvDx * ( o) + uvDy * (-o), slice)
+                  + tex.sample(samp, uv + uvDx * (-o) + uvDy * ( o), slice)
+                  + tex.sample(samp, uv + uvDx * ( o) + uvDy * ( o), slice)
                 ) * 0.25;
             }
         }
@@ -1073,8 +1095,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
     fragment float4 ql_icon_fragment(
         VertexOut in [[stage_in]],
-        texture2d<float> atlas [[texture(0)]],
-        texture2d<float> atlasNext [[texture(1)]],
+        texture2d_array<float> atlas [[texture(0)]],
+        texture2d_array<float> atlasNext [[texture(1)]],
         sampler samp [[sampler(0)]],
         constant Uniforms &u [[buffer(1)]])
     {
@@ -1095,13 +1117,13 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         // u.mode.y is crossfade progress (0 = 100% atlas, 1 = 100% atlasNext).
         float4 c;
         if (u.mode.y > 0.0001 && u.mode.y < 0.9999) {
-            float4 c0 = ql_sample_icon_texture(atlas, samp, in.uv, in.kind, u.mode.x);
-            float4 c1 = ql_sample_icon_texture(atlasNext, samp, in.uv, in.kind, u.mode.x);
+            float4 c0 = ql_sample_icon_texture(atlas, in.slice0, samp, in.uv, in.kind, u.mode.x);
+            float4 c1 = ql_sample_icon_texture(atlasNext, in.slice1, samp, in.uv, in.kind, u.mode.x);
             c = mix(c0, c1, u.mode.y);
         } else if (u.mode.y >= 0.9999) {
-            c = ql_sample_icon_texture(atlasNext, samp, in.uv, in.kind, u.mode.x);
+            c = ql_sample_icon_texture(atlasNext, in.slice1, samp, in.uv, in.kind, u.mode.x);
         } else {
-            c = ql_sample_icon_texture(atlas, samp, in.uv, in.kind, u.mode.x);
+            c = ql_sample_icon_texture(atlas, in.slice0, samp, in.uv, in.kind, u.mode.x);
         }
 
         float pressed = (in.kind > 1.5 && in.kind < 2.5) ? 0.4 : 1.0;
@@ -4327,19 +4349,20 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     : min(1.0, (local - 0.20) / 0.80)
                 let center = pose.center
                 let size = pose.size
-                let texture = iconTextures.cachedTexture(for: app)
+                let iconSlice = iconTextures.cachedTexture(for: app)
                 let iconAlphaScale: Float = isPreviewIcon ? currentFolderFade : 1.0
                 let drawnAlpha = alphaScale * Float(iconAlpha) * iconAlphaScale
-                if let texture, drawnAlpha > 0.01 {
-                    iconDrawTextures.append(texture)
-                    iconDrawNextTextures.append(texture)
+                if let iconSlice, drawnAlpha > 0.01 {
+                    iconDrawTextures.append(iconSlice.texture)
+                    iconDrawNextTextures.append(iconSlice.texture)
                     let iconKind: Float = (isPreviewIcon && local < 0.35) ? 3 : 1
                     let snapToPixels = isPreviewIcon && local < 0.1
                     iconSprites.append(
                         SpriteInstance(
                             centerSize: SIMD4(Float(center.x), Float(center.y), Float(size), Float(size)),
                             uvRect: fullUV,
-                            kindAlpha: SIMD4(iconKind, drawnAlpha, snapToPixels ? 1 : 0, 0)
+                            kindAlpha: SIMD4(iconKind, drawnAlpha, snapToPixels ? 1 : 0, 0),
+                            textureSlices: SIMD4(iconSlice.slice, iconSlice.slice, 0, 0)
                         )
                     )
                 }
@@ -4379,14 +4402,15 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     guard !foregroundOwnedPreviewIDs.contains(app.id) else { continue }
                     let geometry = previewGeometry(index: index)
                     let drawnAlpha = alphaScale * previewProgress * currentFolderFade
-                    if let texture = iconTextures.cachedTexture(for: app), drawnAlpha > 0.002 {
-                        iconDrawTextures.append(texture)
-                        iconDrawNextTextures.append(texture)
+                    if let iconSlice = iconTextures.cachedTexture(for: app), drawnAlpha > 0.002 {
+                        iconDrawTextures.append(iconSlice.texture)
+                        iconDrawNextTextures.append(iconSlice.texture)
                         iconSprites.append(
                             SpriteInstance(
                                 centerSize: SIMD4(Float(geometry.center.x), Float(geometry.center.y), Float(geometry.size), Float(geometry.size)),
                                 uvRect: fullUV,
-                                kindAlpha: SIMD4(local < 0.35 ? 3 : 1, drawnAlpha, local < 0.1 ? 1 : 0, 0)
+                                kindAlpha: SIMD4(local < 0.35 ? 3 : 1, drawnAlpha, local < 0.1 ? 1 : 0, 0),
+                                textureSlices: SIMD4(iconSlice.slice, iconSlice.slice, 0, 0)
                             )
                         )
                     }
@@ -5225,7 +5249,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         allowCreate: Bool = false,
         quality: IconRenderQuality? = nil,
         pixelSize: Int? = nil
-    ) -> MTLTexture? {
+    ) -> IconTextureSlice? {
         switch item {
         case .app(let app):
             return allowCreate
@@ -5345,18 +5369,40 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         )
         bindFrameUniforms(&uniforms, on: encoder)
 
-        // 1. Draw icons & 9-grid mini-icons
+        // 1. Draw icons & 9-grid mini-icons (instanced per texture-array chunk)
         let iconPipeline = destinationTexture.pixelFormat == .rgba16Float ? iconPipelineFloat16 : iconPipelineUnorm8
         encoder.setRenderPipelineState(iconPipeline)
         encoder.setFragmentSamplerState(iconSampler, index: 0)
-        for i in iconSprites.indices {
-            var sprite = iconSprites[i]
-            let tex = iconDrawTextures[i]
-            let nextTex = iconDrawNextTextures.indices.contains(i) ? iconDrawNextTextures[i] : tex
-            encoder.setVertexBytes(&sprite, length: MemoryLayout<SpriteInstance>.stride, index: 0)
+        var runStart = 0
+        while runStart < iconSprites.count {
+            let tex = iconDrawTextures[runStart]
+            let nextTex = iconDrawNextTextures.indices.contains(runStart) ? iconDrawNextTextures[runStart] : tex
+            var runEnd = runStart + 1
+            while runEnd < iconSprites.count {
+                let candTex = iconDrawTextures[runEnd]
+                let candNext = iconDrawNextTextures.indices.contains(runEnd) ? iconDrawNextTextures[runEnd] : candTex
+                guard candTex === tex && candNext === nextTex else { break }
+                runEnd += 1
+            }
+            let count = runEnd - runStart
+            let byteLength = count * MemoryLayout<SpriteInstance>.stride
+            let runSprites = iconSprites[runStart..<runEnd]
             encoder.setFragmentTexture(tex, index: 0)
             encoder.setFragmentTexture(nextTex, index: 1)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 1)
+            if byteLength <= 4096 {
+                runSprites.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    encoder.setVertexBytes(base, length: byteLength, index: 0)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
+                }
+            } else if let buffer = runSprites.withUnsafeBytes({ raw -> MTLBuffer? in
+                guard let base = raw.baseAddress else { return nil }
+                return device.makeBuffer(bytes: base, length: byteLength, options: .storageModeShared)
+            }) {
+                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
+            }
+            runStart = runEnd
         }
 
         // 2. Draw labels (instanced per atlas sheet instead of 1 draw call per label)
@@ -5703,8 +5749,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 // Resolve the transparent presentation frame too, but never
                 // rasterize or upload a cache miss from the draw path. The
                 // resident/page-window prewarmer fills the same cache off-main.
-                let texture: MTLTexture?
-                let nextTexture: MTLTexture?
+                let texture: IconTextureSlice?
+                let nextTexture: IconTextureSlice?
                 if let crossfade = activeAppearanceCrossfade {
                     let fromName = crossfade.fromAppearance.name.rawValue
                     let toName = crossfade.toAppearance.name.rawValue
@@ -5825,6 +5871,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 }
 
                 if folder == nil, let texture {
+                    let resolvedNext = nextTexture ?? texture
                     if let layer = pileLayerIDs.firstIndex(of: itemID),
                        isCollapsedSibling || isExpandingSibling {
                         let offsets: [CGPoint] = [
@@ -5840,14 +5887,16 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                         )
                         pileIconDraws.append((
                             layer,
-                            texture,
-                            nextTexture ?? texture,
+                            texture.texture,
+                            resolvedNext.texture,
                             .icon(center: stackCenter,
                                   size: iconSize * (1 - 0.045 * CGFloat(layer + 1) * progress),
                                   uv: fullUV,
                                   alpha: alpha * reveal * Float(progress),
                                   pressed: false,
-                                  rotation: rotations[layer] * progress)
+                                  rotation: rotations[layer] * progress,
+                                  slice: texture.slice,
+                                  nextSlice: resolvedNext.slice)
                         ))
                     }
                     let iconSprite = SpriteInstance.icon(
@@ -5855,15 +5904,17 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                         size: iconSize,
                         uv: fullUV,
                         alpha: drawnAlpha,
-                        pressed: pressed
+                        pressed: pressed,
+                        slice: texture.slice,
+                        nextSlice: resolvedNext.slice
                     )
                     if isDragged || isReturning {
                         // Draw the dragged item last so it remains visible when
                         // the pointer is over another icon.
-                        draggedIconDraw = (texture, nextTexture ?? texture, iconSprite)
+                        draggedIconDraw = (texture.texture, resolvedNext.texture, iconSprite)
                     } else {
-                        iconDrawTextures.append(texture)
-                        iconDrawNextTextures.append(nextTexture ?? texture)
+                        iconDrawTextures.append(texture.texture)
+                        iconDrawNextTextures.append(resolvedNext.texture)
                         iconSprites.append(iconSprite)
                     }
                 }
