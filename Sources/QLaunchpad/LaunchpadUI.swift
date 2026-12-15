@@ -410,7 +410,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         fullScreenDimView.alphaValue = 0.0
         fullScreenDimView.isHidden = true
         backgroundFolderHostView = FolderGlassHostView()
-        backgroundFolderHostView.usesNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
+        backgroundFolderHostView.usesNativeGlassBlur = (IconRenderQuality.current == .quality)
         foregroundFolderHostView = FolderGlassHostView()
         foregroundFolderHostView.reusableSinglePlateID = "opened-folder"
         foregroundFolderHostView.prewarmPlate(id: "opened-folder")
@@ -436,7 +436,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
             if !isReady {
                 self.pendingBackdropPlates = nil
             }
-            self.syncFolderBlurMode(isReady: isReady)
+            self.syncFolderBlurMode()
             self.metalView.handleBackdropReady(isReady: isReady)
         }
         metalView.onAppearanceCrossfadeProgress = { [weak self] progress, fromApp, toApp in
@@ -553,25 +553,11 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
 
     // MARK: - LaunchpadFolderCoordinating
 
-    private func syncFolderBlurMode(isReady: Bool? = nil) {
-        let isNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
-        let ready = isReady ?? (backdropView.isReady && !backdropView.isHidden)
-        let unified = !isNativeGlassBlur && (IconRenderQuality.current == .quality) && ready
+    private func syncFolderBlurMode() {
+        let isNativeGlassBlur = (IconRenderQuality.current == .quality)
         if backgroundFolderHostView.usesNativeGlassBlur != isNativeGlassBlur {
             backgroundFolderHostView.usesNativeGlassBlur = isNativeGlassBlur
         }
-        if backgroundFolderHostView.usesUnifiedBackdropBlur != unified {
-            backgroundFolderHostView.usesUnifiedBackdropBlur = unified
-        }
-    }
-
-    private func isVisibleBackgroundPlate(_ plate: FolderPlateModel, excluding excludedID: String? = nil) -> Bool {
-        !plate.id.hasPrefix("opened-folder")
-            && !plate.isIsolated
-            && plate.id != excludedID
-            && plate.rect.width >= 1
-            && plate.rect.height >= 1
-            && plate.alpha > 0.005
     }
 
     private func resetFolderPresentationVisuals(dismissBackdrop: Bool, clearDragPlates: Bool) {
@@ -700,8 +686,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
             commandQueue: metalView.commandQueue,
             boundsSize: bounds.size,
             scale: scale,
-            initialProgress: isAlreadyOpen ? 1.0 : 0.0,
-            initialMaterialProgress: isAlreadyOpen ? 1.0 : 0.0
+            initialProgress: isAlreadyOpen ? 1.0 : 0.0
         ) { [weak self] commandBuffer, targetTexture in
             guard let self, generation == self.metalView.folderTransitionGeneration else { return }
             let bgPlates = self.metalView.renderBackdropRootGrid(
@@ -714,11 +699,6 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
                 canvasPan: canvasPan,
                 canvasAdaptive: canvasAdaptive
             )
-            let isNativeGlassBlur = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
-            let maskRects = isNativeGlassBlur
-                ? []
-                : bgPlates.compactMap { self.isVisibleBackgroundPlate($0, excluding: folderID) ? $0.rect : nil }
-            self.backdropView.setFolderMaskRects(maskRects)
             if self.metalView.isFolderTransitionActive || !self.metalView.isPreparingFolderOpen {
                 if !bgPlates.isEmpty {
                     self.syncFolderBlurMode()
@@ -731,15 +711,11 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         }
     }
 
-    func updateFolderTransitionProgress(_ progress: CGFloat, materialProgress: CGFloat) {
-        backdropView.updateProgress(progress, materialProgress: materialProgress)
+    func updateFolderTransitionProgress(_ progress: CGFloat) {
+        backdropView.updateProgress(progress)
         syncFolderBlurMode()
         let sink = FolderDepthBackdropView.sinkTransform(progress: progress)
-        backgroundFolderHostView.applySinkTransform(
-            sink.transform,
-            progress: progress,
-            materialProgress: materialProgress
-        )
+        backgroundFolderHostView.applySinkTransform(sink.transform, progress: progress)
     }
 
     func dismissFolderDepthBackdrop() {
@@ -931,6 +907,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         on screen: NSScreen,
         animationStyle _: LaunchpadAnimationStyle
     ) {
+        metalView.updateDisplayScreen(screen)
         resetGridForPresentation()
         metalView.alphaValue = 0
         overlayView.alphaValue = 0
@@ -940,6 +917,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     }
 
     func prepareForInteractiveShow(on screen: NSScreen, style: LaunchpadAnimationStyle = LaunchpadAnimationStyle.current, initialProgress: CGFloat = 0.0) {
+        metalView.updateDisplayScreen(screen)
         resetGridForPresentation()
         metalView.alphaValue = 1
         let overlayAlpha = max(0, min(1, (initialProgress - 0.35) / 0.65))
@@ -1035,6 +1013,9 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         pendingBackdropPlates = nil
         metalView.syncDisplayedStateToStoreImmediately()
         folderTitleView.update(state: nil)
+        if store.openedFolderID == nil {
+            backdropView.dismiss()
+        }
         syncPageIndicatorHitState()
     }
 

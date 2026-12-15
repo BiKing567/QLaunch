@@ -28,13 +28,13 @@ final class TextAtlas: @unchecked Sendable {
         var maxHeight: Int
         var fitToContent: Bool
 
-        /// Quality: fixed 2048² float16.
+        /// Quality: compact POT float16 sheet sized to content.
         static let standard = Options(
-            useUnorm8: false, maxWidth: 2048, maxHeight: 2048, fitToContent: false
+            useUnorm8: false, maxWidth: 2048, maxHeight: 2048, fitToContent: true
         )
-        /// Performance: fixed 2048² 8-bit, full catalog.
+        /// Performance: compact POT 8-bit sheet sized to content.
         static let performance = Options(
-            useUnorm8: true, maxWidth: 2048, maxHeight: 2048, fitToContent: false
+            useUnorm8: true, maxWidth: 2048, maxHeight: 2048, fitToContent: true
         )
         /// Low memory: 8-bit sheet sized to the current page window.
         static let lowMemory = Options(
@@ -209,14 +209,17 @@ final class TextAtlas: @unchecked Sendable {
         var linearSheet: [Float16] = []
 
         func beginSheet() -> Bool {
-            guard let context = Self.makeGammaContext(
-                width: atlasWidth,
-                height: atlasHeight
-            ) else { return false }
-            currentContext = context
-            linearSheet = options.useUnorm8
-                ? []
-                : [Float16](repeating: 0, count: atlasWidth * atlasHeight * 4)
+            if options.useUnorm8 {
+                guard let context = Self.makeGammaContext(
+                    width: atlasWidth,
+                    height: atlasHeight
+                ) else { return false }
+                currentContext = context
+                linearSheet = []
+            } else {
+                currentContext = nil
+                linearSheet = [Float16](repeating: 0, count: atlasWidth * atlasHeight * 4)
+            }
             cursorX = 0
             cursorY = 0
             rowHeight = 0
@@ -234,6 +237,7 @@ final class TextAtlas: @unchecked Sendable {
             descriptor.storageMode = .shared
             guard let texture = device.makeTexture(descriptor: descriptor) else {
                 currentContext = nil
+                linearSheet.removeAll(keepingCapacity: false)
                 return
             }
             if options.useUnorm8, let data = currentContext?.data {
@@ -256,6 +260,7 @@ final class TextAtlas: @unchecked Sendable {
             }
             sheets.append(texture)
             currentContext = nil
+            linearSheet.removeAll(keepingCapacity: false)
             sheetIndex += 1
         }
 

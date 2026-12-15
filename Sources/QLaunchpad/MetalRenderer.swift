@@ -218,7 +218,7 @@ protocol LaunchpadFolderCoordinating: AnyObject {
         canvasPan: CGPoint,
         canvasAdaptive: Bool
     )
-    func updateFolderTransitionProgress(_ progress: CGFloat, materialProgress: CGFloat)
+    func updateFolderTransitionProgress(_ progress: CGFloat)
     func folderTransitionWillSettle(generation: UInt64)
     func folderTransitionDidEnd(generation: UInt64)
     func dismissFolderDepthBackdrop()
@@ -467,7 +467,13 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     private var dragReleaseAnimation: DragReleaseAnimation?
     private let dragReleaseDuration: CFTimeInterval = 0.24
 
+    private struct DisplayLinkTarget: Equatable {
+        let displayID: CGDirectDisplayID?
+        let maxFps: Int
+    }
     private var displayLink: CADisplayLink?
+    private var activeDisplayLinkTarget: DisplayLinkTarget?
+    private weak var preferredDisplayScreen: NSScreen?
     private var animatingPresentation = false
     private var contentScale: CGFloat = 1
     private var contentOffsetY: CGFloat = 0
@@ -555,8 +561,6 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         var startProgress: CGFloat
         var targetProgress: CGFloat
         var progress: CGFloat
-        var startMaterialProgress: CGFloat = 0
-        var currentMaterialProgress: CGFloat = 0
         var hasDrawnSettledFrame: Bool = false
         var settledWaitStartTime: CFTimeInterval? = nil
         var destinationLayout: (centers: [CGPoint], iconSize: CGFloat, cardMetrics: FolderCardMetrics)? = nil
@@ -590,8 +594,6 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     private var lastFolderSource: FolderSourceSnapshot?
     private let folderOpenDuration: CFTimeInterval = 0.46
     private let folderCloseDuration: CFTimeInterval = 0.38
-    private let materialHandoffDuration: CFTimeInterval = 0.08
-    private let closingHandoffEndLead: CFTimeInterval = 0.0
 
     private struct PendingFolderOpen {
         let folderID: String
@@ -1123,15 +1125,72 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
     // MARK: Display link
 
-    private func startDisplayLink() {
-        guard displayLink == nil else { return }
-        let targetScreen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+    private static func screenDisplayID(_ screen: NSScreen?) -> CGDirectDisplayID? {
+        screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+    }
+
+    private func resolveDisplayScreen(_ explicitScreen: NSScreen? = nil) -> NSScreen? {
+        if let explicitScreen {
+            return explicitScreen
+        }
+        if window?.isVisible == true, let windowScreen = window?.screen {
+            return windowScreen
+        }
+        if let preferredDisplayScreen, NSScreen.screens.contains(where: { $0 === preferredDisplayScreen }) {
+            return preferredDisplayScreen
+        }
+        return window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func displayLinkTarget(for screen: NSScreen?) -> DisplayLinkTarget {
+        DisplayLinkTarget(
+            displayID: Self.screenDisplayID(screen),
+            maxFps: max(60, screen?.maximumFramesPerSecond ?? 60)
+        )
+    }
+
+    private func invalidateDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        activeDisplayLinkTarget = nil
+    }
+
+    func updateDisplayScreen(_ screen: NSScreen?) {
+        if let screen {
+            preferredDisplayScreen = screen
+        } else if let windowScreen = window?.screen {
+            preferredDisplayScreen = windowScreen
+        }
+        let targetScreen = resolveDisplayScreen(screen)
+        let nextTarget = displayLinkTarget(for: targetScreen)
+        if preferredFramesPerSecond != nextTarget.maxFps {
+            preferredFramesPerSecond = nextTarget.maxFps
+        }
+        if displayLink != nil, activeDisplayLinkTarget != nextTarget {
+            invalidateDisplayLink()
+            startDisplayLink(on: targetScreen)
+        }
+    }
+
+    private func startDisplayLink(on explicitScreen: NSScreen? = nil) {
+        let targetScreen = resolveDisplayScreen(explicitScreen)
+        let nextTarget = displayLinkTarget(for: targetScreen)
+        if preferredFramesPerSecond != nextTarget.maxFps {
+            preferredFramesPerSecond = nextTarget.maxFps
+        }
+        if displayLink != nil {
+            if activeDisplayLinkTarget == nextTarget {
+                return
+            }
+            invalidateDisplayLink()
+        }
         let link = targetScreen?.displayLink(target: self, selector: #selector(displayLinkFired(_:)))
             ?? displayLink(target: self, selector: #selector(displayLinkFired(_:)))
-        let maxFps = Float(max(60, targetScreen?.maximumFramesPerSecond ?? 60))
+        let maxFps = Float(nextTarget.maxFps)
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: maxFps, preferred: maxFps)
         link.add(to: .main, forMode: .common)
         displayLink = link
+        activeDisplayLinkTarget = nextTarget
         lastFrameTime = CACurrentMediaTime()
     }
 
@@ -1155,8 +1214,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             && iconRevealStartedAt.isEmpty
             && !canvasMotionIsActive
         {
-            displayLink?.invalidate()
-            displayLink = nil
+            invalidateDisplayLink()
             if abs(store.pageOffset - currentPageOffset) > 0.0001 {
                 store.pageOffset = currentPageOffset
             }
@@ -1181,8 +1239,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             if waitingForCloseFrame, !animatingPresentation, !isPanningPage, !needsIntermediateAppearanceFrame {
                 // The closing morph is settled, but its page/canvas state still
                 // belongs to the folder. Pause without syncing it to the root.
-                displayLink?.invalidate()
-                displayLink = nil
+                invalidateDisplayLink()
                 return
             }
             if stopDisplayLinkIfIdle(allowPendingFolderEnd: true) {
@@ -2173,8 +2230,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         isMouseDownSwallowedDuringLock = false
         isRightMouseDownSwallowedDuringLock = false
         disarmFolderTransitionPresentationGate()
-        displayLink?.invalidate()
-        displayLink = nil
+        invalidateDisplayLink()
     }
 
     private func clearTransientFolderTransitionState(clearLastFolderSource: Bool) {
@@ -2299,8 +2355,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         isSpacePanning = false
         isMouseDown = false
         updateSpaceCursor()
-        displayLink?.invalidate()
-        displayLink = nil
+        invalidateDisplayLink()
     }
 
     /// Submit the icon layer's presentation-start frame while the window already
@@ -3499,9 +3554,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             duration: folderOpenDuration,
             startProgress: 0,
             targetProgress: 1,
-            progress: 0,
-            startMaterialProgress: 0,
-            currentMaterialProgress: 0
+            progress: 0
         )
         folderTransitionGeneration &+= 1
         disarmFolderTransitionPresentationGate()
@@ -3565,9 +3618,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             duration: folderCloseDuration,
             startProgress: 1,
             targetProgress: 0,
-            progress: 1,
-            startMaterialProgress: 1,
-            currentMaterialProgress: 1
+            progress: 1
         )
         folderTransitionGeneration &+= 1
         disarmFolderTransitionPresentationGate()
@@ -3597,7 +3648,6 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let currentP = transition.progress
         transition.startProgress = currentP
         transition.targetProgress = direction == .opening ? 1 : 0
-        transition.startMaterialProgress = transition.currentMaterialProgress
 
         let totalDistance = abs(transition.targetProgress - transition.startProgress)
         let baseDuration = direction == .opening ? folderOpenDuration : folderCloseDuration
@@ -3672,35 +3722,11 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let eased = folderOpenEase(clamped)
         transition.progress = transition.startProgress + (transition.targetProgress - transition.startProgress) * eased
 
-        // Compute material crossfade progress (0 = 100% glass, 1 = 100% lightweight plate)
-        // Hand-off duration is strictly limited to 80ms:
-        // - Opening: completes linearly in the first 80ms, after which glass is hidden.
-        // - Closing: starts at 180ms and completes at 260ms (leaving 120ms lead time before touchdown).
-        // - Reversal: starts smoothly from startMaterialProgress without jumps.
-        // Single Hermite easing is applied on the view layer.
-        if transition.direction == .opening {
-            let distance = max(0.0001, 1.0 - transition.startMaterialProgress)
-            let handoffTime = max(0.001, Double(distance) * materialHandoffDuration)
-            let t = min(1.0, elapsed / handoffTime)
-            transition.currentMaterialProgress = transition.startMaterialProgress + distance * CGFloat(t)
-        } else {
-            let distance = max(0.0001, transition.startMaterialProgress)
-            let handoffTime = max(0.001, Double(distance) * materialHandoffDuration)
-            let handoffStartTime = max(0, transition.duration - closingHandoffEndLead - handoffTime)
-            if elapsed < handoffStartTime {
-                transition.currentMaterialProgress = transition.startMaterialProgress
-            } else {
-                let t = min(1.0, (elapsed - handoffStartTime) / handoffTime)
-                transition.currentMaterialProgress = transition.startMaterialProgress * CGFloat(1.0 - t)
-            }
-        }
-
         if IconRenderQuality.current == .quality {
-            folderCoordinator?.updateFolderTransitionProgress(transition.progress, materialProgress: transition.currentMaterialProgress)
+            folderCoordinator?.updateFolderTransitionProgress(transition.progress)
         }
         if raw >= 1 {
             transition.progress = transition.targetProgress
-            transition.currentMaterialProgress = transition.direction == .opening ? 1 : 0
             // Draw one settled morph frame that matches the destination grid,
             // then swap on the next tick. Switching on this frame made icons
             // flash as they jumped from the interpolator onto buildGrid.
@@ -3852,7 +3878,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             canvasPan: pan,
             canvasAdaptive: adaptive
         )
-        folderCoordinator?.updateFolderTransitionProgress(1.0, materialProgress: 1.0)
+        folderCoordinator?.updateFolderTransitionProgress(1.0)
         needsDisplay = true
         startDisplayLink()
     }
@@ -5287,14 +5313,9 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             style: rootStyle
         )
 
-        let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
-        let isFloat16 = destinationTexture.pixelFormat == .rgba16Float
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let appearanceName = effectiveAppearance.name.rawValue
         let viewportRect = CGRect(origin: .zero, size: bounds.size)
         var visibleFolderPlates: [FolderPlateModel] = []
         visibleFolderPlates.reserveCapacity(folderPlates.count)
-        let excludeFolderSpritesFromBackdrop = QLaunchpadPreferences.isExperimentalNativeFolderGlassBlurEnabled
         for plate in folderPlates {
             guard !plate.id.hasPrefix("opened-folder"),
                   !plate.isIsolated,
@@ -5306,28 +5327,6 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 continue
             }
             visibleFolderPlates.append(plate)
-            if !excludeFolderSpritesFromBackdrop,
-               let sunk = FolderPreviewCompositeCache.shared.sunkFolderTexture(
-                device: device,
-                plate: plate,
-                scale: scale,
-                appearanceName: appearanceName,
-                isDark: isDark,
-                isFloat16: isFloat16,
-                fallbackImages: folderCoordinator?.lookupFolderPreviewImages(for: plate.id),
-                allowCreateMissingIcons: true
-            ) {
-                let sprite = SpriteInstance.label(
-                    center: CGPoint(x: plate.rect.midX, y: plate.rect.midY),
-                    size: CGSize(width: sunk.totalSizePt, height: sunk.totalSizePt),
-                    uv: SIMD4(0, 0, 1, 1),
-                    alpha: plate.alpha,
-                    snapToPixels: true
-                )
-                iconSprites.append(sprite)
-                iconDrawTextures.append(sunk.texture)
-                iconDrawNextTextures.append(sunk.texture)
-            }
         }
         folderPlates = visibleFolderPlates
 
@@ -8281,7 +8280,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil {
+        if let window {
+            updateDisplayScreen(window.screen)
             installSpaceKeyMonitor()
         } else {
             removeSpaceKeyMonitor()

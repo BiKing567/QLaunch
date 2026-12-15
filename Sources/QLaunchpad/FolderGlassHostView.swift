@@ -1,13 +1,10 @@
 import AppKit
 import ImageIO
-import Metal
 import QLaunchpadCore
 import QuartzCore
 
-/// Caches pre-rendered 3×3 mini-icon composites (with drop shadows) and complete
-/// sunk folder textures (outer shadow + sunk baseplate + 3×3 mini-icons) so folder
-/// open/close transitions do not recompute 9 mini-icon CALayer shadows and
-/// per-folder CIGaussianBlur filters on every frame.
+/// Caches pre-rendered 3×3 mini-icon composites (with drop shadows) so folder
+/// frames do not recompute 9 mini-icon layouts on every redraw.
 @MainActor
 final class FolderPreviewCompositeCache {
     static let shared = FolderPreviewCompositeCache()
@@ -26,25 +23,6 @@ final class FolderPreviewCompositeCache {
         let iconPixelSize: Int
         let scaleMilli: Int
         let incomingDropAppID: String?
-    }
-
-    struct BaseplateKey: Hashable, Sendable {
-        let scaleMilli: Int
-        let cornerRadiusMilli: Int
-        let isDark: Bool
-    }
-
-    struct SunkTextureKey: Hashable, Sendable {
-        let previewKey: PreviewKey
-        let cornerRadiusMilli: Int
-        let isDark: Bool
-        let isFloat16: Bool
-        let deviceID: ObjectIdentifier
-    }
-
-    struct SunkFolderTextureEntry {
-        let texture: MTLTexture
-        let totalSizePt: CGFloat
     }
 
     private static let canonicalPlatePt: CGFloat = 104.0
@@ -86,15 +64,11 @@ final class FolderPreviewCompositeCache {
     }
 
     private var previewCache = BoundedLRUCache<PreviewKey, CGImage>(capacity: 128)
-    private var baseplateCache = BoundedLRUCache<BaseplateKey, CGImage>(capacity: 32)
-    private var sunkTextureCache = BoundedLRUCache<SunkTextureKey, SunkFolderTextureEntry>(capacity: 128)
 
     private init() {}
 
     func clear() {
         previewCache.removeAll()
-        baseplateCache.removeAll()
-        sunkTextureCache.removeAll()
     }
 
     func cachedPreviewComposite(forKey key: PreviewKey) -> CGImage? {
@@ -103,15 +77,11 @@ final class FolderPreviewCompositeCache {
 
     func invalidate(appearanceName: String) {
         previewCache.removeWhere { $0.appearanceName == appearanceName }
-        sunkTextureCache.removeWhere { $0.previewKey.appearanceName == appearanceName }
     }
 
     func invalidate(for appID: String) {
         previewCache.removeWhere { key in
             key.members.contains(where: { $0.id == appID })
-        }
-        sunkTextureCache.removeWhere { key in
-            key.previewKey.members.contains(where: { $0.id == appID })
         }
     }
 
@@ -235,251 +205,6 @@ final class FolderPreviewCompositeCache {
         previewCache.set(key, value: image)
         return image
     }
-
-    private func sunkBaseplateTemplateImage(
-        totalPx: Int,
-        platePx: Int,
-        outsetPx: Int,
-        scale: CGFloat,
-        scaleMilli: Int,
-        cornerRadiusPt: CGFloat,
-        cornerRadiusMilli: Int,
-        isDark: Bool
-    ) -> CGImage? {
-        let key = BaseplateKey(
-            scaleMilli: scaleMilli,
-            cornerRadiusMilli: cornerRadiusMilli,
-            isDark: isDark
-        )
-        if let cached = baseplateCache.get(key) {
-            return cached
-        }
-
-        guard let raster = IconPixelHelpers.makeLinearFloat16Context(width: totalPx, height: totalPx) else {
-            return nil
-        }
-        let ctx = raster.context
-
-        ctx.clear(CGRect(x: 0, y: 0, width: totalPx, height: totalPx))
-        ctx.interpolationQuality = .high
-
-        let plateRect = CGRect(x: outsetPx, y: outsetPx, width: platePx, height: platePx)
-        let maxRadius = min(plateRect.width, plateRect.height) * 0.5
-        let radiusPx = min(maxRadius, max(0, cornerRadiusPt * scale))
-        let platePath = CGPath(
-            roundedRect: plateRect,
-            cornerWidth: radiusPx,
-            cornerHeight: radiusPx,
-            transform: nil
-        )
-
-        // 1. Outer shadow matching sunkContainerView.layer (shadowOpacity = 0.18, offset = (0, -2), radius = 8.0)
-        let shadowOffsetY = -2.0 * scale
-        let shadowBlur = 8.0 * scale
-        let offscreenShiftY = CGFloat(totalPx * 2)
-        var shiftTransform = CGAffineTransform(translationX: 0, y: offscreenShiftY)
-        if let shiftedPath = platePath.copy(using: &shiftTransform) {
-            ctx.saveGState()
-            ctx.setShadow(
-                offset: CGSize(width: 0, height: -offscreenShiftY + shadowOffsetY),
-                blur: shadowBlur,
-                color: NSColor.black.withAlphaComponent(0.18).cgColor
-            )
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.addPath(shiftedPath)
-            ctx.fillPath()
-            ctx.restoreGState()
-        }
-
-        // 2. Sunk baseplate fill & inner 0.5pt border matching sunkPlateView.layer
-        ctx.saveGState()
-        ctx.addPath(platePath)
-        ctx.clip()
-
-        let fillColor = isDark
-            ? NSColor(white: 0.34, alpha: 0.40).cgColor
-            : NSColor(white: 1.0, alpha: 0.42).cgColor
-        ctx.setFillColor(fillColor)
-        ctx.addPath(platePath)
-        ctx.fillPath()
-
-        let borderColor = isDark
-            ? NSColor(white: 1.0, alpha: 0.15).cgColor
-            : NSColor(white: 1.0, alpha: 0.45).cgColor
-        ctx.setStrokeColor(borderColor)
-        ctx.setLineWidth(1.0 * scale)
-        ctx.addPath(platePath)
-        ctx.strokePath()
-        ctx.restoreGState()
-
-        guard let img = ctx.makeImage() else { return nil }
-        baseplateCache.set(key, value: img)
-        return img
-    }
-
-    func sunkFolderTexture(
-        device: MTLDevice,
-        plate: FolderPlateModel,
-        scale: CGFloat,
-        appearanceName: String,
-        isDark: Bool,
-        isFloat16: Bool,
-        fallbackImages: [String: CGImage]? = nil,
-        allowCreateMissingIcons: Bool = true
-    ) -> SunkFolderTextureEntry? {
-        let plateSizePt = min(plate.rect.width, plate.rect.height)
-        guard plateSizePt >= 1 else { return nil }
-
-        let displayMembers = Array(plate.members.prefix(FolderPreviewLayout.capacity))
-        let canonicalSizePt = Self.canonicalPlatePt
-        let platePx = max(1, Int((canonicalSizePt * scale).rounded()))
-        let outsetPx = max(4, Int((18.0 * scale).rounded()))
-        let totalPx = platePx + outsetPx * 2
-        let totalToPlateRatio = CGFloat(totalPx) / CGFloat(max(platePx, 1))
-        let totalSizePt = plateSizePt * totalToPlateRatio
-        let canonicalBoundsSize = CGSize(width: canonicalSizePt, height: canonicalSizePt)
-        let cornerRadiusRatio = (plate.customCornerRadius ?? (plateSizePt * 0.225)) / max(plateSizePt, 1.0)
-        let canonicalCornerRadiusPt = canonicalSizePt * cornerRadiusRatio
-        let cornerRadiusMilli = Int((canonicalCornerRadiusPt * 1000).rounded())
-
-        let previewKey = makePreviewKey(
-            boundsSize: canonicalBoundsSize,
-            iconSize: Self.canonicalIconPt,
-            scale: scale,
-            displayMembers: displayMembers,
-            incomingDropAppID: plate.incomingDropAppID,
-            appearanceName: appearanceName
-        )
-        let sunkKey = SunkTextureKey(
-            previewKey: previewKey,
-            cornerRadiusMilli: cornerRadiusMilli,
-            isDark: isDark,
-            isFloat16: isFloat16,
-            deviceID: ObjectIdentifier(device)
-        )
-        if let cached = sunkTextureCache.get(sunkKey) {
-            return SunkFolderTextureEntry(texture: cached.texture, totalSizePt: totalSizePt)
-        }
-
-        var previewImage: CGImage? = previewCache.get(previewKey)
-        if previewImage == nil, plate.previewVisible, !displayMembers.isEmpty {
-            var imagesByID: [String: CGImage] = [:]
-            for app in displayMembers {
-                if let incoming = plate.incomingDropAppID, app.id == incoming {
-                    continue
-                }
-                if let img = AppIconImageProvider.shared.cachedCGImage(
-                    for: app,
-                    appearanceName: appearanceName,
-                    allowFallback: false
-                ) ?? fallbackImages?[app.id] ?? (
-                    allowCreateMissingIcons
-                        ? AppIconImageProvider.shared.cgImage(for: app, appearanceName: appearanceName, allowCreate: true)
-                        : nil
-                ) {
-                    imagesByID[app.id] = img
-                } else if !allowCreateMissingIcons {
-                    return nil
-                }
-            }
-            previewImage = previewCompositeImage(
-                boundsSize: canonicalBoundsSize,
-                iconSize: Self.canonicalIconPt,
-                scale: scale,
-                displayMembers: displayMembers,
-                incomingDropAppID: plate.incomingDropAppID,
-                appearanceName: appearanceName,
-                imagesByID: imagesByID
-            )
-        }
-
-        guard let raster = IconPixelHelpers.makeLinearFloat16Context(width: totalPx, height: totalPx) else {
-            return nil
-        }
-        let ctx = raster.context
-        let data = raster.data
-        let bytesPerRow = raster.bytesPerRow
-
-        ctx.clear(CGRect(x: 0, y: 0, width: totalPx, height: totalPx))
-        ctx.interpolationQuality = .high
-
-        if let baseplateImage = sunkBaseplateTemplateImage(
-            totalPx: totalPx,
-            platePx: platePx,
-            outsetPx: outsetPx,
-            scale: scale,
-            scaleMilli: previewKey.scaleMilli,
-            cornerRadiusPt: canonicalCornerRadiusPt,
-            cornerRadiusMilli: cornerRadiusMilli,
-            isDark: isDark
-        ) {
-            ctx.draw(baseplateImage, in: CGRect(x: 0, y: 0, width: totalPx, height: totalPx))
-        }
-
-        let plateRect = CGRect(x: outsetPx, y: outsetPx, width: platePx, height: platePx)
-        // 3. Cached 3x3 mini-icon + drop shadow composite
-        if let previewImage, plate.previewVisible {
-            ctx.draw(previewImage, in: plateRect)
-        }
-
-        let texture: MTLTexture?
-        if isFloat16 {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
-                width: totalPx,
-                height: totalPx,
-                mipmapped: false
-            )
-            descriptor.usage = [.shaderRead]
-            descriptor.storageMode = .shared
-            guard let tex = device.makeTexture(descriptor: descriptor) else { return nil }
-            tex.replace(
-                region: MTLRegionMake2D(0, 0, totalPx, totalPx),
-                mipmapLevel: 0,
-                withBytes: data,
-                bytesPerRow: bytesPerRow
-            )
-            texture = tex
-        } else {
-            let pixelCount = totalPx * totalPx
-            var unorm = [UInt8](repeating: 0, count: pixelCount * 4)
-            data.withMemoryRebound(to: Float16.self, capacity: pixelCount * 4) { src in
-                var pixel = 0
-                while pixel < pixelCount {
-                    let base = pixel * 4
-                    unorm[base]     = IconPixelHelpers.linearToSRGB8(Float(src[base]))
-                    unorm[base + 1] = IconPixelHelpers.linearToSRGB8(Float(src[base + 1]))
-                    unorm[base + 2] = IconPixelHelpers.linearToSRGB8(Float(src[base + 2]))
-                    let alpha = min(max(Float(src[base + 3]), 0), 1)
-                    unorm[base + 3] = UInt8(alpha * 255.0 + 0.5)
-                    pixel += 1
-                }
-            }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm_srgb,
-                width: totalPx,
-                height: totalPx,
-                mipmapped: false
-            )
-            descriptor.usage = [.shaderRead]
-            descriptor.storageMode = .shared
-            guard let tex = device.makeTexture(descriptor: descriptor) else { return nil }
-            unorm.withUnsafeBytes { raw in
-                tex.replace(
-                    region: MTLRegionMake2D(0, 0, totalPx, totalPx),
-                    mipmapLevel: 0,
-                    withBytes: raw.baseAddress!,
-                    bytesPerRow: totalPx * 4
-                )
-            }
-            texture = tex
-        }
-
-        guard let texture else { return nil }
-        let entry = SunkFolderTextureEntry(texture: texture, totalSizePt: totalSizePt)
-        sunkTextureCache.set(sunkKey, value: entry)
-        return entry
-    }
 }
 
 /// Geometric and content descriptor for an active folder glass plate on screen.
@@ -533,8 +258,8 @@ final class AppIconImageProvider: @unchecked Sendable {
     private var appearanceState = AppearanceGenerationState()
 
     private init() {
-        // Budget: ~120 MB (up to ~120-150 512x512 32-bit images)
-        cache.totalCostLimit = 120 * 1024 * 1024
+        // Budget: ~48 MB (sufficient for 256px retina mini preview caches)
+        cache.totalCostLimit = 48 * 1024 * 1024
         cache.countLimit = 200
     }
 
@@ -775,8 +500,8 @@ final class AppIconImageProvider: @unchecked Sendable {
         } else {
             appearance.performAsCurrentDrawingAppearance {
                 let image = NSWorkspace.shared.icon(forFile: app.url.path)
-                // Request 256pt (512px on Retina) to ensure razor-sharp rendering in preview layers
-                image.size = NSSize(width: 256, height: 256)
+                // Request 128pt (256px on Retina, >4x for ~24pt 3x3 mini icons)
+                image.size = NSSize(width: 128, height: 128)
                 var proposedRect = CGRect(origin: .zero, size: image.size)
                 cg = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
             }
@@ -870,15 +595,7 @@ private final class FolderGlassPlateItemView: NSView {
         }
     }
 
-    private struct PlateTransitionState: Equatable {
-        var blurRadius: CGFloat = -1
-        var transitionProgress: CGFloat = -1
-        var materialProgress: CGFloat = -1
-    }
-
     private var glassEffectView: NSView?
-    private let sunkPlateView = FlippedContainerView()
-    private let sunkContainerView = FlippedContainerView()
     private let contentView = FlippedContainerView()
     private let previewPresentationLayer = CALayer()
     private let compositePreviewLayer = CALayer()
@@ -889,49 +606,19 @@ private final class FolderGlassPlateItemView: NSView {
     private var currentDisplayMemberIDs: [String] = []
     private var loadedMemberImages: [String: CGImage] = [:]
 
-    var usesUnifiedBackdropBlur: Bool = false {
-        didSet {
-            guard usesUnifiedBackdropBlur != oldValue else { return }
-            transitionState.transitionProgress = -1
-            transitionState.materialProgress = -1
-        }
-    }
-
     var usesNativeGlassBlur: Bool = false {
         didSet {
             guard usesNativeGlassBlur != oldValue else { return }
             updateViewHierarchy()
-            transitionState.transitionProgress = -1
-            transitionState.materialProgress = -1
-            if !usesNativeGlassBlur {
-                resetTransitionState()
-            }
         }
     }
 
     private var layoutState = PlateLayoutState()
     private var previewState = PlatePreviewState()
-    private var transitionState = PlateTransitionState()
     private var currentMembers: [AppInfo] = []
     private var currentPreviewVisible: Bool = false
     private var currentIncomingDropAppID: String? = nil
     private var previewRequestGeneration: UInt64 = 0
-
-    private static let filterName = "plateBlur"
-    private var blurFilter: CIFilter?
-
-    private func clearBlurFilter() {
-        if let targetLayer = sunkContainerView.layer, targetLayer.filters != nil {
-            targetLayer.setValue(0.0, forKeyPath: "filters.\(Self.filterName).inputRadius")
-            targetLayer.filters = nil
-        }
-        blurFilter = nil
-    }
-
-    private func resetTransitionMetrics() {
-        transitionState = PlateTransitionState()
-        clearBlurFilter()
-    }
 
     func resetCachedState() {
         previewRequestGeneration &+= 1
@@ -941,16 +628,6 @@ private final class FolderGlassPlateItemView: NSView {
         compositePreviewLayer.isHidden = true
         layoutState = PlateLayoutState()
         previewState = PlatePreviewState()
-        resetTransitionMetrics()
-    }
-
-    func resetTransitionState() {
-        resetTransitionMetrics()
-        if usesNativeGlassBlur {
-            applyNativeGlassBlurAppearance()
-        } else {
-            updateTransitionProgress(progress: 0, materialProgress: 0)
-        }
     }
 
     func previewImages() -> [String: CGImage] {
@@ -1045,16 +722,6 @@ private final class FolderGlassPlateItemView: NSView {
         wantsLayer = true
         layer?.masksToBounds = false
 
-        sunkContainerView.frame = bounds
-        sunkContainerView.wantsLayer = true
-        sunkContainerView.layer?.masksToBounds = false
-        sunkContainerView.layer?.shadowColor = NSColor.black.cgColor
-        sunkContainerView.layer?.shadowOpacity = 0.0
-        sunkContainerView.layer?.shadowOffset = CGSize(width: 0, height: -2)
-        sunkContainerView.layer?.shadowRadius = 8.0
-        sunkContainerView.autoresizingMask = [.width, .height]
-        addSubview(sunkContainerView)
-
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: bounds)
             let isMacOS26 =
@@ -1065,7 +732,7 @@ private final class FolderGlassPlateItemView: NSView {
                 glass.effectIsInteractive = false
             }
             glass.autoresizingMask = [.width, .height]
-            addSubview(glass, positioned: .below, relativeTo: sunkContainerView)
+            addSubview(glass)
             glassEffectView = glass
         } else {
             let visual = NSVisualEffectView(frame: bounds)
@@ -1076,24 +743,16 @@ private final class FolderGlassPlateItemView: NSView {
             visual.state = .active
             visual.layer?.cornerCurve = .continuous
             visual.layer?.masksToBounds = true
-            addSubview(visual, positioned: .below, relativeTo: sunkContainerView)
+            addSubview(visual)
             glassEffectView = visual
         }
-
-        sunkPlateView.frame = bounds
-        sunkPlateView.wantsLayer = true
-        sunkPlateView.autoresizingMask = [.width, .height]
-        sunkPlateView.layer?.cornerCurve = .continuous
-        sunkPlateView.layer?.masksToBounds = true
-        sunkPlateView.isHidden = (glassEffectView != nil)
-        sunkContainerView.addSubview(sunkPlateView)
-        updateFallbackAppearance()
 
         contentView.frame = bounds
         contentView.wantsLayer = true
         contentView.layer?.masksToBounds = false
         contentView.autoresizingMask = [.width, .height]
-        sunkContainerView.addSubview(contentView, positioned: .above, relativeTo: sunkPlateView)
+        addSubview(contentView, positioned: .above, relativeTo: glassEffectView)
+        updateFallbackVisualAppearance()
 
         previewPresentationLayer.frame = bounds
         previewPresentationLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
@@ -1136,23 +795,6 @@ private final class FolderGlassPlateItemView: NSView {
         updateViewHierarchy()
     }
 
-    private func applyNativeGlassBlurAppearance() {
-        let usesGlassContentView: Bool
-        if #available(macOS 26.0, *), glassEffectView is NSGlassEffectView {
-            usesGlassContentView = true
-        } else {
-            usesGlassContentView = false
-        }
-        glassEffectView?.alphaValue = 1.0
-        glassEffectView?.isHidden = false
-        sunkPlateView.alphaValue = 0.0
-        sunkPlateView.isHidden = true
-        sunkContainerView.isHidden = usesGlassContentView
-        sunkContainerView.layer?.shadowOpacity = 0.0
-        contentView.alphaValue = 1.0
-        contentView.isHidden = false
-    }
-
     private func updateViewHierarchy() {
         guard let glass = glassEffectView else { return }
         withoutImplicitAnimations {
@@ -1160,38 +802,38 @@ private final class FolderGlassPlateItemView: NSView {
                 if #available(macOS 26.0, *), let glassView = glass as? NSGlassEffectView {
                     if glassView.superview !== self {
                         glassView.removeFromSuperview()
-                        addSubview(glassView, positioned: .below, relativeTo: sunkContainerView)
+                        addSubview(glassView)
                     }
                     if glassView.contentView !== contentView {
                         glassView.contentView = contentView
                     }
                 } else {
-                    if glass.superview !== sunkContainerView {
+                    if glass.superview !== self {
                         glass.removeFromSuperview()
-                        sunkContainerView.addSubview(glass, positioned: .below, relativeTo: nil)
+                        addSubview(glass)
                     }
-                    if contentView.superview !== sunkContainerView {
-                        sunkContainerView.addSubview(contentView, positioned: .above, relativeTo: sunkPlateView)
+                    if contentView.superview !== self {
+                        addSubview(contentView, positioned: .above, relativeTo: glass)
                     }
                 }
-                clearBlurFilter()
-                applyNativeGlassBlurAppearance()
             } else {
                 if #available(macOS 26.0, *), let glassView = glass as? NSGlassEffectView {
                     if glassView.contentView === contentView {
                         glassView.contentView = nil
                     }
                 }
-                if contentView.superview !== sunkContainerView {
-                    sunkContainerView.addSubview(contentView, positioned: .above, relativeTo: sunkPlateView)
-                }
                 if glass.superview !== self {
                     glass.removeFromSuperview()
-                    addSubview(glass, positioned: .below, relativeTo: sunkContainerView)
+                    addSubview(glass)
                 }
-                sunkPlateView.isHidden = (glassEffectView != nil)
-                sunkContainerView.isHidden = false
+                if contentView.superview !== self {
+                    addSubview(contentView, positioned: .above, relativeTo: glass)
+                }
             }
+            glass.alphaValue = 1.0
+            glass.isHidden = false
+            contentView.alphaValue = 1.0
+            contentView.isHidden = false
         }
     }
 
@@ -1204,53 +846,33 @@ private final class FolderGlassPlateItemView: NSView {
         withoutImplicitAnimations {
             let currentBounds = bounds
             glassEffectView?.frame = currentBounds
-            sunkContainerView.frame = currentBounds
-            sunkPlateView.frame = currentBounds
             contentView.frame = currentBounds
             compositePreviewLayer.frame = currentBounds
             if currentBounds.size != layoutState.boundsSize {
                 layoutState.boundsSize = currentBounds.size
-                let radius = layoutState.cornerRadius > 0 ? layoutState.cornerRadius : 24.0
-                let path = CGPath(
-                    roundedRect: currentBounds,
-                    cornerWidth: radius,
-                    cornerHeight: radius,
-                    transform: nil
-                )
-                sunkContainerView.layer?.shadowPath = path
             }
         }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateFallbackAppearance()
+        updateFallbackVisualAppearance()
         // Appearance crossfade is coordinated uniformly via updateAppearanceCrossfade / commitAppearanceCrossfade
     }
 
-    private func updateFallbackAppearance() {
+    private func updateFallbackVisualAppearance() {
+        guard let visual = glassEffectView as? NSVisualEffectView else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            visual.material = .hudWindow
             if isDark {
-                sunkPlateView.layer?.backgroundColor = NSColor(white: 0.34, alpha: 0.40).cgColor
-                sunkPlateView.layer?.borderColor = NSColor(white: 1.0, alpha: 0.15).cgColor
+                visual.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.20).cgColor
+                visual.layer?.borderColor = NSColor(white: 1.0, alpha: 0.18).cgColor
             } else {
-                sunkPlateView.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.42).cgColor
-                sunkPlateView.layer?.borderColor = NSColor(white: 1.0, alpha: 0.45).cgColor
+                visual.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.05).cgColor
+                visual.layer?.borderColor = NSColor(white: 1.0, alpha: 0.35).cgColor
             }
-            sunkPlateView.layer?.borderWidth = 0.5
-
-            if let visual = glassEffectView as? NSVisualEffectView {
-                visual.material = .hudWindow
-                if isDark {
-                    visual.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.20).cgColor
-                    visual.layer?.borderColor = NSColor(white: 1.0, alpha: 0.18).cgColor
-                } else {
-                    visual.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.05).cgColor
-                    visual.layer?.borderColor = NSColor(white: 1.0, alpha: 0.35).cgColor
-                }
-                visual.layer?.borderWidth = 0.5
-            }
+            visual.layer?.borderWidth = 0.5
         }
     }
 
@@ -1459,8 +1081,6 @@ private final class FolderGlassPlateItemView: NSView {
         let sizeChanged = currentBounds.size != layoutState.boundsSize
         if sizeChanged {
             glassEffectView?.frame = currentBounds
-            sunkContainerView.frame = currentBounds
-            sunkPlateView.frame = currentBounds
             contentView.frame = currentBounds
             compositePreviewLayer.frame = currentBounds
             layoutState.boundsSize = currentBounds.size
@@ -1476,14 +1096,6 @@ private final class FolderGlassPlateItemView: NSView {
             } else if let visual = glassEffectView as? NSVisualEffectView {
                 visual.layer?.cornerRadius = cornerRadius
             }
-            sunkPlateView.layer?.cornerRadius = cornerRadius
-            let path = CGPath(
-                roundedRect: currentBounds,
-                cornerWidth: cornerRadius,
-                cornerHeight: cornerRadius,
-                transform: nil
-            )
-            sunkContainerView.layer?.shadowPath = path
             layoutState.cornerRadius = cornerRadius
         }
 
@@ -1777,109 +1389,6 @@ private final class FolderGlassPlateItemView: NSView {
         }
     }
 
-    /// Updates material cross-fade (driven by materialProgress in [0, 1]) and Gaussian blur (driven by progress in [0, 1]).
-    func updateTransitionProgress(progress: CGFloat, materialProgress: CGFloat) {
-        let localProgress = min(max(progress, 0), 1)
-        let localMaterial = min(max(materialProgress, 0), 1)
-        if usesNativeGlassBlur {
-            transitionState.transitionProgress = localProgress
-            transitionState.materialProgress = localMaterial
-            return
-        }
-        if usesUnifiedBackdropBlur {
-            if abs(localMaterial - transitionState.materialProgress) < 0.0005 {
-                transitionState.transitionProgress = localProgress
-                return
-            }
-        } else {
-            if abs(localProgress - transitionState.transitionProgress) < 0.001
-                && abs(localMaterial - transitionState.materialProgress) < 0.001 {
-                return
-            }
-        }
-        transitionState.transitionProgress = localProgress
-        transitionState.materialProgress = localMaterial
-
-        withoutImplicitAnimations {
-            let smoothT: CGFloat = if localMaterial <= 0.0001 {
-                0.0
-            } else if localMaterial >= 0.9999 {
-                1.0
-            } else {
-                localMaterial * localMaterial * (3.0 - 2.0 * localMaterial)
-            }
-
-            if usesUnifiedBackdropBlur {
-                // Sunk baseplate, outer shadow, and blurred 3x3 mini-icons are already rendered
-                // in FolderDepthBackdropView's unified Metal blur texture.
-                applyBlurRadius(0)
-                sunkPlateView.alphaValue = 0.0
-                sunkPlateView.isHidden = true
-                sunkContainerView.layer?.shadowOpacity = 0.0
-
-                let glassAlpha = 1.0 - smoothT
-                let fullyHidden = localMaterial >= 0.9999
-                glassEffectView?.alphaValue = glassAlpha
-                glassEffectView?.isHidden = fullyHidden
-                contentView.alphaValue = glassAlpha
-                contentView.isHidden = fullyHidden
-                sunkContainerView.isHidden = fullyHidden
-                return
-            }
-
-            contentView.alphaValue = 1.0
-            contentView.isHidden = false
-            sunkContainerView.isHidden = false
-
-            // 1. Cross-fade baseplates strictly driven by materialProgress (0 = 100% glass, 1 = 100% static sunk plate).
-            if glassEffectView != nil {
-                glassEffectView?.alphaValue = 1.0 - smoothT
-                glassEffectView?.isHidden = localMaterial >= 0.9999
-                sunkPlateView.alphaValue = smoothT
-                sunkPlateView.isHidden = localMaterial <= 0.0001
-                sunkContainerView.layer?.shadowOpacity = Float(smoothT) * 0.18
-            } else {
-                sunkPlateView.alphaValue = 1.0
-                sunkPlateView.isHidden = false
-                sunkContainerView.layer?.shadowOpacity = 0.18
-            }
-
-            // 2. Continuous depth blur driven by spatial progress
-            let blurRadius = 16.0 * localProgress
-            applyBlurRadius(blurRadius)
-        }
-    }
-
-    private func applyBlurRadius(_ blurRadius: CGFloat) {
-        let isZero = blurRadius <= 0.001
-        if !isZero && abs(blurRadius - transitionState.blurRadius) < 0.02 {
-            return
-        }
-        if isZero && transitionState.blurRadius == 0 {
-            return
-        }
-        transitionState.blurRadius = isZero ? 0 : blurRadius
-
-        let targetLayer = sunkContainerView.layer
-        if blurRadius > 0.05 {
-            if targetLayer?.filters == nil || targetLayer?.filters?.isEmpty == true {
-                let filter = blurFilter ?? CIFilter(name: "CIGaussianBlur")
-                blurFilter = filter
-                filter?.name = Self.filterName
-                filter?.setValue(blurRadius, forKey: kCIInputRadiusKey)
-                if let filter {
-                    targetLayer?.filters = [filter]
-                }
-            } else {
-                targetLayer?.setValue(blurRadius, forKeyPath: "filters.\(Self.filterName).inputRadius")
-            }
-        } else {
-            if targetLayer?.filters != nil {
-                targetLayer?.setValue(0.0, forKeyPath: "filters.\(Self.filterName).inputRadius")
-                targetLayer?.filters = nil
-            }
-        }
-    }
 }
 
 /// Host view placed directly behind `LaunchpadMetalView`.
@@ -1899,41 +1408,19 @@ final class FolderGlassHostView: NSView {
                 updateHierarchy()
                 for item in itemsByID.values {
                     item.usesNativeGlassBlur = usesNativeGlassBlur
-                    item.usesUnifiedBackdropBlur = usesUnifiedBackdropBlur
                 }
                 if !usesNativeGlassBlur {
                     hostBlurFilter = nil
                     lastHostBlurRadius = -1
                     blurContainerView?.layer?.filters = nil
                     updateContainerFrames()
-                    for item in itemsByID.values {
-                        item.resetTransitionState()
-                    }
                 } else {
                     updateContainerFrames()
                     let hasVisiblePlate = itemsByID.values.contains { !$0.isHidden }
-                    if hasVisiblePlate && currentTransitionProgress > 0 {
-                        let blurRadius = 16.0 * min(max(currentTransitionProgress, 0), 1)
-                        applyHostBlurRadius(blurRadius)
-                    } else {
-                        applyHostBlurRadius(0.0)
-                    }
-                }
-            }
-        }
-    }
-    var usesUnifiedBackdropBlur: Bool = false {
-        didSet {
-            guard usesUnifiedBackdropBlur != oldValue else { return }
-            withoutImplicitAnimations {
-                for item in itemsByID.values {
-                    item.usesUnifiedBackdropBlur = usesUnifiedBackdropBlur
-                    if !item.isHidden {
-                        item.updateTransitionProgress(
-                            progress: currentTransitionProgress,
-                            materialProgress: currentMaterialProgress
-                        )
-                    }
+                    let blurRadius = (hasVisiblePlate && currentTransitionProgress > 0)
+                        ? 16.0 * min(max(currentTransitionProgress, 0), 1)
+                        : 0.0
+                    applyHostBlurRadius(blurRadius)
                 }
             }
         }
@@ -1946,7 +1433,6 @@ final class FolderGlassHostView: NSView {
     private var itemsByID: [String: FolderGlassPlateItemView] = [:]
     private var currentRawSinkTransform: CATransform3D?
     private var currentTransitionProgress: CGFloat = 0
-    private var currentMaterialProgress: CGFloat = 0
     private var compactBounds: CGRect = .zero
 
     private static let hostFilterName = "hostGlassBlur"
@@ -2126,9 +1612,7 @@ final class FolderGlassHostView: NSView {
         if itemsByID[id] == nil {
             let item = FolderGlassPlateItemView(frame: .zero)
             item.usesNativeGlassBlur = usesNativeGlassBlur
-            item.usesUnifiedBackdropBlur = usesUnifiedBackdropBlur
             item.isHidden = true
-            item.updateTransitionProgress(progress: currentTransitionProgress, materialProgress: currentMaterialProgress)
             hostView.addSubview(item)
             itemsByID[id] = item
         }
@@ -2175,8 +1659,6 @@ final class FolderGlassHostView: NSView {
                     itemsByID[plateID] = item
                 }
                 item.usesNativeGlassBlur = usesNativeGlassBlur
-                item.usesUnifiedBackdropBlur = usesUnifiedBackdropBlur
-                item.updateTransitionProgress(progress: currentTransitionProgress, materialProgress: currentMaterialProgress)
 
                 // If an item is being actively dragged, bring it to the front so it floats above stationary folders
                 if plate.isIsolated && item.superview === hostView {
@@ -2214,11 +1696,6 @@ final class FolderGlassHostView: NSView {
     private func applyVisibility(_ isHidden: Bool, to item: FolderGlassPlateItemView) {
         if !isHidden {
             item.usesNativeGlassBlur = usesNativeGlassBlur
-            item.usesUnifiedBackdropBlur = usesUnifiedBackdropBlur
-            item.updateTransitionProgress(
-                progress: currentTransitionProgress,
-                materialProgress: currentMaterialProgress
-            )
         }
         if item.isHidden != isHidden { item.isHidden = isHidden }
     }
@@ -2238,39 +1715,28 @@ final class FolderGlassHostView: NSView {
         }
     }
 
-    /// Applies the shared depth backdrop sink transform (scale and translateY) and drives material cross-fade / blur.
-    func applySinkTransform(_ transform: CATransform3D, progress: CGFloat, materialProgress: CGFloat) {
+    /// Applies the shared depth backdrop sink transform (scale and translateY) and drives native host blur.
+    func applySinkTransform(_ transform: CATransform3D, progress: CGFloat) {
         currentRawSinkTransform = transform
         currentTransitionProgress = progress
-        currentMaterialProgress = materialProgress
         withoutImplicitAnimations {
             updateSinkTransform()
             if usesNativeGlassBlur {
                 let hasVisiblePlate = itemsByID.values.contains { !$0.isHidden }
                 let blurRadius = hasVisiblePlate ? 16.0 * min(max(progress, 0), 1) : 0.0
                 applyHostBlurRadius(blurRadius)
-            } else {
-                for item in itemsByID.values where !item.isHidden {
-                    item.updateTransitionProgress(progress: progress, materialProgress: materialProgress)
-                }
             }
         }
     }
 
-    /// Resets the sink transform to identity and restores desktop glass state.
+    /// Resets the sink transform to identity and clears native host blur.
     func resetSinkTransform() {
         currentRawSinkTransform = nil
         currentTransitionProgress = 0
-        currentMaterialProgress = 0
-        usesUnifiedBackdropBlur = false
         withoutImplicitAnimations {
             updateSinkTransform()
             if usesNativeGlassBlur {
                 applyHostBlurRadius(0.0)
-            }
-            for item in itemsByID.values {
-                item.usesUnifiedBackdropBlur = false
-                item.resetTransitionState()
             }
         }
     }
@@ -2278,17 +1744,13 @@ final class FolderGlassHostView: NSView {
     func removeAllPlates() {
         withoutImplicitAnimations {
             for (_, item) in itemsByID {
-                item.usesUnifiedBackdropBlur = false
-                item.resetTransitionState()
                 item.resetCachedState()
                 item.removeFromSuperview()
             }
             itemsByID.removeAll()
             currentRawSinkTransform = nil
             currentTransitionProgress = 0
-            currentMaterialProgress = 0
             compactBounds = .zero
-            usesUnifiedBackdropBlur = false
             updateSinkTransform()
             if usesNativeGlassBlur {
                 applyHostBlurRadius(0.0)

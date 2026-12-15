@@ -187,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func screensChanged() {
         guard let screen = launchpadPanel?.screen ?? currentTargetScreen else { return }
         updateSafeInsets(for: screen)
+        containerView?.metal.updateDisplayScreen(screen)
         if launchpadPanel.isVisible {
             launchpadPanel.setFrame(screen.frame, display: true)
         }
@@ -214,6 +215,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.contentView = container
         containerView = container
         launchpadPanel = panel
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === launchpadPanel,
+              let screen = launchpadPanel.screen else { return }
+        containerView?.metal.updateDisplayScreen(screen)
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -691,6 +698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         launchpadPanel.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
         launchpadPanel.setFrame(screen.frame, display: false)
         launchpadPanel.animationBehavior = .none
+        containerView?.metal.updateDisplayScreen(screen)
     }
 
     private func beginInteractiveOpen() {

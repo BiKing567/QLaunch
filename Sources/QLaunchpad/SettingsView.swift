@@ -324,21 +324,6 @@ private struct AppearanceSettingsView: View {
                     UserDefaults.standard.set(newValue, forKey: IconRenderQuality.defaultsKey)
                     post(.qlaunchpadRenderQualityChanged)
                 }
-
-                if iconRenderQuality == IconRenderQuality.quality.rawValue {
-                    Toggle("原生玻璃模糊试验 (免交接)", isOn: Binding(
-                        get: {
-                            UserDefaults.standard.object(forKey: QLaunchpadPreferences.experimentalNativeFolderGlassBlurKey) as? Bool
-                                ?? QLaunchpadPreferences.defaultExperimentalNativeFolderGlassBlur
-                        },
-                        set: { newValue in
-                            UserDefaults.standard.set(newValue, forKey: QLaunchpadPreferences.experimentalNativeFolderGlassBlurKey)
-                            post(.qlaunchpadRenderQualityChanged)
-                        }
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
             }
 
             Section(L10n.tr("settings.section.appIcon")) {
