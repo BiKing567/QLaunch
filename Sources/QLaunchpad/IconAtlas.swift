@@ -141,7 +141,6 @@ final class IconTextureStore: @unchecked Sendable {
     }
 
     private let device: MTLDevice
-    private let iconCache = AppIconCache()
     private let cacheLock = NSCondition()
     private var slicePool = TextureSlicePool<IconChunkDescriptor, MTLTexture>()
     private var cache: [CacheKey: IconTextureSlice] = [:]
@@ -812,7 +811,7 @@ final class IconTextureStore: @unchecked Sendable {
 
     private func drawIcon(app: AppInfo, into context: CGContext, pixelSize px: Int, appearance: NSAppearance) {
         context.clear(CGRect(x: 0, y: 0, width: px, height: px))
-        let image = iconCache.image(for: app, size: CGFloat(px))
+        let image = AppIconSource.shared.image(for: app, size: CGFloat(px))
 
         NSGraphicsContext.saveGraphicsState()
         let graphics = NSGraphicsContext(cgContext: context, flipped: false)

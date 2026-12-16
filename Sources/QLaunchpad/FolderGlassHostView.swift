@@ -29,41 +29,6 @@ final class FolderPreviewCompositeCache {
     private static let canonicalPlatePt: CGFloat = 104.0
     private static let canonicalIconPt: CGFloat = 128.0
 
-    private struct BoundedLRUCache<Key: Hashable, Value> {
-        let capacity: Int
-        private var entries: [Key: (value: Value, tick: UInt64)] = [:]
-        private var clock: UInt64 = 0
-
-        init(capacity: Int) {
-            self.capacity = max(1, capacity)
-        }
-
-        mutating func get(_ key: Key) -> Value? {
-            guard var entry = entries[key] else { return nil }
-            clock &+= 1
-            entry.tick = clock
-            entries[key] = entry
-            return entry.value
-        }
-
-        mutating func set(_ key: Key, value: Value) {
-            clock &+= 1
-            if entries[key] == nil, entries.count >= capacity,
-               let oldest = entries.min(by: { $0.value.tick < $1.value.tick })?.key {
-                entries.removeValue(forKey: oldest)
-            }
-            entries[key] = (value, clock)
-        }
-
-        mutating func removeAll() {
-            entries.removeAll(keepingCapacity: true)
-        }
-
-        mutating func removeWhere(_ predicate: (Key) -> Bool) {
-            entries = entries.filter { !predicate($0.key) }
-        }
-    }
-
     private var previewCache = BoundedLRUCache<PreviewKey, CGImage>(capacity: 128)
 
     private init() {}
@@ -246,15 +211,19 @@ struct FolderPlateModel: Equatable, Sendable {
 /// High-resolution image provider that extracts crisp 512x512 retina CGImages directly.
 final class AppIconImageProvider: @unchecked Sendable {
     static let shared = AppIconImageProvider()
-    private let cache = NSCache<NSString, CGImage>()
-    private var cachedKeys = Set<String>()
+    private struct CacheKey: Hashable, Sendable {
+        let path: String
+        let appearanceName: String
+        let revision: UInt64
+    }
+    private var cache = BoundedLRUCache<CacheKey, CGImage>(capacity: 200, costLimit: 48 * 1024 * 1024)
     private let queue = DispatchQueue(label: "com.qzrzz.qlaunchpad.preview-load", qos: .userInitiated)
     private let lock = NSLock()
     private struct InflightRequest {
         let id: UUID
         var callbacks: [@MainActor (CGImage?) -> Void]
     }
-    private var inflightCallbacks: [String: InflightRequest] = [:]
+    private var inflightCallbacks: [CacheKey: InflightRequest] = [:]
     private var requestEpoch: UInt64 = 0
     private var appearanceState = AppearanceGenerationState()
     private let cacheVersionLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
@@ -267,11 +236,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         cacheVersionLock.withLock { $0 &+= 1 }
     }
 
-    private init() {
-        // Budget: ~48 MB (sufficient for 256px retina mini preview caches)
-        cache.totalCostLimit = 48 * 1024 * 1024
-        cache.countLimit = 200
-    }
+    private init() {}
 
     func setAppearance(_ appearance: NSAppearance) {
         lock.lock()
@@ -294,52 +259,21 @@ final class AppIconImageProvider: @unchecked Sendable {
         bumpCacheVersion()
     }
 
-    private func parseCacheKey(_ key: String) -> (path: String, appearanceName: String, revision: UInt64)? {
-        let parts = key.split(separator: "|", omittingEmptySubsequences: false)
-        guard parts.count >= 3 else { return nil }
-        let revStr = parts.last!
-        let rev = UInt64(revStr) ?? 0
-        let appName = String(parts[parts.count - 2])
-        let path = parts[0..<(parts.count - 2)].joined(separator: "|")
-        return (path, appName, rev)
-    }
-
     func commitAppearanceChange(_ appearance: NSAppearance) {
         let name = appearance.name.rawValue
         lock.lock()
         appearanceState.commit(appearance)
 
-        var readyPaths = Set<String>()
-        var staleKeys = Set<String>()
-        for k in cachedKeys {
-            let nsKey = k as NSString
-            if cache.object(forKey: nsKey) == nil {
-                staleKeys.insert(k)
-            } else if let parsed = parseCacheKey(k), parsed.appearanceName == name {
-                readyPaths.insert(parsed.path)
-            }
-        }
-        for k in staleKeys {
-            cachedKeys.remove(k)
-        }
-
-        let toRemove = cachedKeys.filter { k in
-            guard let parsed = parseCacheKey(k) else { return false }
-            guard parsed.appearanceName != name else { return false }
-            return readyPaths.contains(parsed.path)
-        }
-        for k in toRemove {
-            cache.removeObject(forKey: k as NSString)
-            cachedKeys.remove(k)
-        }
+        let readyPaths = Set(cache.keys(where: { $0.appearanceName == name }).map(\.path))
+        cache.removeWhere { $0.appearanceName != name && readyPaths.contains($0.path) }
         inflightCallbacks.removeAll()
         requestEpoch &+= 1
         lock.unlock()
         bumpCacheVersion()
     }
 
-    private func cacheKey(for app: AppInfo, appearanceName: String, revision: UInt64) -> NSString {
-        "\(app.url.path)|\(appearanceName)|\(revision)" as NSString
+    private func cacheKey(for app: AppInfo, appearanceName: String, revision: UInt64) -> CacheKey {
+        CacheKey(path: app.url.path, appearanceName: appearanceName, revision: revision)
     }
 
     func hasCachedCGImage(for app: AppInfo, appearanceName: String? = nil) -> Bool {
@@ -355,7 +289,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         lock.lock()
         let name = appearanceName ?? appearanceState.currentAppearanceName
         let key = cacheKey(for: app, appearanceName: name, revision: revision)
-        if let exact = cache.object(forKey: key) {
+        if let exact = cache.get(key) {
             lock.unlock()
             return exact
         }
@@ -372,13 +306,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         defer { lock.unlock() }
         guard requestEpoch == epoch else { return nil }
         let path = app.url.path
-        for k in cachedKeys {
-            if let parsed = parseCacheKey(k), parsed.path == path, parsed.revision == revision,
-               let img = cache.object(forKey: k as NSString) {
-                return img
-            }
-        }
-        return nil
+        return cache.firstValue { $0.path == path && $0.revision == revision }
     }
 
     /// Returns cached image if available. If missing, only creates synchronously
@@ -389,7 +317,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         lock.lock()
         let name = appearanceName ?? appearanceState.currentAppearanceName
         let key = cacheKey(for: app, appearanceName: name, revision: revision)
-        if let cached = cache.object(forKey: key) {
+        if let cached = cache.get(key) {
             lock.unlock()
             return cached
         }
@@ -431,14 +359,13 @@ final class AppIconImageProvider: @unchecked Sendable {
         let targetApp = appearance ?? appearanceState.activeBakeAppearance
         let targetName = targetApp.name.rawValue
         let key = cacheKey(for: app, appearanceName: targetName, revision: revision)
-        let reqKey = key as String
         let reqGen = generation ?? appearanceState.generation
         let epoch = requestEpoch
         guard reqGen == appearanceState.generation else {
             lock.unlock()
             return
         }
-        if let cached = cache.object(forKey: key) {
+        if let cached = cache.get(key) {
             lock.unlock()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentRequest(epoch: epoch, app: app, revision: revision) else { return }
@@ -447,40 +374,42 @@ final class AppIconImageProvider: @unchecked Sendable {
             return
         }
 
-        if var request = inflightCallbacks[reqKey] {
+        if var request = inflightCallbacks[key] {
             request.callbacks.append(completion)
-            inflightCallbacks[reqKey] = request
+            inflightCallbacks[key] = request
             lock.unlock()
             return
         }
         let requestID = UUID()
-        inflightCallbacks[reqKey] = InflightRequest(id: requestID, callbacks: [completion])
+        inflightCallbacks[key] = InflightRequest(id: requestID, callbacks: [completion])
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
             guard self.appearanceState.generation == reqGen, self.requestEpoch == epoch,
-                  self.inflightCallbacks[reqKey]?.id == requestID else {
+                  self.inflightCallbacks[key]?.id == requestID else {
                 self.lock.unlock()
                 return
             }
+            let cachedInQueue = self.cache.get(key)
             self.lock.unlock()
 
-            let cgImage: CGImage?
-            if let cached = self.cache.object(forKey: key) {
-                cgImage = cached
-            } else {
-                cgImage = self.createAndCacheImage(for: app, key: key, appearance: targetApp, revision: revision, epoch: epoch)
-            }
+            let cgImage = cachedInQueue ?? self.createAndCacheImage(
+                for: app,
+                key: key,
+                appearance: targetApp,
+                revision: revision,
+                epoch: epoch
+            )
 
             self.lock.lock()
             guard self.appearanceState.generation == reqGen, self.requestEpoch == epoch,
-                  self.inflightCallbacks[reqKey]?.id == requestID else {
+                  self.inflightCallbacks[key]?.id == requestID else {
                 self.lock.unlock()
                 return
             }
-            let pending = self.inflightCallbacks.removeValue(forKey: reqKey)?.callbacks ?? []
+            let pending = self.inflightCallbacks.removeValue(forKey: key)?.callbacks ?? []
             self.lock.unlock()
 
             DispatchQueue.main.async { [weak self] in
@@ -502,7 +431,7 @@ final class AppIconImageProvider: @unchecked Sendable {
 
     private func createAndCacheImage(
         for app: AppInfo,
-        key: NSString,
+        key: CacheKey,
         appearance: NSAppearance,
         revision: UInt64,
         epoch: UInt64
@@ -526,7 +455,7 @@ final class AppIconImageProvider: @unchecked Sendable {
     private func cacheImage(
         _ image: CGImage,
         for app: AppInfo,
-        key: NSString,
+        key: CacheKey,
         revision: UInt64,
         epoch: UInt64
     ) -> CGImage? {
@@ -535,16 +464,14 @@ final class AppIconImageProvider: @unchecked Sendable {
         defer { lock.unlock() }
         guard requestEpoch == epoch else { return nil }
         let cost = image.bytesPerRow * image.height
-        cache.setObject(image, forKey: key, cost: cost)
-        cachedKeys.insert(key as String)
+        cache.set(key, value: image, cost: cost)
         bumpCacheVersion()
         return image
     }
 
     func clear() {
         lock.lock()
-        cache.removeAllObjects()
-        cachedKeys.removeAll()
+        cache.removeAll()
         inflightCallbacks.removeAll()
         requestEpoch &+= 1
         lock.unlock()
