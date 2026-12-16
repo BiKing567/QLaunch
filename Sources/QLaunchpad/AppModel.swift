@@ -167,14 +167,6 @@ enum LaunchpadItem: Identifiable, Hashable {
     }
 }
 
-struct AppIconCache {
-    /// Dispatches icon extraction via `AppIconSource`, seamlessly resolving custom
-    /// user-assigned icons or falling back to the system icon cache with original ICC profiles.
-    func image(for app: AppInfo, size: CGFloat = 512) -> NSImage {
-        AppIconSource.shared.image(for: app, size: size)
-    }
-}
-
 enum AppScanner {
     static var defaultRoots: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -1526,43 +1518,39 @@ final class AppStore: ObservableObject {
             return allItems[start..<min(start + pageCapacity, allItems.count)]
         }
 
+        func stepHorizontal(_ delta: Int) {
+            let nextCol = column + delta
+            let nextLocal = local + delta
+            if (0..<navigationColumns).contains(nextCol), pageItems.indices.contains(nextLocal) {
+                targetID = pageItems[nextLocal].id
+                return
+            }
+            let canAdvance = delta < 0 ? currentPage > 0 : currentPage + 1 < pageCount
+            guard canAdvance || (loopPages && pageCount > 1) else { return }
+            let destPage = delta < 0
+                ? (currentPage > 0 ? currentPage - 1 : pageCount - 1)
+                : (currentPage + 1 < pageCount ? currentPage + 1 : 0)
+            let destItems = pageSlice(destPage)
+            guard !destItems.isEmpty else { return }
+            let destCol = delta < 0 ? navigationColumns - 1 : 0
+            let slot = min(row * navigationColumns + destCol, destItems.count - 1)
+            targetID = destItems[destItems.startIndex + slot].id
+            targetPageIndex = destPage
+        }
+
+        func stepVertical(_ delta: Int) {
+            if delta < 0, row == 0 { return }
+            let target = local + delta * navigationColumns
+            if pageItems.indices.contains(target) {
+                targetID = pageItems[target].id
+            }
+        }
+
         switch direction {
-        case .left:
-            if column > 0 {
-                targetID = pageItems[local - 1].id
-            } else if currentPage > 0 || (loopPages && pageCount > 1) {
-                let destPage = currentPage > 0 ? currentPage - 1 : pageCount - 1
-                let destItems = pageSlice(destPage)
-                if !destItems.isEmpty {
-                    let slot = min(row * navigationColumns + navigationColumns - 1, destItems.count - 1)
-                    targetID = destItems[destItems.startIndex + slot].id
-                    targetPageIndex = destPage
-                }
-            }
-        case .right:
-            if column + 1 < navigationColumns, local + 1 < pageItems.count {
-                targetID = pageItems[local + 1].id
-            } else if currentPage + 1 < pageCount || (loopPages && pageCount > 1) {
-                let destPage = currentPage + 1 < pageCount ? currentPage + 1 : 0
-                let destItems = pageSlice(destPage)
-                if !destItems.isEmpty {
-                    let slot = min(row * navigationColumns, destItems.count - 1)
-                    targetID = destItems[destItems.startIndex + slot].id
-                    targetPageIndex = destPage
-                }
-            }
-        case .up where row > 0:
-            let target = local - navigationColumns
-            if pageItems.indices.contains(target) {
-                targetID = pageItems[target].id
-            }
-        case .down:
-            let target = local + navigationColumns
-            if pageItems.indices.contains(target) {
-                targetID = pageItems[target].id
-            }
-        default:
-            break
+        case .left: stepHorizontal(-1)
+        case .right: stepHorizontal(1)
+        case .up: stepVertical(-1)
+        case .down: stepVertical(1)
         }
 
         if let targetID {
