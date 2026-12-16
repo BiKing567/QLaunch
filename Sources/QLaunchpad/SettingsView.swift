@@ -788,7 +788,7 @@ private struct LayoutSettingsView: View {
             do {
                 let data = try Data(contentsOf: url)
                 try LaunchpadLayoutImporter.validateJSONSize(data)
-                let document = try LaunchpadLayoutDocument.makeDecoder().decode(LaunchpadLayoutDocument.self, from: data)
+                let document = try LaunchpadLayoutDocument.decode(from: data)
                 try LaunchpadLayoutImporter.validate(document)
                 confirmAndApplyImport(
                     document,
@@ -971,6 +971,7 @@ private struct ShortcutsSettingsView: View {
 
 private struct ApplicationSettingsView: View {
     @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSource: String?
     @State private var customIconRevision: UInt64 = 0
 
@@ -1037,7 +1038,11 @@ private struct ApplicationSettingsView: View {
                 } else {
                     ForEach(customIconApps) { app in
                         appRow(
-                            image: AppIconSource.shared.image(for: app, size: 64),
+                            image: AppIconSource.shared.image(
+                                for: app,
+                                size: 64,
+                                appearance: NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+                            ),
                             app: app,
                             actionTitle: L10n.tr("context.resetIcon")
                         ) { CustomIconStore.shared.resetCustomIcon(for: app) }
@@ -1471,13 +1476,73 @@ private func presentConfirmationAlert(
     }
 }
 
+private func settingsHostWindow() -> NSWindow? {
+    if let settings = NSApp.windows.first(where: {
+        $0.isVisible && $0.sheetParent == nil && $0.contentView is NSHostingView<SettingsView>
+    }) {
+        return settings
+    }
+    if let key = NSApp.keyWindow {
+        let root = key.sheetParent ?? key
+        if !(root is NSPanel), root.isVisible {
+            return root
+        }
+    }
+    if let main = NSApp.mainWindow {
+        let root = main.sheetParent ?? main
+        if !(root is NSPanel), root.isVisible {
+            return root
+        }
+    }
+    return NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil && !($0 is NSPanel) })
+}
+
+private func restoreSettingsWindowFocus(_ window: NSWindow?) {
+    DispatchQueue.main.async {
+        guard let target = window ?? settingsHostWindow(),
+              target.isVisible,
+              target.attachedSheet == nil else {
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        target.makeKeyAndOrderFront(nil)
+    }
+}
+
 private func presentSettingsAlert(_ alert: NSAlert, completion: ((NSApplication.ModalResponse) -> Void)? = nil) {
-    if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-        alert.beginSheetModal(for: window, completionHandler: completion)
-    } else if let completion {
-        completion(alert.runModal())
-    } else {
-        alert.runModal()
+    if let window = settingsHostWindow() {
+        presentAlertSheet(alert, on: window, retriesRemaining: 10, completion: completion)
+        return
+    }
+    let response = alert.runModal()
+    completion?(response)
+    restoreSettingsWindowFocus(nil)
+}
+
+private func presentAlertSheet(
+    _ alert: NSAlert,
+    on window: NSWindow,
+    retriesRemaining: Int,
+    completion: ((NSApplication.ModalResponse) -> Void)?
+) {
+    if window.attachedSheet != nil {
+        if retriesRemaining > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                presentAlertSheet(alert, on: window, retriesRemaining: retriesRemaining - 1, completion: completion)
+            }
+            return
+        }
+        let response = alert.runModal()
+        completion?(response)
+        restoreSettingsWindowFocus(window)
+        return
+    }
+    alert.beginSheetModal(for: window) { response in
+        alert.window.orderOut(nil)
+        DispatchQueue.main.async {
+            completion?(response)
+            restoreSettingsWindowFocus(window)
+        }
     }
 }
 
@@ -1503,19 +1568,29 @@ private func presentOpenFilePanel(
 }
 
 private func presentSettingsFilePanel(_ panel: NSSavePanel, completion: @escaping (URL?) -> Void) {
-    if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+    if let window = settingsHostWindow() {
         panel.beginSheetModal(for: window) { response in
-            completion(response == .OK ? panel.url : nil)
+            let selectedURL = (response == .OK ? panel.url : nil)
+            panel.orderOut(nil)
+            DispatchQueue.main.async {
+                completion(selectedURL)
+                restoreSettingsWindowFocus(window)
+            }
         }
         return
     }
     panel.level = NSWindow.Level(rawValue: Int(NSWindow.Level.screenSaver.rawValue) + 3)
-    completion(panel.runModal() == .OK ? panel.url : nil)
+    let selectedURL = (panel.runModal() == .OK ? panel.url : nil)
+    completion(selectedURL)
+    restoreSettingsWindowFocus(nil)
 }
 
 private func layoutErrorMessage(_ error: Error) -> String {
     if let error = error as? MacOSLaunchpadError {
         return error == .databaseNotFound ? L10n.tr("error.macosLayout.notFound") : error.localizedDescription
+    }
+    if error is DecodingError {
+        return L10n.tr("error.layout.malformed")
     }
     guard let error = error as? LaunchpadLayoutError else {
         return error.localizedDescription

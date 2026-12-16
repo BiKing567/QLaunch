@@ -10,7 +10,8 @@ final class AppIconSource: @unchecked Sendable {
     private init() {}
 
     func image(for app: AppInfo, size: CGFloat = 512, appearance: NSAppearance? = nil) -> NSImage {
-        if let custom = CustomIconStore.shared.image(for: app) {
+        let isDark = appearance.map { CustomAppIconRenderer.isDarkAppearanceName($0.name.rawValue) }
+        if let custom = CustomIconStore.shared.renderedImage(for: app, isDark: isDark, size: size) {
             return custom
         }
         let source = NSWorkspace.shared.icon(forFile: app.url.path)
@@ -22,9 +23,11 @@ final class AppIconSource: @unchecked Sendable {
         appearanceName: String,
         minPixelSize: Int
     ) -> CGImage? {
-        if let custom = CustomIconStore.shared.cgImage(for: app),
-           custom.width >= minPixelSize,
-           custom.height >= minPixelSize {
+        if let custom = CustomIconStore.shared.renderedCGImage(
+            for: app,
+            appearanceName: appearanceName,
+            pixelSize: max(minPixelSize, 512)
+        ) {
             return custom
         }
         return AppIconImageProvider.shared.cachedCGImage(
@@ -39,10 +42,16 @@ final class AppIconSource: @unchecked Sendable {
         appearance: NSAppearance? = nil,
         allowFallback: Bool = true
     ) -> CGImage? {
-        if let custom = CustomIconStore.shared.cgImage(for: app) {
+        let isDark = appearance.map { CustomAppIconRenderer.isDarkAppearanceName($0.name.rawValue) }
+            ?? CustomIconStore.currentSystemIsDark()
+        if let custom = CustomIconStore.shared.renderedCGImage(for: app, isDark: isDark, pixelSize: 512) {
             return custom
         }
-        return AppIconImageProvider.shared.cgImage(for: app, allowCreate: allowFallback)
+        return AppIconImageProvider.shared.cgImage(
+            for: app,
+            appearanceName: appearance?.name.rawValue,
+            allowCreate: allowFallback
+        )
     }
 
     func hasCustomIcon(for app: AppInfo) -> Bool {

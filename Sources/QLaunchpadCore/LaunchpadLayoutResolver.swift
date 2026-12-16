@@ -35,7 +35,8 @@ public enum LaunchpadLayoutResolver {
 
         if let catalog,
            let entry = catalog.first(where: { $0.id == rawID }),
-           let path = entry.path {
+           let path = entry.path,
+           !entry.bundleIdentifier.isEmpty {
             let standardized = standardizedPath(path)
             if let match = scanned.first(where: {
                 $0.bundleIdentifier == entry.bundleIdentifier
@@ -46,6 +47,7 @@ public enum LaunchpadLayoutResolver {
         }
 
         let bundle = parseCompositeID(rawID)?.bundle ?? rawID
+        guard !bundle.isEmpty else { return nil }
         let copies = scanned.filter { $0.bundleIdentifier == bundle }
         if copies.count == 1 {
             return copies[0]

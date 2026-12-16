@@ -322,16 +322,22 @@ enum AppScanner {
         return urls
     }
 
+    private static func nonEmptyTrimmed(_ value: Any?) -> String? {
+        guard let raw = value as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private static func bundleIdentity(at url: URL) -> (
         identifier: String,
         displayName: String,
         isBackgroundOnly: Bool
     )? {
         let fileName = url.deletingPathExtension().lastPathComponent
-        if let bundle = Bundle(url: url), let identifier = bundle.bundleIdentifier {
-            let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
-                ?? fileName
+        if let bundle = Bundle(url: url), let identifier = nonEmptyTrimmed(bundle.bundleIdentifier) {
+            let displayName = nonEmptyTrimmed(bundle.object(forInfoDictionaryKey: "CFBundleDisplayName"))
+                ?? nonEmptyTrimmed(bundle.object(forInfoDictionaryKey: "CFBundleName"))
+                ?? (fileName.isEmpty ? identifier : fileName)
             let backgroundOnly = bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool ?? false
             return (identifier, displayName, backgroundOnly)
         }
@@ -339,11 +345,10 @@ enum AppScanner {
         // Cryptex / stub bundles sometimes fail `Bundle(url:)` even though
         // Info.plist is readable after resolving the symlink.
         let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist"))
-        guard let identifier = info?["CFBundleIdentifier"] as? String,
-              !identifier.isEmpty else { return nil }
-        let displayName = (info?["CFBundleDisplayName"] as? String)
-            ?? (info?["CFBundleName"] as? String)
-            ?? fileName
+        guard let identifier = nonEmptyTrimmed(info?["CFBundleIdentifier"]) else { return nil }
+        let displayName = nonEmptyTrimmed(info?["CFBundleDisplayName"])
+            ?? nonEmptyTrimmed(info?["CFBundleName"])
+            ?? (fileName.isEmpty ? identifier : fileName)
         let backgroundOnly: Bool
         if let flag = info?["LSBackgroundOnly"] as? Bool {
             backgroundOnly = flag
@@ -972,13 +977,35 @@ final class AppStore: ObservableObject {
 
     func exportLayout(includeCatalog: Bool = true, includePaths: Bool = true) -> LaunchpadLayoutDocument {
         let preset = GridLayoutPreset.current
-        return LaunchpadLayoutExporter.makeDocument(
-            apps: knownApps(),
+        let known = knownApps()
+        let knownIDs = Set(known.map(\.id))
+        let reconciled = LaunchpadLayoutReconciler.reconcile(
+            apps: known,
             folders: folders,
             order: itemOrderIDs,
-            hidden: Array(hiddenAppIDs),
+            hidden: hiddenAppIDs
+        )
+        let cleanHidden = hiddenAppIDs.filter { knownIDs.contains($0) }
+        let exportPages: [LaunchpadCustomPage]
+        if paginationType == .customPages {
+            let capacity = rootPageCapacity(itemCount: reconciled.order.count)
+            exportPages = customPages.isEmpty
+                ? LaunchpadCustomPageReconciler.chunkItems(reconciled.order, capacity: capacity)
+                : LaunchpadCustomPageReconciler.reconcile(
+                    pages: customPages,
+                    rootItemIDs: reconciled.order,
+                    capacity: capacity
+                )
+        } else {
+            exportPages = []
+        }
+        return LaunchpadLayoutExporter.makeDocument(
+            apps: known,
+            folders: reconciled.folders,
+            order: reconciled.order,
+            hidden: Array(cleanHidden),
             paginationType: paginationType,
-            pages: customPages,
+            pages: exportPages,
             grid: { itemCount in
                 let exportedRows = preset.exportedRows(itemCount: itemCount)
                 return LaunchpadLayoutGrid(
@@ -990,7 +1017,8 @@ final class AppStore: ObservableObject {
             },
             includeCatalog: includeCatalog,
             includePaths: includePaths,
-            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            filterUnknownOrderApps: true
         )
     }
 

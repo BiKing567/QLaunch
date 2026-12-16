@@ -308,7 +308,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         let epoch = requestEpoch
         lock.unlock()
 
-        if let custom = CustomIconStore.shared.cgImage(for: app) {
+        if let custom = CustomIconStore.shared.renderedCGImage(for: app, appearanceName: name, pixelSize: 256) {
             return cacheImage(custom, for: app, key: key, revision: revision, epoch: epoch)
         }
 
@@ -337,7 +337,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         let appAppearance = (appearanceName != nil ? NSAppearance(named: NSAppearance.Name(name)) : nil) ?? appearanceState.currentAppearance
         lock.unlock()
 
-        if let custom = CustomIconStore.shared.cgImage(for: app) {
+        if let custom = CustomIconStore.shared.renderedCGImage(for: app, appearanceName: name, pixelSize: 256) {
             return cacheImage(custom, for: app, key: key, revision: revision, epoch: epoch)
         }
 
@@ -444,7 +444,11 @@ final class AppIconImageProvider: @unchecked Sendable {
         epoch: UInt64
     ) -> CGImage? {
         var cg: CGImage?
-        if let custom = CustomIconStore.shared.cgImage(for: app) {
+        if let custom = CustomIconStore.shared.renderedCGImage(
+            for: app,
+            appearanceName: appearance.name.rawValue,
+            pixelSize: 256
+        ) {
             cg = custom
         } else {
             appearance.performAsCurrentDrawingAppearance {

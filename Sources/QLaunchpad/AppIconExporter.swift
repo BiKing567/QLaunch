@@ -39,7 +39,7 @@ enum AppIconExporter {
     }
 
     private static func sourceImage(for app: AppInfo) -> NSImage {
-        if let custom = CustomIconStore.shared.image(for: app) {
+        if let custom = CustomIconStore.shared.renderedImage(for: app, isDark: nil, size: 1024) {
             return custom
         }
         let workspaceIcon = NSWorkspace.shared.icon(forFile: app.url.path)

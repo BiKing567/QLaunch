@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
+import QLaunchpadCore
 import UniformTypeIdentifiers
 
 extension Notification.Name {
@@ -42,7 +43,9 @@ final class QLaunchpadSelfIconManager: ObservableObject {
     @Published private(set) var currentPreset: AppIconPreset = .default
     @Published private(set) var hasCustomIcon: Bool = false
 
-    private var customIconCache: NSImage?
+    private var customRawCGImage: CGImage?
+    private var customRenderedLight: NSImage?
+    private var customRenderedDark: NSImage?
     private var adaptiveIconCache: [AppIconPreset: AdaptiveIconSet] = [:]
 
     private struct AdaptiveIconSet {
@@ -81,7 +84,7 @@ final class QLaunchpadSelfIconManager: ObservableObject {
     }
 
     private func handleAppearanceChange() {
-        if currentPreset == .system || currentPreset == .rocket {
+        if currentPreset == .system || currentPreset == .rocket || (currentPreset == .custom && hasCustomIcon) {
             applyToSystem(preset: currentPreset)
         }
         objectWillChange.send()
@@ -169,12 +172,27 @@ final class QLaunchpadSelfIconManager: ObservableObject {
             return defaultAppIcon
 
         case .custom:
-            if let customIconCache {
-                return customIconCache
+            let dark = isDark ?? isSystemDarkMode
+            if dark, let cached = customRenderedDark {
+                return cached
             }
-            if let img = NSImage(contentsOf: customIconFileURL) {
-                customIconCache = img
-                return img
+            if !dark, let cached = customRenderedLight {
+                return cached
+            }
+            if customRawCGImage == nil,
+               let source = CGImageSourceCreateWithURL(customIconFileURL as CFURL, nil),
+               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                customRawCGImage = cg
+            }
+            if let rawCG = customRawCGImage,
+               let renderedCG = CustomAppIconRenderer.render(rawCG, pixelSize: 1024, isDark: dark) {
+                let nsImg = NSImage(cgImage: renderedCG, size: NSSize(width: 1024, height: 1024))
+                if dark {
+                    customRenderedDark = nsImg
+                } else {
+                    customRenderedLight = nsImg
+                }
+                return nsImg
             }
             return defaultAppIcon
 
@@ -196,7 +214,7 @@ final class QLaunchpadSelfIconManager: ObservableObject {
 
     /// Sets a user-provided image as the custom icon and applies it
     func setCustomIcon(from image: NSImage) -> Bool {
-        guard let normalizedCG = normalizeToSquareCGImage(image) else {
+        guard let normalizedCG = encodeRawDisplayP3CGImage(image) else {
             return false
         }
         let destURL = customIconFileURL
@@ -224,7 +242,8 @@ final class QLaunchpadSelfIconManager: ObservableObject {
             return false
         }
 
-        customIconCache = NSImage(contentsOf: destURL)
+        clearCustomIconCaches()
+        customRawCGImage = normalizedCG
         hasCustomIcon = true
         applyPreset(.custom)
         return true
@@ -239,9 +258,15 @@ final class QLaunchpadSelfIconManager: ObservableObject {
     /// Clears the custom icon file and resets to default
     func resetToDefault() {
         try? FileManager.default.removeItem(at: customIconFileURL)
-        customIconCache = nil
+        clearCustomIconCaches()
         hasCustomIcon = false
         applyPreset(.default)
+    }
+
+    private func clearCustomIconCaches() {
+        customRawCGImage = nil
+        customRenderedLight = nil
+        customRenderedDark = nil
     }
 
     /// Restores the saved icon on application launch
@@ -272,44 +297,38 @@ final class QLaunchpadSelfIconManager: ObservableObject {
         }
     }
 
-    private func normalizeToSquareCGImage(_ image: NSImage, targetSize: CGFloat = 1024) -> CGImage? {
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return nil }
-        let pxW = Int(targetSize)
-        let pxH = Int(targetSize)
+    private func encodeRawDisplayP3CGImage(_ image: NSImage, maxDimension: CGFloat = 1024) -> CGImage? {
+        var proposedRect = CGRect(origin: .zero, size: image.size)
+        let sourceCG: CGImage?
+        if let cg = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) {
+            sourceCG = cg
+        } else if let tiffData = image.tiffRepresentation,
+                  let source = CGImageSourceCreateWithData(tiffData as CFData, nil) {
+            sourceCG = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        } else {
+            sourceCG = nil
+        }
+        guard let cg = sourceCG, cg.width > 0, cg.height > 0 else { return nil }
+
+        let origW = CGFloat(cg.width)
+        let origH = CGFloat(cg.height)
+        let scale = min(1.0, maxDimension / max(origW, origH))
+        let targetW = max(1, Int((origW * scale).rounded()))
+        let targetH = max(1, Int((origH * scale).rounded()))
 
         guard let ctx = CGContext(
             data: nil,
-            width: pxW,
-            height: pxH,
+            width: targetW,
+            height: targetH,
             bitsPerComponent: 8,
-            bytesPerRow: pxW * 4,
+            bytesPerRow: targetW * 4,
             space: IconPixelHelpers.displayP3,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         ) else { return nil }
 
-        ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        ctx.clear(CGRect(x: 0, y: 0, width: targetW, height: targetH))
         ctx.interpolationQuality = .high
-
-        let aspect = size.width / size.height
-        let drawWidth: CGFloat
-        let drawHeight: CGFloat
-        if aspect >= 1.0 {
-            drawWidth = targetSize
-            drawHeight = targetSize / aspect
-        } else {
-            drawHeight = targetSize
-            drawWidth = targetSize * aspect
-        }
-        let drawX = (targetSize - drawWidth) * 0.5
-        let drawY = (targetSize - drawHeight) * 0.5
-        let drawRect = CGRect(x: drawX, y: drawY, width: drawWidth, height: drawHeight)
-
-        var proposedRect = CGRect(origin: .zero, size: size)
-        if let cg = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) {
-            ctx.draw(cg, in: drawRect)
-            return ctx.makeImage()
-        }
-        return nil
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return ctx.makeImage()
     }
 }

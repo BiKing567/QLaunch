@@ -74,21 +74,22 @@ public enum MacOSLaunchpadReader {
                 switch item {
                 case .app(let title, let bundleID, let bookmark):
                     guard let bundleID = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !bundleID.isEmpty else { continue }
+                          !bundleID.isEmpty,
+                          !bundleID.unicodeScalars.contains("\0") else { continue }
                     guard seenAppIDs.insert(bundleID).inserted else { continue }
                     items.append(.app(id: bundleID))
-                    let name = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let name = sanitizeTitle(title)
                     let resolvedPath = bookmark.flatMap(resolveBookmarkPath)
                     catalog[bundleID] = LaunchpadLayoutCatalogEntry(
                         id: bundleID,
                         bundleIdentifier: bundleID,
-                        name: (name?.isEmpty ?? true) ? bundleID : name!,
+                        name: name ?? bundleID,
                         path: resolvedPath
                     )
 
                 case .folder(let folderRowID, let folderTitle):
-                    let trimmedTitle = folderTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let folderName = trimmedTitle.isEmpty ? defaultFolderName : trimmedTitle
+                    let folderID = "folder-\(folderRowID)"
+                    let folderName = sanitizeTitle(folderTitle) ?? defaultFolderName
                     let folderPageIDs = queryChildPages(db, parentID: folderRowID)
                     var folderAppIDs: [String] = []
 
@@ -96,15 +97,17 @@ public enum MacOSLaunchpadReader {
                         let folderApps = queryFolderPageApps(db, pageID: folderPageID)
                         for (appTitle, appBundleID, appBookmark) in folderApps {
                             guard let appBundleID = appBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  !appBundleID.isEmpty else { continue }
+                                  !appBundleID.isEmpty,
+                                  !appBundleID.unicodeScalars.contains("\0"),
+                                  appBundleID != folderID else { continue }
                             guard seenAppIDs.insert(appBundleID).inserted else { continue }
                             folderAppIDs.append(appBundleID)
-                            let name = appTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let name = sanitizeTitle(appTitle)
                             let resolvedPath = appBookmark.flatMap(resolveBookmarkPath)
                             catalog[appBundleID] = LaunchpadLayoutCatalogEntry(
                                 id: appBundleID,
                                 bundleIdentifier: appBundleID,
-                                name: (name?.isEmpty ?? true) ? appBundleID : name!,
+                                name: name ?? appBundleID,
                                 path: resolvedPath
                             )
                         }
@@ -113,7 +116,7 @@ public enum MacOSLaunchpadReader {
                     if !folderAppIDs.isEmpty {
                         items.append(
                             .folder(
-                                id: "folder-\(folderRowID)",
+                                id: folderID,
                                 name: folderName,
                                 apps: folderAppIDs
                             )
@@ -252,6 +255,23 @@ public enum MacOSLaunchpadReader {
         ) else {
             return nil
         }
-        return url.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        guard !path.isEmpty, !path.unicodeScalars.contains("\0") else {
+            return nil
+        }
+        return path
+    }
+
+    private static func sanitizeTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let clean = raw
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        let scalars = clean.unicodeScalars
+        if scalars.count <= LaunchpadLayoutImporter.maxNameScalars {
+            return clean
+        }
+        return String(String.UnicodeScalarView(scalars.prefix(LaunchpadLayoutImporter.maxNameScalars)))
     }
 }

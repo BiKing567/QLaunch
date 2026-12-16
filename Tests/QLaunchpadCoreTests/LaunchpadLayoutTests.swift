@@ -627,6 +627,114 @@ final class LaunchpadLayoutTests: XCTestCase {
         )
     }
 
+    func testDecodeStripsUTF8BOMAndSupportsFlexibleDatesAndUnknownPagination() throws {
+        let jsonFractional = """
+        {
+          "kind": "qlaunchpad.layout",
+          "schemaVersion": 2,
+          "exportedAt": "2026-12-16T05:30:00.123Z",
+          "paginationType": "futureMode",
+          "items": [
+            { "type": "app", "id": "com.example.A" },
+            { "type": "folder", "id": "folder-1", "apps": ["com.example.B"] }
+          ]
+        }
+        """
+        var bomData = Data([0xEF, 0xBB, 0xBF])
+        bomData.append(Data(jsonFractional.utf8))
+        let doc1 = try LaunchpadLayoutDocument.decode(from: bomData)
+        XCTAssertNotNil(doc1.exportedAt)
+        XCTAssertNil(doc1.paginationType)
+        XCTAssertNoThrow(try LaunchpadLayoutImporter.validate(doc1))
+        XCTAssertEqual(doc1.items.count, 2)
+
+        let jsonEmptyDate = """
+        {
+          "kind": "qlaunchpad.layout",
+          "schemaVersion": 2,
+          "exportedAt": "",
+          "items": [{ "type": "app", "id": "com.example.A" }]
+        }
+        """
+        let doc2 = try LaunchpadLayoutDocument.decode(from: Data(jsonEmptyDate.utf8))
+        XCTAssertNil(doc2.exportedAt)
+
+        let jsonNumericDate = """
+        {
+          "kind": "qlaunchpad.layout",
+          "schemaVersion": 2,
+          "exportedAt": 1765863000,
+          "items": [{ "type": "app", "id": "com.example.A" }]
+        }
+        """
+        let doc3 = try LaunchpadLayoutDocument.decode(from: Data(jsonNumericDate.utf8))
+        XCTAssertEqual(doc3.exportedAt, Date(timeIntervalSince1970: 1765863000))
+    }
+
+    func testValidateAllowsEmptyCatalogMetadataButRejectsNUL() throws {
+        let validDoc = LaunchpadLayoutDocument(
+            items: [.app(id: "com.example.A")],
+            catalog: [
+                LaunchpadLayoutCatalogEntry(id: "com.example.A", bundleIdentifier: "", name: "", path: "")
+            ]
+        )
+        XCTAssertNoThrow(try LaunchpadLayoutImporter.validate(validDoc))
+
+        let badBundleDoc = LaunchpadLayoutDocument(
+            items: [.app(id: "com.example.A")],
+            catalog: [
+                LaunchpadLayoutCatalogEntry(id: "com.example.A", bundleIdentifier: "bad\0id", name: "App", path: "/Applications/A.app")
+            ]
+        )
+        XCTAssertThrowsError(try LaunchpadLayoutImporter.validate(badBundleDoc)) { error in
+            XCTAssertEqual(error as? LaunchpadLayoutError, .malformed("string contains NUL"))
+        }
+
+        let emptyIDDoc = LaunchpadLayoutDocument(
+            items: [.app(id: "com.example.A")],
+            catalog: [
+                LaunchpadLayoutCatalogEntry(id: " ", bundleIdentifier: "com.example.A", name: "App", path: nil)
+            ]
+        )
+        XCTAssertThrowsError(try LaunchpadLayoutImporter.validate(emptyIDDoc)) { error in
+            XCTAssertEqual(error as? LaunchpadLayoutError, .malformed("empty string"))
+        }
+    }
+
+    func testExporterSanitizesDirtyInputsIntoValidDocument() throws {
+        let apps = known(
+            ("com.example.A", "App A", "/Applications/A.app"),
+            ("com.example.B", "App B", "/Applications/B.app"),
+            ("com.example.C", "App C", "/Applications/C.app")
+        )
+        let folders = [
+            AppFolder(id: "folder-1", name: "Tools", appIDs: ["com.example.B", "com.example.B", "folder-1", ""]),
+            AppFolder(id: "folder-2", name: "Other", appIDs: ["com.example.B", "com.example.C"])
+        ]
+        // 故意构造重复、文件夹成员出现在 root order、hidden 与 items 重叠以及重复 page.id
+        let doc = LaunchpadLayoutExporter.makeDocument(
+            apps: apps,
+            folders: folders,
+            order: ["com.example.B", "com.example.A", "folder-1", "com.example.A", "folder-2", " "],
+            hidden: ["com.example.A", "com.example.C", "com.example.C", ""],
+            paginationType: .customPages,
+            pages: [
+                LaunchpadCustomPage(id: "page-1", itemIDs: ["com.example.A"]),
+                LaunchpadCustomPage(id: "page-1", itemIDs: ["folder-1", "folder-2"]),
+                LaunchpadCustomPage(id: "", itemIDs: [])
+            ],
+            grid: { count in
+                LaunchpadLayoutGrid(preset: "7x5-128", columns: 7, rows: 5, pageCapacity: max(1, count))
+            },
+            includeCatalog: true,
+            includePaths: true,
+            appVersion: "1.5.1"
+        )
+        XCTAssertNoThrow(try LaunchpadLayoutImporter.validate(doc))
+        XCTAssertEqual(doc.hidden, [])
+        XCTAssertEqual(Set(doc.pages?.map(\.id) ?? []).count, 3)
+    }
+
     private func known(_ items: (String, String, String)...) -> [LaunchpadKnownApp] {
         items
             .map { LaunchpadKnownApp(id: $0.0, bundleIdentifier: $0.0, name: $0.1, path: $0.2) }

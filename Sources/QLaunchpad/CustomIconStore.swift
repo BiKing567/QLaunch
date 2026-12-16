@@ -44,6 +44,8 @@ final class CustomIconStore: @unchecked Sendable {
     }
     private let imageCache = NSCache<NSString, NSImage>()
     private let cgImageCache = NSCache<NSString, CGImage>()
+    private let renderedCGImageCache = NSCache<NSString, CGImage>()
+    private let renderedImageCache = NSCache<NSString, NSImage>()
     private let ioQueue = DispatchQueue(label: "com.qzrzz.qlaunchpad.custom-icons.io", qos: .userInitiated)
 
     private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
@@ -61,6 +63,8 @@ final class CustomIconStore: @unchecked Sendable {
         }
         imageCache.countLimit = 250
         cgImageCache.countLimit = 250
+        renderedCGImageCache.countLimit = 400
+        renderedImageCache.countLimit = 400
     }
 
     // MARK: - Query & Resolution
@@ -113,6 +117,85 @@ final class CustomIconStore: @unchecked Sendable {
             guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
             return CGImageSourceCreateImageAtIndex(source, 0, nil)
         }
+    }
+
+    func renderedCGImage(for app: AppInfo, isDark: Bool, pixelSize: Int = 512) -> CGImage? {
+        let targetPx = pixelSize > 512 ? 1024 : 512
+        lock.lock()
+        guard let key = CustomIconManifestStore.resolveMatchedKey(
+            appID: app.id,
+            bundleIdentifier: app.bundleIdentifier,
+            in: manifest
+        ) else {
+            lock.unlock()
+            return nil
+        }
+        let revision = revisions[key] ?? 1
+        let cacheKey = "\(key)|\(revision)|\(isDark ? "dark" : "light")|\(targetPx)" as NSString
+        if let cached = renderedCGImageCache.object(forKey: cacheKey) {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let raw = cgImage(for: app),
+              let rendered = CustomAppIconRenderer.render(raw, pixelSize: targetPx, isDark: isDark) else {
+            return nil
+        }
+
+        lock.lock()
+        if revisions[key] ?? 1 == revision {
+            renderedCGImageCache.setObject(rendered, forKey: cacheKey)
+        }
+        lock.unlock()
+        return rendered
+    }
+
+    func renderedCGImage(for app: AppInfo, appearanceName: String, pixelSize: Int = 512) -> CGImage? {
+        renderedCGImage(
+            for: app,
+            isDark: CustomAppIconRenderer.isDarkAppearanceName(appearanceName),
+            pixelSize: pixelSize
+        )
+    }
+
+    func renderedImage(for app: AppInfo, isDark: Bool? = nil, size: CGFloat = 512) -> NSImage? {
+        let dark = isDark ?? Self.currentSystemIsDark()
+        let targetPx = Int(size.rounded()) > 512 ? 1024 : 512
+        lock.lock()
+        guard let key = CustomIconManifestStore.resolveMatchedKey(
+            appID: app.id,
+            bundleIdentifier: app.bundleIdentifier,
+            in: manifest
+        ) else {
+            lock.unlock()
+            return nil
+        }
+        let revision = revisions[key] ?? 1
+        let cacheKey = "\(key)|\(revision)|\(dark ? "dark" : "light")|\(targetPx)" as NSString
+        if let cached = renderedImageCache.object(forKey: cacheKey) {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let cg = renderedCGImage(for: app, isDark: dark, pixelSize: targetPx) else {
+            return nil
+        }
+        let nsImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        lock.lock()
+        if revisions[key] ?? 1 == revision {
+            renderedImageCache.setObject(nsImage, forKey: cacheKey)
+        }
+        lock.unlock()
+        return nsImage
+    }
+
+    static func currentSystemIsDark() -> Bool {
+        if Thread.isMainThread, let app = NSApp {
+            return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+        return UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
     }
 
     private func cachedOrLoadIcon<Value: AnyObject>(
@@ -303,6 +386,8 @@ final class CustomIconStore: @unchecked Sendable {
             imageCache.removeObject(forKey: nsKey)
             cgImageCache.removeObject(forKey: nsKey)
         }
+        renderedCGImageCache.removeAllObjects()
+        renderedImageCache.removeAllObjects()
         let currentManifest = manifest
         lock.unlock()
 

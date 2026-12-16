@@ -169,10 +169,7 @@ public enum LaunchpadLayoutProfileStore {
         }
         let data = try Data(contentsOf: url)
         try LaunchpadLayoutImporter.validateJSONSize(data)
-        let document = try LaunchpadLayoutDocument.makeDecoder().decode(
-            LaunchpadLayoutDocument.self,
-            from: data
-        )
+        let document = try LaunchpadLayoutDocument.decode(from: data)
         try LaunchpadLayoutImporter.validate(document)
         return document
     }

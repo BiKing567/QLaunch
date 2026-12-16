@@ -267,10 +267,10 @@ public enum LaunchpadLayoutImporter {
         if let catalog = document.catalog {
             for entry in catalog {
                 try rejectInvalidString(entry.id)
-                try rejectInvalidString(entry.bundleIdentifier)
-                try rejectInvalidString(entry.name)
+                try rejectNUL(entry.bundleIdentifier)
+                try rejectNUL(entry.name)
                 if let path = entry.path {
-                    try rejectInvalidString(path)
+                    try rejectNUL(path)
                 }
             }
         }
@@ -314,11 +314,15 @@ public enum LaunchpadLayoutImporter {
     }
 
     private static func rejectInvalidString(_ value: String) throws {
-        if value.unicodeScalars.contains("\0") {
-            throw LaunchpadLayoutError.malformed("string contains NUL")
-        }
+        try rejectNUL(value)
         if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw LaunchpadLayoutError.malformed("empty string")
+        }
+    }
+
+    private static func rejectNUL(_ value: String) throws {
+        if value.unicodeScalars.contains("\0") {
+            throw LaunchpadLayoutError.malformed("string contains NUL")
         }
     }
 

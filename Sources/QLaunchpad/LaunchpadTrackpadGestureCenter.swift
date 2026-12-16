@@ -260,6 +260,7 @@ final class LaunchpadTrackpadGestureCenter: @unchecked Sendable {
         var interactiveIsOpening = false
         var interactiveTriggerMode: TriggerMode = .pinch
         var currentProgress: CGFloat = 0
+        var sessionGate = TrackpadPinchSessionGate()
     }
 
     private let lock = UnfairLock()
@@ -365,65 +366,27 @@ final class LaunchpadTrackpadGestureCenter: @unchecked Sendable {
     }
 
     private func process(touches: UnsafeMutableRawPointer?, count: Int, timestamp: Double) {
-        // Four or more fingers required (classic 4-finger and 5-finger pinch)
-        guard count >= 4, let touches else {
-            var eventsToDeliver: [InteractivePinchEvent] = []
-            let gen: UInt = lock.withLock {
-                if tracking.interactiveStarted {
-                    let isOpening = tracking.interactiveIsOpening
-                    let completed = tracking.currentProgress >= 0.35
-                    eventsToDeliver = [.ended(isOpening: isOpening, completed: completed)]
-                    tracking.interactiveStarted = false
-                }
-                if count == 0 {
-                    tracking = Tracking()
-                } else if timestamp - tracking.lastTime > Self.sessionGap {
-                    tracking = Tracking()
-                }
-                tracking.lastTime = timestamp
-                return sessionGeneration
-            }
-            deliverInteractiveEvents(eventsToDeliver, generation: gen)
-            return
-        }
+        let isMouseButtonDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
 
         var xs: [Double] = []
         var ys: [Double] = []
-        xs.reserveCapacity(count)
-        ys.reserveCapacity(count)
-
-        for index in 0..<count {
-            let base = touches + index * Self.touchStride
-            let state = base.load(fromByteOffset: 20, as: Int32.self)
-            // 3 = contact began, 4 = contact moving
-            guard state == 3 || state == 4 else { continue }
-            xs.append(Double(base.load(fromByteOffset: 32, as: Float.self)) * Self.aspect)
-            ys.append(Double(base.load(fromByteOffset: 36, as: Float.self)))
+        if count > 0, let touches {
+            xs.reserveCapacity(count)
+            ys.reserveCapacity(count)
+            for index in 0..<count {
+                let base = touches + index * Self.touchStride
+                let state = base.load(fromByteOffset: 20, as: Int32.self)
+                // 3 = contact began, 4 = contact moving
+                guard state == 3 || state == 4 else { continue }
+                xs.append(Double(base.load(fromByteOffset: 32, as: Float.self)) * Self.aspect)
+                ys.append(Double(base.load(fromByteOffset: 36, as: Float.self)))
+            }
         }
 
         let fingers = xs.count
-        guard fingers >= 4 else {
-            var eventsToDeliver: [InteractivePinchEvent] = []
-            let gen: UInt = lock.withLock {
-                if tracking.interactiveStarted {
-                    let isOpening = tracking.interactiveIsOpening
-                    let completed = tracking.currentProgress >= 0.35
-                    eventsToDeliver = [.ended(isOpening: isOpening, completed: completed)]
-                    tracking.interactiveStarted = false
-                }
-                if timestamp - tracking.lastTime > Self.sessionGap {
-                    tracking = Tracking()
-                }
-                tracking.lastTime = timestamp
-                return sessionGeneration
-            }
-            deliverInteractiveEvents(eventsToDeliver, generation: gen)
-            return
-        }
-
-        let spread = Self.spread(xs: xs, ys: ys)
-        let cx = xs.reduce(0, +) / Double(fingers)
-        let cy = ys.reduce(0, +) / Double(fingers)
+        let cx = fingers > 0 ? xs.reduce(0, +) / Double(fingers) : 0
+        let cy = fingers > 0 ? ys.reduce(0, +) / Double(fingers) : 0
+        let spread = fingers >= 4 ? Self.spread(xs: xs, ys: ys) : 0
 
         enum TriggerAction {
             case pinchIn
@@ -442,7 +405,43 @@ final class LaunchpadTrackpadGestureCenter: @unchecked Sendable {
                 }
                 tracking = Tracking()
             }
+
+            if count == 0 || fingers == 0 {
+                if tracking.interactiveStarted {
+                    let isOpening = tracking.interactiveIsOpening
+                    let completed = tracking.currentProgress >= 0.35
+                    eventsToDeliver.append(.ended(isOpening: isOpening, completed: completed))
+                    tracking.interactiveStarted = false
+                }
+                tracking = Tracking()
+                tracking.lastTime = timestamp
+                return sessionGeneration
+            }
+
+            if fingers < 4 {
+                if tracking.interactiveStarted {
+                    let isOpening = tracking.interactiveIsOpening
+                    let completed = tracking.currentProgress >= 0.35
+                    eventsToDeliver.append(.ended(isOpening: isOpening, completed: completed))
+                    tracking.interactiveStarted = false
+                }
+                tracking.active = false
+                tracking.sessionGate.observeSubPinchContacts(
+                    fingers: fingers,
+                    centroidX: cx,
+                    centroidY: cy,
+                    timestamp: timestamp,
+                    isMouseButtonDown: isMouseButtonDown
+                )
+                tracking.lastTime = timestamp
+                return sessionGeneration
+            }
+
             tracking.lastTime = timestamp
+            if !tracking.interactiveStarted,
+               !tracking.sessionGate.allowsPinchStart(isMouseButtonDown: isMouseButtonDown) {
+                return sessionGeneration
+            }
 
             if !tracking.active {
                 tracking.active = true

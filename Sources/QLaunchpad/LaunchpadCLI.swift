@@ -85,10 +85,7 @@ enum LaunchpadCLI {
 
         let data = try readInput(options.input)
         try LaunchpadLayoutImporter.validateJSONSize(data)
-        let document = try LaunchpadLayoutDocument.makeDecoder().decode(
-            LaunchpadLayoutDocument.self,
-            from: data
-        )
+        let document = try LaunchpadLayoutDocument.decode(from: data)
         try LaunchpadLayoutImporter.validate(document)
 
         let snapshot = try scanAndReconcile(
@@ -161,10 +158,7 @@ enum LaunchpadCLI {
     private static func runValidate(_ options: LaunchpadCLIInvocation.Options) throws -> Int32 {
         let data = try readInput(options.input)
         try LaunchpadLayoutImporter.validateJSONSize(data)
-        let document = try LaunchpadLayoutDocument.makeDecoder().decode(
-            LaunchpadLayoutDocument.self,
-            from: data
-        )
+        let document = try LaunchpadLayoutDocument.decode(from: data)
         try LaunchpadLayoutImporter.validate(document)
         return 0
     }

@@ -70,8 +70,40 @@ public struct LaunchpadLayoutDocument: Equatable, Sendable {
 
     public static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            if let seconds = try? container.decode(Double.self) {
+                return Date(timeIntervalSince1970: seconds)
+            }
+            let raw = try container.decode(String.self)
+            if let date = parseISO8601Date(raw) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Expected ISO-8601 date string or timestamp"
+            )
+        }
         return decoder
+    }
+
+    public static func decode(from data: Data) throws -> LaunchpadLayoutDocument {
+        let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+        let cleanData = data.starts(with: bom) ? data.dropFirst(bom.count) : data
+        return try makeDecoder().decode(LaunchpadLayoutDocument.self, from: Data(cleanData))
+    }
+
+    private static func parseISO8601Date(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: trimmed) {
+            return date
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: trimmed)
     }
 }
 
@@ -187,10 +219,22 @@ extension LaunchpadLayoutDocument: Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         kind = try container.decode(String.self, forKey: .kind)
         schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
-        exportedAt = try container.decodeIfPresent(Date.self, forKey: .exportedAt)
+        if let rawDate = try? container.decodeIfPresent(String.self, forKey: .exportedAt) {
+            if rawDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                exportedAt = nil
+            } else {
+                exportedAt = try container.decodeIfPresent(Date.self, forKey: .exportedAt)
+            }
+        } else {
+            exportedAt = try container.decodeIfPresent(Date.self, forKey: .exportedAt)
+        }
         appVersion = try container.decodeIfPresent(String.self, forKey: .appVersion)
         grid = try container.decodeIfPresent(LaunchpadLayoutGrid.self, forKey: .grid)
-        paginationType = try container.decodeIfPresent(LaunchpadLayoutPaginationType.self, forKey: .paginationType)
+        if let rawPagination = try container.decodeIfPresent(String.self, forKey: .paginationType) {
+            paginationType = LaunchpadLayoutPaginationType(rawValue: rawPagination)
+        } else {
+            paginationType = nil
+        }
         pages = try container.decodeIfPresent([LaunchpadCustomPage].self, forKey: .pages)
         items = try container.decode([LaunchpadLayoutItem].self, forKey: .items)
         hidden = try container.decodeIfPresent([String].self, forKey: .hidden)
@@ -229,8 +273,8 @@ extension LaunchpadLayoutItem: Codable {
         case "folder":
             self = .folder(
                 id: try container.decodeIfPresent(String.self, forKey: .id),
-                name: try container.decode(String.self, forKey: .name),
-                apps: try container.decode([String].self, forKey: .apps)
+                name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
+                apps: try container.decodeIfPresent([String].self, forKey: .apps) ?? []
             )
         default:
             throw DecodingError.dataCorruptedError(
@@ -276,20 +320,63 @@ public enum LaunchpadLayoutExporter {
             sanitizeID(id, idMap: idMap, includePaths: includePaths)
         }
 
-        let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
-        let knownAppIDs = filterUnknownOrderApps ? Set(apps.map(\.id)) : []
-        var seen = Set<String>()
-        var items: [LaunchpadLayoutItem] = []
-        for id in order {
-            guard seen.insert(id).inserted else { continue }
-            if let folder = folderByID[id] {
-                items.append(.folder(id: folder.id, name: folder.name, apps: folder.appIDs.map(sanitize)))
-            } else if !filterUnknownOrderApps || knownAppIDs.contains(id) {
-                items.append(.app(id: sanitize(id)))
+        let isValidID: (String) -> Bool = { value in
+            !value.unicodeScalars.contains("\0")
+                && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        let validFolders = folders.filter { isValidID($0.id) }
+        var folderByID: [String: AppFolder] = [:]
+        for folder in validFolders {
+            let trimmed = folder.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if folderByID[trimmed] == nil {
+                folderByID[trimmed] = folder
             }
         }
-        for folder in folders where seen.insert(folder.id).inserted {
-            items.append(.folder(id: folder.id, name: folder.name, apps: folder.appIDs.map(sanitize)))
+        let allFolderIDs = Set(folderByID.keys)
+        let folderMemberRawIDs = Set(validFolders.flatMap(\.appIDs))
+        let knownAppIDs = filterUnknownOrderApps ? Set(apps.map(\.id)) : []
+
+        var seenRaw = Set<String>()
+        var seenEmittedIDs = Set<String>()
+        var items: [LaunchpadLayoutItem] = []
+
+        let appendFolder: (AppFolder) -> Void = { folder in
+            let trimmedFolderID = folder.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard seenEmittedIDs.insert(trimmedFolderID).inserted else { return }
+            var memberIDs: [String] = []
+            for rawAppID in folder.appIDs {
+                guard isValidID(rawAppID) else { continue }
+                let trimmedRaw = rawAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !allFolderIDs.contains(trimmedRaw) else { continue }
+                if filterUnknownOrderApps && !knownAppIDs.contains(rawAppID) { continue }
+                let sanitized = sanitize(rawAppID)
+                guard isValidID(sanitized), !allFolderIDs.contains(sanitized) else { continue }
+                guard seenEmittedIDs.insert(sanitized).inserted else { continue }
+                memberIDs.append(sanitized)
+            }
+            let safeName = folder.name.replacingOccurrences(of: "\0", with: "")
+            items.append(.folder(id: trimmedFolderID, name: safeName, apps: memberIDs))
+        }
+
+        for id in order {
+            guard isValidID(id), seenRaw.insert(id).inserted else { continue }
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let folder = folderByID[trimmed] {
+                appendFolder(folder)
+            } else if !folderMemberRawIDs.contains(id),
+                      !filterUnknownOrderApps || knownAppIDs.contains(id) {
+                let sanitized = sanitize(id)
+                guard isValidID(sanitized),
+                      !allFolderIDs.contains(sanitized),
+                      seenEmittedIDs.insert(sanitized).inserted else { continue }
+                items.append(.app(id: sanitized))
+            }
+        }
+        for folder in validFolders {
+            let trimmed = folder.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard seenRaw.insert(trimmed).inserted else { continue }
+            appendFolder(folder)
         }
         let catalog: [LaunchpadLayoutCatalogEntry]? = includeCatalog
             ? apps.map { app in
@@ -302,14 +389,45 @@ public enum LaunchpadLayoutExporter {
             }
             : nil
         let isCustomPaging = paginationType == .customPages
-        let exportedPages: [LaunchpadCustomPage]? = isCustomPaging
-            ? pages.map { page in
-                LaunchpadCustomPage(
-                    id: page.id,
-                    itemIDs: page.itemIDs.map { folderByID[$0] == nil ? sanitize($0) : $0 }
-                )
+        let exportedPages: [LaunchpadCustomPage]?
+        if isCustomPaging {
+            var seenPageIDs = Set<String>()
+            let mappedPages: [LaunchpadCustomPage] = pages.map { page in
+                let trimmedPageID = page.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedPageID: String
+                if isValidID(trimmedPageID), seenPageIDs.insert(trimmedPageID).inserted {
+                    resolvedPageID = trimmedPageID
+                } else {
+                    var generated = UUID().uuidString
+                    while !seenPageIDs.insert(generated).inserted {
+                        generated = UUID().uuidString
+                    }
+                    resolvedPageID = generated
+                }
+                let mappedIDs = page.itemIDs.compactMap { rawID -> String? in
+                    guard isValidID(rawID) else { return nil }
+                    let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if folderByID[trimmed] != nil {
+                        return trimmed
+                    }
+                    let sanitized = sanitize(rawID)
+                    return isValidID(sanitized) ? sanitized : nil
+                }
+                return LaunchpadCustomPage(id: resolvedPageID, itemIDs: mappedIDs)
             }
-            : nil
+            exportedPages = (mappedPages.isEmpty && !items.isEmpty) ? nil : mappedPages
+        } else {
+            exportedPages = nil
+        }
+        var seenHidden = Set<String>()
+        let sanitizedHidden = hidden.compactMap { rawID -> String? in
+            guard isValidID(rawID) else { return nil }
+            let sanitized = sanitize(rawID)
+            guard isValidID(sanitized),
+                  !seenEmittedIDs.contains(sanitized),
+                  seenHidden.insert(sanitized).inserted else { return nil }
+            return sanitized
+        }.sorted()
         return LaunchpadLayoutDocument(
             exportedAt: exportedAt,
             appVersion: appVersion,
@@ -317,7 +435,7 @@ public enum LaunchpadLayoutExporter {
             paginationType: isCustomPaging ? .customPages : .continuous,
             pages: exportedPages,
             items: items,
-            hidden: hidden.map(sanitize).sorted(),
+            hidden: sanitizedHidden,
             catalog: catalog
         )
     }

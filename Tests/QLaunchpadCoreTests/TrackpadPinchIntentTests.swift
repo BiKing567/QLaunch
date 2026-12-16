@@ -59,4 +59,45 @@ final class TrackpadPinchIntentTests: XCTestCase {
         XCTAssertFalse(confirmed)
         XCTAssertEqual(intent.phase, .swipe)
     }
+
+    func testThreeFingerDragTravelBlocksAccidentalFourthFingerPinch() {
+        var gate = TrackpadPinchSessionGate()
+        gate.observeSubPinchContacts(fingers: 3, centroidX: 0.50, centroidY: 0.50, timestamp: 1.00, isMouseButtonDown: false)
+        gate.observeSubPinchContacts(fingers: 3, centroidX: 0.56, centroidY: 0.50, timestamp: 1.02, isMouseButtonDown: false)
+        XCTAssertFalse(gate.allowsPinchStart(isMouseButtonDown: false))
+
+        gate.reset()
+        XCTAssertTrue(gate.allowsPinchStart(isMouseButtonDown: false))
+    }
+
+    func testThreeFingerHoldDurationBlocksAccidentalFourthFingerPinch() {
+        var gate = TrackpadPinchSessionGate()
+        gate.observeSubPinchContacts(fingers: 3, centroidX: 0.50, centroidY: 0.50, timestamp: 2.00, isMouseButtonDown: false)
+        gate.observeSubPinchContacts(fingers: 3, centroidX: 0.505, centroidY: 0.50, timestamp: 2.16, isMouseButtonDown: false)
+        XCTAssertFalse(gate.allowsPinchStart(isMouseButtonDown: false))
+    }
+
+    func testMouseButtonDownBlocksPinchAcrossLiftAndReposition() {
+        var gate = TrackpadPinchSessionGate()
+        gate.reset()
+        XCTAssertFalse(gate.allowsPinchStart(isMouseButtonDown: true))
+        XCTAssertFalse(gate.allowsPinchStart(isMouseButtonDown: false))
+    }
+
+    func testStaggeredFourFingerTouchdownStillAllowsPinch() {
+        var gate = TrackpadPinchSessionGate()
+        // Rapid staggered 1 -> 2 -> 3 touchdown over 60ms with large centroid shift from finger count changes
+        gate.observeSubPinchContacts(fingers: 1, centroidX: 0.20, centroidY: 0.50, timestamp: 3.00, isMouseButtonDown: false)
+        gate.observeSubPinchContacts(fingers: 2, centroidX: 0.35, centroidY: 0.50, timestamp: 3.02, isMouseButtonDown: false)
+        gate.observeSubPinchContacts(fingers: 3, centroidX: 0.50, centroidY: 0.50, timestamp: 3.04, isMouseButtonDown: false)
+        gate.observeSubPinchContacts(fingers: 3, centroidX: 0.505, centroidY: 0.50, timestamp: 3.06, isMouseButtonDown: false)
+        XCTAssertTrue(gate.allowsPinchStart(isMouseButtonDown: false))
+    }
+
+    func testRestingSingleFingerDoesNotBlockSubsequentPinch() {
+        var gate = TrackpadPinchSessionGate()
+        gate.observeSubPinchContacts(fingers: 1, centroidX: 0.50, centroidY: 0.50, timestamp: 4.00, isMouseButtonDown: false)
+        gate.observeSubPinchContacts(fingers: 1, centroidX: 0.502, centroidY: 0.501, timestamp: 4.25, isMouseButtonDown: false)
+        XCTAssertTrue(gate.allowsPinchStart(isMouseButtonDown: false))
+    }
 }
