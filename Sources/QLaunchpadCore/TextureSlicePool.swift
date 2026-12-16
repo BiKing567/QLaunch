@@ -78,4 +78,15 @@ public struct TextureSlicePool<Descriptor: Equatable, Backing> {
     public mutating func removeAll() {
         chunks.removeAll(keepingCapacity: false)
     }
+
+    public func forEachBacking(_ body: (UInt64, Backing) -> Void) {
+        for chunk in chunks {
+            body(chunk.id, chunk.backing)
+        }
+    }
+
+    public mutating func removeChunks(withIDs ids: Set<UInt64>) {
+        guard !ids.isEmpty else { return }
+        chunks.removeAll { ids.contains($0.id) }
+    }
 }

@@ -809,6 +809,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         backdropView.dismiss()
         metalView.needsDisplay = true
         syncPageIndicatorHitState()
+        metalView.releaseHiddenSwapchain()
     }
 
     private func syncOverlayAlpha() {
@@ -908,6 +909,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         animationStyle _: LaunchpadAnimationStyle
     ) {
         metalView.updateDisplayScreen(screen)
+        metalView.restoreSwapchainIfNeeded(for: screen)
         resetGridForPresentation()
         metalView.alphaValue = 0
         overlayView.alphaValue = 0
@@ -918,6 +920,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
 
     func prepareForInteractiveShow(on screen: NSScreen, style: LaunchpadAnimationStyle = LaunchpadAnimationStyle.current, initialProgress: CGFloat = 0.0) {
         metalView.updateDisplayScreen(screen)
+        metalView.restoreSwapchainIfNeeded(for: screen)
         resetGridForPresentation()
         metalView.alphaValue = 1
         let overlayAlpha = max(0, min(1, (initialProgress - 0.35) / 0.65))
@@ -1017,6 +1020,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
             backdropView.dismiss()
         }
         syncPageIndicatorHitState()
+        metalView.releaseHiddenSwapchain()
     }
 
     private func setPresentationScale(_ scale: CGFloat) {

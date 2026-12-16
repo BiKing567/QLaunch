@@ -160,6 +160,9 @@ final class IconTextureStore: @unchecked Sendable {
     private var cachedQualityRaw = IconRenderQuality.current.rawValue
     private var appearanceState = AppearanceGenerationState()
     private var knownApps: [String: AppInfo] = [:]
+    private var isHiddenForPurgeability = false
+    private var chunksMarkedVolatile = false
+    private var purgeGeneration: UInt64 = 0
 
     init(device: MTLDevice) {
         self.device = device
@@ -188,7 +191,7 @@ final class IconTextureStore: @unchecked Sendable {
 
     private static func chunkCapacity(for quality: IconRenderQuality) -> Int {
         switch quality {
-        case .quality: 16
+        case .quality: 8
         case .performance, .lowMemory: 64
         }
     }
@@ -198,6 +201,9 @@ final class IconTextureStore: @unchecked Sendable {
         pixelSize: Int,
         capacity: Int
     ) -> IconTextureSlice? {
+        if chunksMarkedVolatile {
+            _ = restoreNonVolatileChunksLocked()
+        }
         let descriptor = IconChunkDescriptor(pixelSize: pixelSize, pixelFormat: pixelFormat)
         let allocation = slicePool.allocate(descriptor: descriptor, capacity: capacity) {
             let desc = MTLTextureDescriptor.texture2DDescriptor(
@@ -230,9 +236,69 @@ final class IconTextureStore: @unchecked Sendable {
         cachedQualityRaw = quality.rawValue
         cache.removeAll(keepingCapacity: true)
         slicePool.removeAll()
+        chunksMarkedVolatile = false
         fallbackByAppID.removeAll(keepingCapacity: true)
         inflightBakes.removeAll(keepingCapacity: true)
         cacheLock.broadcast()
+    }
+
+    func setHiddenForPurgeability(_ hidden: Bool) {
+        cacheLock.lock()
+        isHiddenForPurgeability = hidden
+        purgeGeneration &+= 1
+        if !hidden {
+            _ = restoreNonVolatileChunksLocked()
+            cacheLock.unlock()
+            return
+        }
+        let gen = purgeGeneration
+        cacheLock.unlock()
+
+        AppIconSource.rasterQueue.async { [weak self] in
+            guard let self else { return }
+            self.cacheLock.lock()
+            defer { self.cacheLock.unlock() }
+            guard self.isHiddenForPurgeability,
+                  self.purgeGeneration == gen,
+                  self.inflightBakes.isEmpty else {
+                return
+            }
+            self.chunksMarkedVolatile = true
+            self.slicePool.forEachBacking { _, texture in
+                _ = texture.setPurgeableState(.volatile)
+            }
+        }
+    }
+
+    @discardableResult
+    func restoreNonVolatileChunks() -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        isHiddenForPurgeability = false
+        purgeGeneration &+= 1
+        return restoreNonVolatileChunksLocked()
+    }
+
+    @discardableResult
+    private func restoreNonVolatileChunksLocked() -> Bool {
+        guard chunksMarkedVolatile else { return false }
+        chunksMarkedVolatile = false
+        var purgedChunkIDs = Set<UInt64>()
+        slicePool.forEachBacking { chunkID, texture in
+            if texture.setPurgeableState(.nonVolatile) == .empty {
+                purgedChunkIDs.insert(chunkID)
+            }
+        }
+        guard !purgedChunkIDs.isEmpty else { return false }
+        let removedKeys = cache.compactMap { key, entry in
+            purgedChunkIDs.contains(entry.allocation.chunkID) ? key : nil
+        }
+        for key in removedKeys {
+            cache.removeValue(forKey: key)
+        }
+        slicePool.removeChunks(withIDs: purgedChunkIDs)
+        rebuildFallbackIndexLocked()
+        return true
     }
 
     /// Update appearance immediately without crossfade (used when window is hidden or for initial setup).
@@ -361,6 +427,9 @@ final class IconTextureStore: @unchecked Sendable {
         let revision = overrideRevision ?? CustomIconStore.shared.iconRevision(for: app)
         cacheLock.lock()
         defer { cacheLock.unlock() }
+        if chunksMarkedVolatile {
+            _ = restoreNonVolatileChunksLocked()
+        }
         guard pixelSize == requestedPixelSize, cachedQualityRaw == quality.rawValue else {
             return nil
         }
@@ -458,6 +527,9 @@ final class IconTextureStore: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(3.0)
 
         cacheLock.lock()
+        if chunksMarkedVolatile {
+            _ = restoreNonVolatileChunksLocked()
+        }
         knownApps[app.id] = app
         let key = makeCacheKey(
             for: app,
@@ -498,6 +570,9 @@ final class IconTextureStore: @unchecked Sendable {
         let requestedPixelSize = GridLayoutPreset.current.iconPixelSize(for: quality)
         let revision = CustomIconStore.shared.iconRevision(for: app)
         cacheLock.lock()
+        if chunksMarkedVolatile {
+            _ = restoreNonVolatileChunksLocked()
+        }
         knownApps[app.id] = app
         if pixelSize != requestedPixelSize || cachedQualityRaw != quality.rawValue {
             applyPixelSizeAndClearLocked(requestedPixelSize, quality: quality)
@@ -717,6 +792,9 @@ final class IconTextureStore: @unchecked Sendable {
         )
         cacheLock.lock()
         defer { cacheLock.unlock() }
+        if chunksMarkedVolatile {
+            _ = restoreNonVolatileChunksLocked()
+        }
         if let generation, generation != appearanceState.generation {
             return nil
         }

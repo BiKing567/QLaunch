@@ -115,4 +115,38 @@ final class TextureSlicePoolTests: XCTestCase {
         XCTAssertEqual(pool.activeSliceCount, 0)
         XCTAssertEqual(pool.chunkCount, 0)
     }
+
+    func testForEachBackingAndRemoveChunksByIDs() {
+        var pool = TextureSlicePool<Descriptor, DummyBacking>()
+        let desc = Descriptor(size: 512, format: "f16")
+        var nextID = 0
+
+        var allocations: [TextureSlicePool<Descriptor, DummyBacking>.Allocation] = []
+        for _ in 0..<5 {
+            guard let alloc = pool.allocate(descriptor: desc, capacity: 2, makeBacking: {
+                nextID += 1
+                return DummyBacking(id: nextID)
+            }) else {
+                return XCTFail("Expected allocation")
+            }
+            allocations.append(alloc)
+        }
+        XCTAssertEqual(pool.chunkCount, 3)
+        XCTAssertEqual(pool.activeSliceCount, 5)
+
+        var seenChunkIDs: [UInt64] = []
+        var purgedChunkIDs: Set<UInt64> = []
+        pool.forEachBacking { chunkID, backing in
+            seenChunkIDs.append(chunkID)
+            if backing.id == 2 {
+                purgedChunkIDs.insert(chunkID)
+            }
+        }
+        XCTAssertEqual(seenChunkIDs.count, 3)
+        XCTAssertEqual(purgedChunkIDs.count, 1)
+
+        pool.removeChunks(withIDs: purgedChunkIDs)
+        XCTAssertEqual(pool.chunkCount, 2)
+        XCTAssertEqual(pool.activeSliceCount, 3)
+    }
 }

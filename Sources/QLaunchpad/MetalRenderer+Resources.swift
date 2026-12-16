@@ -474,6 +474,7 @@ extension LaunchpadMetalView {
     }
 
     func resumeResourcePrewarming() {
+        _ = iconTextures.restoreNonVolatileChunks()
         isResourcePrewarmingPaused = false
         resourcePrewarmSignature = nil
         scheduleResourcePrewarmingIfNeeded(prune: true)

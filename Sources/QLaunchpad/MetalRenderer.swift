@@ -710,7 +710,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         enableSetNeedsDisplay = true
         isPaused = true
         preferredFramesPerSecond = max(60, NSScreen.main?.maximumFramesPerSecond ?? 60)
-        framebufferOnly = false
+        framebufferOnly = true
         clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         wantsLayer = true
         layer?.isOpaque = false
@@ -945,7 +945,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             metalLayer.maximumDrawableCount = quality.maximumDrawableCount
             appliedDrawableCount = quality.maximumDrawableCount
         }
-        metalLayer.framebufferOnly = false
+        metalLayer.framebufferOnly = true
         metalLayer.isOpaque = false
         // 8-bit: shader emits gamma-premul Display P3 (`sRGB(C)*a`). Quality
         // stays linear float16 for the EDR compositor.
@@ -1547,6 +1547,42 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
         // Low-memory: re-plan neighbor prewarm on next show; keep current-page cache.
         resourcePrewarmSignature = nil
+        iconTextures.setHiddenForPurgeability(true)
+    }
+
+    var isHiddenSwapchainReleased = false
+
+    func releaseHiddenSwapchain() {
+        iconTextures.setHiddenForPurgeability(true)
+        guard !isHiddenSwapchainReleased else { return }
+        isHiddenSwapchainReleased = true
+        autoResizeDrawable = false
+        let minimal = CGSize(width: 1, height: 1)
+        drawableSize = minimal
+        (layer as? CAMetalLayer)?.drawableSize = minimal
+        _ = clearDrawableIfAvailable()
+    }
+
+    func restoreSwapchainIfNeeded(for screen: NSScreen? = nil) {
+        if iconTextures.restoreNonVolatileChunks() {
+            resourcePrewarmSignature = nil
+        }
+        guard isHiddenSwapchainReleased else { return }
+        isHiddenSwapchainReleased = false
+        autoResizeDrawable = true
+        let scale = max(
+            1,
+            screen?.backingScaleFactor
+                ?? window?.backingScaleFactor
+                ?? NSScreen.main?.backingScaleFactor
+                ?? 2.0
+        )
+        let targetSize = CGSize(
+            width: max(1, (bounds.width * scale).rounded()),
+            height: max(1, (bounds.height * scale).rounded())
+        )
+        drawableSize = targetSize
+        (layer as? CAMetalLayer)?.drawableSize = targetSize
     }
 
     func applyPresentationPhase(_ phase: CGFloat) {
@@ -1857,6 +1893,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     }
 
     func renderFrame(in view: MTKView) {
+        guard !isHiddenSwapchainReleased else { return }
         // Wallpaper is already up. Do not encode a rest-pose grid until the
         // phase-0 start frame is the one first-frame waiters will reveal.
         if isHoldingPresentationPrime {
