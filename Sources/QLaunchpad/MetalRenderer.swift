@@ -2229,17 +2229,31 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
         encoder.setRenderPipelineState(activeIconPipeline)
         encoder.setFragmentSamplerState(iconSampler, index: 0)
-        if let iconBuffer = frameSlot.iconBuffer {
+        if let iconBuffer = frameSlot.iconBuffer, let device {
             let regularCount = cardScissor != nil ? min(clippedFolderIconCount, iconSprites.count) : iconSprites.count
             if let cardScissor, regularCount > 0 {
                 encoder.setScissorRect(cardScissor)
             }
-            encodeBatchedIcons(in: 0..<regularCount, buffer: iconBuffer, encoder: encoder)
+            encodeIconRuns(
+                in: 0..<regularCount,
+                textures: iconDrawTextures,
+                nextTextures: iconDrawNextTextures,
+                vertexBuffer: iconBuffer,
+                on: encoder,
+                device: device
+            )
             if regularCount < iconSprites.count {
                 if cardScissor != nil {
                     encoder.setScissorRect(fullScissor)
                 }
-                encodeBatchedIcons(in: regularCount..<iconSprites.count, buffer: iconBuffer, encoder: encoder)
+                encodeIconRuns(
+                    in: regularCount..<iconSprites.count,
+                    textures: iconDrawTextures,
+                    nextTextures: iconDrawNextTextures,
+                    vertexBuffer: iconBuffer,
+                    on: encoder,
+                    device: device
+                )
             }
         }
 
@@ -2247,23 +2261,12 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             if let cardScissor {
                 encoder.setScissorRect(cardScissor)
             }
-            encoder.setRenderPipelineState(activeTextPipeline)
-            encoder.setFragmentSamplerState(textSampler, index: 0)
-            for batch in textBatches {
-                guard batch.sheet < textAtlas.sheets.count else { continue }
-                encoder.setVertexBuffer(
-                    textBuffer,
-                    offset: batch.range.lowerBound * MemoryLayout<SpriteInstance>.stride,
-                    index: 0
-                )
-                encoder.setFragmentTexture(textAtlas.sheets[batch.sheet], index: 0)
-                encoder.drawPrimitives(
-                    type: .triangle,
-                    vertexStart: 0,
-                    vertexCount: 6,
-                    instanceCount: batch.range.count
-                )
-            }
+            encodeTextBatches(
+                pipeline: activeTextPipeline,
+                textBuffer: textBuffer,
+                batches: textBatches,
+                on: encoder
+            )
             if cardScissor != nil {
                 encoder.setScissorRect(fullScissor)
             }
@@ -2638,34 +2641,83 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     }
 
     /// Collapse consecutive icon/focus sprites sharing identical texture pairs
-    /// into a single instanced draw call.
-    func encodeBatchedIcons(
+    /// into a single instanced draw call (via vertex buffer or inline sprites).
+    func encodeIconRuns(
         in range: Range<Int>,
-        buffer: MTLBuffer,
-        encoder: MTLRenderCommandEncoder
+        textures: [MTLTexture],
+        nextTextures: [MTLTexture],
+        sprites: [SpriteInstance]? = nil,
+        vertexBuffer: MTLBuffer? = nil,
+        on encoder: MTLRenderCommandEncoder,
+        device: MTLDevice
     ) {
         let stride = MemoryLayout<SpriteInstance>.stride
         var runStart = range.lowerBound
         while runStart < range.upperBound {
-            let tex = iconDrawTextures[runStart]
-            let nextTex = iconDrawNextTextures.indices.contains(runStart) ? iconDrawNextTextures[runStart] : tex
+            let tex = textures[runStart]
+            let nextTex = nextTextures.indices.contains(runStart) ? nextTextures[runStart] : tex
             var runEnd = runStart + 1
             while runEnd < range.upperBound {
-                let candTex = iconDrawTextures[runEnd]
-                let candNext = iconDrawNextTextures.indices.contains(runEnd) ? iconDrawNextTextures[runEnd] : candTex
+                let candTex = textures[runEnd]
+                let candNext = nextTextures.indices.contains(runEnd) ? nextTextures[runEnd] : candTex
                 guard candTex === tex && candNext === nextTex else { break }
                 runEnd += 1
             }
-            encoder.setVertexBuffer(buffer, offset: runStart * stride, index: 0)
             encoder.setFragmentTexture(tex, index: 0)
             encoder.setFragmentTexture(nextTex, index: 1)
+            if let vertexBuffer {
+                encoder.setVertexBuffer(vertexBuffer, offset: runStart * stride, index: 0)
+                encoder.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: 6,
+                    instanceCount: runEnd - runStart
+                )
+            } else if let sprites {
+                encodeInstancedSprites(sprites[runStart..<runEnd], on: encoder, device: device)
+            }
+            runStart = runEnd
+        }
+    }
+
+    func encodeTextBatches(
+        pipeline: MTLRenderPipelineState,
+        textBuffer: MTLBuffer,
+        batches: [TextBatch],
+        on encoder: MTLRenderCommandEncoder
+    ) {
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentSamplerState(textSampler, index: 0)
+        for batch in batches {
+            guard batch.sheet < textAtlas.sheets.count else { continue }
+            encoder.setVertexBuffer(
+                textBuffer,
+                offset: batch.range.lowerBound * MemoryLayout<SpriteInstance>.stride,
+                index: 0
+            )
+            encoder.setFragmentTexture(textAtlas.sheets[batch.sheet], index: 0)
             encoder.drawPrimitives(
                 type: .triangle,
                 vertexStart: 0,
                 vertexCount: 6,
-                instanceCount: runEnd - runStart
+                instanceCount: batch.range.count
             )
-            runStart = runEnd
+        }
+    }
+
+    func encodeLabelSheets(
+        pipeline: MTLRenderPipelineState,
+        labelsBySheet: [[SpriteInstance]],
+        on encoder: MTLRenderCommandEncoder,
+        device: MTLDevice
+    ) {
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentSamplerState(textSampler, index: 0)
+        for sheetIndex in labelsBySheet.indices {
+            let sheetSprites = labelsBySheet[sheetIndex]
+            guard !sheetSprites.isEmpty, sheetIndex < textAtlas.sheets.count else { continue }
+            encoder.setFragmentTexture(textAtlas.sheets[sheetIndex], index: 0)
+            encodeInstancedSprites(sheetSprites[...], on: encoder, device: device)
         }
     }
 
@@ -2804,33 +2856,23 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let iconPipeline = destinationTexture.pixelFormat == .rgba16Float ? iconPipelineFloat16 : iconPipelineUnorm8
         encoder.setRenderPipelineState(iconPipeline)
         encoder.setFragmentSamplerState(iconSampler, index: 0)
-        var runStart = 0
-        while runStart < iconSprites.count {
-            let tex = iconDrawTextures[runStart]
-            let nextTex = iconDrawNextTextures.indices.contains(runStart) ? iconDrawNextTextures[runStart] : tex
-            var runEnd = runStart + 1
-            while runEnd < iconSprites.count {
-                let candTex = iconDrawTextures[runEnd]
-                let candNext = iconDrawNextTextures.indices.contains(runEnd) ? iconDrawNextTextures[runEnd] : candTex
-                guard candTex === tex && candNext === nextTex else { break }
-                runEnd += 1
-            }
-            encoder.setFragmentTexture(tex, index: 0)
-            encoder.setFragmentTexture(nextTex, index: 1)
-            encodeInstancedSprites(iconSprites[runStart..<runEnd], on: encoder, device: device)
-            runStart = runEnd
-        }
+        encodeIconRuns(
+            in: 0..<iconSprites.count,
+            textures: iconDrawTextures,
+            nextTextures: iconDrawNextTextures,
+            sprites: iconSprites,
+            on: encoder,
+            device: device
+        )
 
         // 2. Draw labels (instanced per atlas sheet instead of 1 draw call per label)
         let textPipeline = destinationTexture.pixelFormat == .rgba16Float ? textPipelineFloat16 : textPipelineUnorm8
-        encoder.setRenderPipelineState(textPipeline)
-        encoder.setFragmentSamplerState(textSampler, index: 0)
-        for sheetIndex in labelsBySheet.indices {
-            let sheetSprites = labelsBySheet[sheetIndex]
-            guard !sheetSprites.isEmpty, sheetIndex < textAtlas.sheets.count else { continue }
-            encoder.setFragmentTexture(textAtlas.sheets[sheetIndex], index: 0)
-            encodeInstancedSprites(sheetSprites[...], on: encoder, device: device)
-        }
+        encodeLabelSheets(
+            pipeline: textPipeline,
+            labelsBySheet: labelsBySheet,
+            on: encoder,
+            device: device
+        )
 
         encoder.endEncoding()
         return folderPlates
@@ -2940,34 +2982,68 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         return items[start..<end]
     }
 
-    func evaluateRootGridItemPose(
+    struct EvaluatedGridItemPose {
+        let restCenter: CGPoint
+        let canvasItemScale: CGFloat
+        let pose: IconPresentationPose
+    }
+
+    func evaluateGridItemPose(
         itemID: String,
         slotIndex: Int,
         localIndex: Int,
         pageOffset: Double,
+        now: CFTimeInterval,
         metrics: GridMetrics,
         midX: CGFloat,
         midY: CGFloat,
+        activeCardMetrics: FolderCardMetrics? = nil,
+        restCanvas: (metrics: InfiniteCanvasMetrics, scale: CGFloat, pan: CGPoint)? = nil,
+        canvasMetrics: InfiniteCanvasMetrics? = nil,
+        draggedCenterOverride: CGPoint? = nil,
         applyScaleAndOffset: Bool,
         applyMotion: Bool,
         openingAppOpacity: Float? = nil,
         ignoreVisualSlot: Bool = false
-    ) -> (restCenter: CGPoint, pose: IconPresentationPose) {
+    ) -> EvaluatedGridItemPose {
         let visualIndex = ignoreVisualSlot
             ? Double(slotIndex)
             : (reorderVisualSlots[itemID] ?? Double(slotIndex))
-        let restCenter = metrics.iconCenter(globalIndex: visualIndex, pageOffset: pageOffset)
+        let restCenter: CGPoint
+        let canvasItemScale: CGFloat
+        if let cardMetrics = activeCardMetrics {
+            restCenter = cardMetrics.iconCenter(globalIndex: visualIndex, pageOffset: pageOffset)
+            canvasItemScale = 1
+        } else if let rest = restCanvas {
+            restCenter = rest.metrics.screenCenter(
+                globalIndex: visualIndex,
+                scale: rest.scale,
+                pan: rest.pan
+            )
+            canvasItemScale = rest.scale
+        } else if let canvasMetrics {
+            let canvasTransform = canvasVisualTransform(globalIndex: visualIndex, now: now, metrics: canvasMetrics)
+            restCenter = canvasTransform.center
+            canvasItemScale = canvasTransform.scale
+        } else {
+            restCenter = metrics.iconCenter(globalIndex: visualIndex, pageOffset: pageOffset)
+            canvasItemScale = 1
+        }
         let pose = applyPresentationTransform(
-            to: restCenter,
+            to: draggedCenterOverride ?? restCenter,
             localIndex: localIndex,
             midX: midX,
             midY: midY,
-            offscreenIconSize: metrics.iconSize,
+            offscreenIconSize: metrics.iconSize * canvasItemScale,
             applyScaleAndOffset: applyScaleAndOffset,
             applyMotion: applyMotion,
             openingAppOpacity: openingAppOpacity
         )
-        return (restCenter, pose)
+        return EvaluatedGridItemPose(
+            restCenter: restCenter,
+            canvasItemScale: canvasItemScale,
+            pose: pose
+        )
     }
 
     func buildGrid(
@@ -3128,39 +3204,6 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     && selectedItemIDs.contains(itemID)
                     && dragReleaseAnimation?.itemID != itemID
                 let isReturningOrExpanding = isReturning || isExpandingSibling
-                let visualIndex = isReturningOrExpanding
-                    ? Double(slotIndex)
-                    : (reorderVisualSlots[itemID] ?? Double(slotIndex))
-                let canvasItemScale: CGFloat
-                var c: CGPoint
-                if let cardMetrics = activeCardMetrics {
-                    c = cardMetrics.iconCenter(globalIndex: visualIndex, pageOffset: pageOffset)
-                    canvasItemScale = 1
-                } else if let rest = style.restCanvas {
-                    c = rest.metrics.screenCenter(
-                        globalIndex: visualIndex,
-                        scale: rest.scale,
-                        pan: rest.pan
-                    )
-                    canvasItemScale = rest.scale
-                } else {
-                    let canvasTransform = canvasMetrics.map {
-                        canvasVisualTransform(globalIndex: visualIndex, now: now, metrics: $0)
-                    }
-                    c = canvasTransform?.center
-                        ?? metrics.iconCenter(globalIndex: visualIndex, pageOffset: pageOffset)
-                    canvasItemScale = canvasTransform?.scale ?? 1
-                }
-                if didDrag,
-                   contentTransitionPhase == .idle,
-                   draggedAppID == itemID {
-                    // The dragged icon follows the pointer directly. The other
-                    // icons still use their animated visual slots below.
-                    c = CGPoint(
-                        x: dragPoint.x - dragGrabOffset.x,
-                        y: dragPoint.y - dragGrabOffset.y
-                    )
-                }
                 let isDragged = didDrag
                     && contentTransitionPhase == .idle
                     && draggedAppID == itemID
@@ -3169,20 +3212,30 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 // The launched app remains at its exact final position and size.
                 // Its extra fifth-power fade combines with the shared cubic fade,
                 // producing a fast eighth-power disappearance near the start.
-                let pose = applyPresentationTransform(
-                    to: c,
+                let evaluated = evaluateGridItemPose(
+                    itemID: itemID,
+                    slotIndex: slotIndex,
                     localIndex: infiniteCanvas ? local % 16 : local,
+                    pageOffset: pageOffset,
+                    now: now,
+                    metrics: metrics,
                     midX: midX,
                     midY: midY,
-                    offscreenIconSize: metrics.iconSize * canvasItemScale,
+                    activeCardMetrics: activeCardMetrics,
+                    restCanvas: style.restCanvas,
+                    canvasMetrics: canvasMetrics,
+                    draggedCenterOverride: isDragged ? draggedItemCenter : nil,
                     applyScaleAndOffset: !viewTransitionActive,
                     applyMotion: !viewTransitionActive && !isOpeningAppTarget,
-                    openingAppOpacity: isOpeningAppTarget ? Float(pow(presentationPhase, 5)) : nil
+                    openingAppOpacity: isOpeningAppTarget ? Float(pow(presentationPhase, 5)) : nil,
+                    ignoreVisualSlot: isReturningOrExpanding
                 )
+                let canvasItemScale = evaluated.canvasItemScale
+                let pose = evaluated.pose
                 let zoom = pose.zoom
                 let entrance = pose.entrance
                 let finalCenter = pose.finalCenter
-                c = pose.center
+                var c = pose.center
                 if let release = dragReleaseAnimation, isReturning {
                     let elapsed = CACurrentMediaTime() - release.startTime
                     let raw = CGFloat(elapsed / dragReleaseDuration)
@@ -3196,8 +3249,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 }
                 if isCollapsedSibling, let started = multiDragStartedAt {
                     let progress = smoothstep(min(1, CGFloat((now - started) / 0.18)))
-                    let anchor = CGPoint(x: dragPoint.x - dragGrabOffset.x,
-                                         y: dragPoint.y - dragGrabOffset.y)
+                    let anchor = draggedItemCenter
                     c.x += (anchor.x - c.x) * progress
                     c.y += (anchor.y - c.y) * progress
                 }

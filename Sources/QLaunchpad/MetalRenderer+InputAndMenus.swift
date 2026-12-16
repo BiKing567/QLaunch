@@ -678,12 +678,11 @@ extension LaunchpadMetalView {
         dragGeneration != store.dragGeneration
     }
 
-    private func resetDragInteractionState(isCancelled: Bool) {
-        hasCreatedTentativePageDuringDrag = false
-        if store.isDragSessionActive {
-            store.endDragSession(committed: false)
-        }
-        dragSource = nil
+    var draggedItemCenter: CGPoint {
+        CGPoint(x: dragPoint.x - dragGrabOffset.x, y: dragPoint.y - dragGrabOffset.y)
+    }
+
+    private func resetTransientDragTracking(includeReleaseFields: Bool) {
         draggedAppID = nil
         dragDestination = nil
         dragHoverTargetID = nil
@@ -696,6 +695,39 @@ extension LaunchpadMetalView {
         groupingMotionSpeed = 0
         multiDragStartedAt = nil
         multiReorderTargetID = nil
+        if includeReleaseFields {
+            dragGrabOffset = .zero
+            edgePageDirection = 0
+            dragHoverProgress = 0
+            lastGroupingMotionTime = 0
+            isPanningPage = false
+            pageIndicatorClick = false
+            pendingAutoLayoutReorderHint = false
+        }
+    }
+
+    private func beginMultiDragReleaseIfNeeded(for itemID: String) {
+        if selectedItemIDs.count > 1 && selectedItemIDs.contains(itemID) {
+            multiReleaseCenter = draggedItemCenter
+            multiReleaseStartedAt = CACurrentMediaTime()
+        }
+    }
+
+    private func applyReorderPreviewIfNeeded(_ mutation: () -> Void) {
+        if reorderVisualSlots.isEmpty {
+            resetReorderVisualSlots(to: displayedItems)
+        }
+        mutation()
+        applyAnimatedLayout(store.activeDisplayItems)
+    }
+
+    private func resetDragInteractionState(isCancelled: Bool) {
+        hasCreatedTentativePageDuringDrag = false
+        if store.isDragSessionActive {
+            store.endDragSession(committed: false)
+        }
+        dragSource = nil
+        resetTransientDragTracking(includeReleaseFields: !isCancelled)
         store.setFolderDragState(isDragging: false)
 
         if isCancelled {
@@ -703,14 +735,7 @@ extension LaunchpadMetalView {
             multiReleaseStartedAt = nil
         } else {
             dragPoint = .zero
-            dragGrabOffset = .zero
-            edgePageDirection = 0
-            dragHoverProgress = 0
-            lastGroupingMotionTime = 0
-            isPanningPage = false
             isSpacePanning = false
-            pageIndicatorClick = false
-            pendingAutoLayoutReorderHint = false
             needsDisplay = true
             updateSpaceCursor()
         }
@@ -771,8 +796,8 @@ extension LaunchpadMetalView {
         let size = interactionIconPointSize(metrics: metrics)
         if didDrag, selectedItemIDs.count > 1, let started = multiDragStartedAt {
             let progress = smoothstep(min(1, CGFloat((CACurrentMediaTime() - started) / 0.18)))
-            let center = CGPoint(x: dragPoint.x - dragGrabOffset.x + size * 0.39,
-                                 y: dragPoint.y - dragGrabOffset.y - size * 0.39)
+            let center = CGPoint(x: draggedItemCenter.x + size * 0.39,
+                                 y: draggedItemCenter.y - size * 0.39)
             selectionOverlay.badge = (center, selectedItemIDs.count, progress)
         } else {
             selectionOverlay.badge = nil
@@ -812,30 +837,13 @@ extension LaunchpadMetalView {
         updateCanvasEdgePointer(with: event)
         isMouseDown = true
         dragStart = convert(event.locationInWindow, from: nil)
-        draggedAppID = nil
         dragGeneration = store.dragGeneration
         dragPoint = CGPoint(x: dragStart.x, y: bounds.height - dragStart.y)
-        dragGrabOffset = .zero
-        edgePageDirection = 0
-        dragHoverTargetID = nil
-        dragHoverVisualTargetID = nil
-        dragHoverProgress = 0
-        groupingCandidateID = nil
-        groupingCandidateSince = 0
-        pendingReorderDestination = nil
-        pendingReorderSince = 0
-        lastGroupingMotionPoint = nil
-        lastGroupingMotionTime = 0
-        groupingMotionSpeed = 0
+        resetTransientDragTracking(includeReleaseFields: true)
         dragReleaseAnimation = nil
         multiReleaseStartedAt = nil
         didDrag = false
-        dragDestination = nil
-        isPanningPage = false
-        pageIndicatorClick = false
-        pendingAutoLayoutReorderHint = false
         marqueeClickItemID = nil
-        multiReorderTargetID = nil
         panStartPoint = dragStart
 
         if store.openedFolderID == nil, LaunchpadFieldHitArea.rect(in: bounds, safeInsets: store.safeInsets).contains(dragStart) {
@@ -863,19 +871,16 @@ extension LaunchpadMetalView {
         if isFolderTransitionActive {
             if let transition = folderTransition {
                 if transition.direction == .opening {
-                    let padSize = transition.sourceSize * 0.8125
-                    let sourcePadRect = CGRect(
-                        x: transition.sourceCenter.x - padSize * 0.5,
-                        y: transition.sourceCenter.y - padSize * 0.5,
-                        width: padSize,
-                        height: padSize
-                    )
                     let destination = folderOpenDestinationLayout(
                         itemCount: transition.folderItems.count,
                         pageOffset: transition.folderPageOffset
                     )
                     let local = min(max(transition.progress, 0), 1)
-                    let currentCardRect = folderMix(sourcePadRect, destination.cardMetrics.cardRect, local)
+                    let currentCardRect = folderTransitionCardGeometry(
+                        for: transition,
+                        destination: destination,
+                        local: local
+                    ).rect
                     let topPoint = CGPoint(x: dragStart.x, y: bounds.height - dragStart.y)
                     if !currentCardRect.contains(topPoint) {
                         store.exitFolder()
@@ -1770,11 +1775,7 @@ extension LaunchpadMetalView {
                     selectedItemIDs.removeAll()
                     applyAnimatedLayout(store.activeDisplayItems)
                 } else {
-                    if selectedItemIDs.count > 1 && selectedItemIDs.contains(draggedAppID) {
-                        multiReleaseCenter = CGPoint(x: dragPoint.x - dragGrabOffset.x,
-                                                     y: dragPoint.y - dragGrabOffset.y)
-                        multiReleaseStartedAt = CACurrentMediaTime()
-                    }
+                    beginMultiDragReleaseIfNeeded(for: draggedAppID)
                     beginDragReleaseAnimation(itemID: draggedAppID)
                 }
                 return
@@ -1787,9 +1788,7 @@ extension LaunchpadMetalView {
         if didDrag, let draggedAppID {
             if selectedItemIDs.count > 1 && selectedItemIDs.contains(draggedAppID) {
                 commitDragSession(draggedID: draggedAppID)
-                multiReleaseCenter = CGPoint(x: dragPoint.x - dragGrabOffset.x,
-                                             y: dragPoint.y - dragGrabOffset.y)
-                multiReleaseStartedAt = CACurrentMediaTime()
+                beginMultiDragReleaseIfNeeded(for: draggedAppID)
                 beginDragReleaseAnimation(itemID: draggedAppID)
                 return
             }
@@ -1834,10 +1833,7 @@ extension LaunchpadMetalView {
                         targetPage = pending / cap
                         targetSlot = pending % cap
                     } else {
-                        let draggedCenter = CGPoint(
-                            x: dragPoint.x - dragGrabOffset.x,
-                            y: dragPoint.y - dragGrabOffset.y
-                        )
+                        let draggedCenter = draggedItemCenter
                         let metrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
                         if let slot = metrics.cellSlot(topPoint: draggedCenter, pageOffset: interactionPageOffset),
                            slot.page >= 0 && slot.page < store.pageCount {
@@ -1853,11 +1849,9 @@ extension LaunchpadMetalView {
                        targetPage >= 0 && targetPage < store.pageCount {
                         let currentPos = store.rootGridPosition(for: draggedAppID)
                         if currentPos?.page != targetPage || currentPos?.slot != targetSlot {
-                            if reorderVisualSlots.isEmpty {
-                                resetReorderVisualSlots(to: displayedItems)
+                            applyReorderPreviewIfNeeded {
+                                store.previewMoveItem(id: draggedAppID, toPage: targetPage, targetSlot: targetSlot)
                             }
-                            store.previewMoveItem(id: draggedAppID, toPage: targetPage, targetSlot: targetSlot)
-                            applyAnimatedLayout(store.activeDisplayItems)
                         }
                     }
                     commitDragSession(draggedID: draggedAppID)
@@ -1874,10 +1868,7 @@ extension LaunchpadMetalView {
                               displayedItems.indices.contains(pending) {
                         destination = pending
                     } else {
-                        let draggedCenter = CGPoint(
-                            x: dragPoint.x - dragGrabOffset.x,
-                            y: dragPoint.y - dragGrabOffset.y
-                        )
+                        let draggedCenter = draggedItemCenter
                         let metrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
                         if !GridLayoutPreset.current.isInfiniteCanvas,
                            let slot = metrics.cellSlot(topPoint: draggedCenter, pageOffset: interactionPageOffset) {
@@ -1885,18 +1876,16 @@ extension LaunchpadMetalView {
                             destination = min(displayedItems.count - 1, max(0, slotIndex))
                         } else {
                             let releaseCenterAppKit = CGPoint(
-                                x: dragPoint.x - dragGrabOffset.x,
-                                y: bounds.height - (dragPoint.y - dragGrabOffset.y)
+                                x: draggedCenter.x,
+                                y: bounds.height - draggedCenter.y
                             )
                             destination = layoutItemIndex(at: releaseCenterAppKit, hitRadiusScale: 0.85)
                         }
                     }
                     if let destination, destination != source {
-                        if reorderVisualSlots.isEmpty {
-                            resetReorderVisualSlots(to: displayedItems)
+                        applyReorderPreviewIfNeeded {
+                            store.moveItem(from: source, to: destination)
                         }
-                        store.moveItem(from: source, to: destination)
-                        applyAnimatedLayout(store.activeDisplayItems)
                         dragSource = destination
                         dragDestination = destination
                     }

@@ -1174,19 +1174,13 @@ extension LaunchpadMetalView {
             destination = layout
         }
         let cardMetrics = destination.cardMetrics
-        let padSize = transition.sourceSize * 0.8125
-        let sourcePadRect = CGRect(
-            x: transition.sourceCenter.x - padSize * 0.5,
-            y: transition.sourceCenter.y - padSize * 0.5,
-            width: padSize,
-            height: padSize
+        let cardGeometry = folderTransitionCardGeometry(
+            for: transition,
+            destination: destination,
+            local: local
         )
-        let sourceCornerRadius = padSize * 0.225
-        let targetPadRect = cardMetrics.cardRect
-        let targetCornerRadius = cardMetrics.cardCornerRadius
-
-        let currentCardRect = folderMix(sourcePadRect, targetPadRect, local)
-        let currentCornerRadius = folderMix(sourceCornerRadius, targetCornerRadius, local)
+        let currentCardRect = cardGeometry.rect
+        let currentCornerRadius = cardGeometry.cornerRadius
 
         let sourcePageFade: Float
         if GridLayoutPreset.current.isInfiniteCanvas {
@@ -1408,6 +1402,25 @@ extension LaunchpadMetalView {
         }
     }
 
+
+    func folderTransitionCardGeometry(
+        for transition: FolderTransition,
+        destination: (centers: [CGPoint], iconSize: CGFloat, cardMetrics: FolderCardMetrics),
+        local: CGFloat
+    ) -> (rect: CGRect, cornerRadius: CGFloat) {
+        let padSize = transition.sourceSize * 0.8125
+        let sourcePadRect = CGRect(
+            x: transition.sourceCenter.x - padSize * 0.5,
+            y: transition.sourceCenter.y - padSize * 0.5,
+            width: padSize,
+            height: padSize
+        )
+        let sourceCornerRadius = padSize * 0.225
+        return (
+            rect: folderMix(sourcePadRect, destination.cardMetrics.cardRect, local),
+            cornerRadius: folderMix(sourceCornerRadius, destination.cardMetrics.cardCornerRadius, local)
+        )
+    }
 
     func folderPreviewMiniGeometry(
         index: Int,

@@ -727,14 +727,16 @@ extension LaunchpadMetalView {
         }
 
         var bestItem: (item: LaunchpadItem, distance: CGFloat)?
+        let now = CACurrentMediaTime()
 
         for (local, item) in pageItems.enumerated() {
             let slotIndex = centerPage * cap + local
-            let (restCenter, pose) = evaluateRootGridItemPose(
+            let evaluated = evaluateGridItemPose(
                 itemID: item.id,
                 slotIndex: slotIndex,
                 localIndex: local,
                 pageOffset: pageOffset,
+                now: now,
                 metrics: metrics,
                 midX: midX,
                 midY: midY,
@@ -743,9 +745,9 @@ extension LaunchpadMetalView {
             )
 
             let radius = max(metrics.iconSize * 1.1, metrics.cellWidth * 0.55, 65)
-            let visualDist = hypot(topPoint.x - pose.center.x, topPoint.y - pose.center.y)
-            let restDist = hypot(topPoint.x - restCenter.x, topPoint.y - restCenter.y)
-            let landingDist = hypot(topPoint.x - pose.landingCenter.x, topPoint.y - pose.landingCenter.y)
+            let visualDist = hypot(topPoint.x - evaluated.pose.center.x, topPoint.y - evaluated.pose.center.y)
+            let restDist = hypot(topPoint.x - evaluated.restCenter.x, topPoint.y - evaluated.restCenter.y)
+            let landingDist = hypot(topPoint.x - evaluated.pose.landingCenter.x, topPoint.y - evaluated.pose.landingCenter.y)
             let minDist = min(visualDist, min(restDist, landingDist))
 
             if minDist <= radius {
