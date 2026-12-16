@@ -105,14 +105,7 @@ extension LaunchpadMetalView {
 
     func presentAutoLayoutReorderHintIfNeeded() {
         guard let message = store.noteBlockedAutoLayoutReorder() else { return }
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: L10n.tr("common.ok"))
-        if let window {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
+        presentAlert(title: message)
     }
 
     func beginEmptyAreaPagePan(from point: CGPoint) {
@@ -1324,16 +1317,9 @@ extension LaunchpadMetalView {
         do {
             try store.selectLayoutSelector(id)
         } catch {
-            let alert = NSAlert()
-            alert.messageText = L10n.tr("error.layout.switch")
-            alert.informativeText = (error as? LaunchpadLayoutProfileError)
+            let info = (error as? LaunchpadLayoutProfileError)
                 .map(L10n.profileError) ?? error.localizedDescription
-            alert.addButton(withTitle: L10n.tr("common.ok"))
-            if let window {
-                alert.beginSheetModal(for: window)
-            } else {
-                alert.runModal()
-            }
+            presentAlert(title: L10n.tr("error.layout.switch"), informativeText: info)
         }
     }
 
@@ -1387,16 +1373,11 @@ extension LaunchpadMetalView {
         let version = (bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
             ?? (bundle?.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
             ?? L10n.tr("common.unknown")
-        let alert = NSAlert()
-        alert.messageText = app.name
-        alert.informativeText = L10n.tr("context.appInfo", version, app.bundleIdentifier, app.url.path)
-        alert.icon = NSWorkspace.shared.icon(forFile: app.url.path)
-        alert.addButton(withTitle: L10n.tr("common.ok"))
-        if let window {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
+        presentAlert(
+            title: app.name,
+            informativeText: L10n.tr("context.appInfo", version, app.bundleIdentifier, app.url.path),
+            icon: NSWorkspace.shared.icon(forFile: app.url.path)
+        )
     }
 
     @objc func downloadContextMenuAppIconAtCurrentSize() {
@@ -1414,29 +1395,14 @@ extension LaunchpadMetalView {
             _ = try AppIconExporter.exportPNG(for: app, pixelSize: pixelSize)
             presentFirstIconDownloadHintIfNeeded()
         } catch {
-            let alert = NSAlert()
-            alert.messageText = L10n.tr("error.icon.download")
-            alert.informativeText = error.localizedDescription
-            alert.addButton(withTitle: L10n.tr("common.ok"))
-            if let window {
-                alert.beginSheetModal(for: window)
-            } else {
-                alert.runModal()
-            }
+            presentAlert(title: L10n.tr("error.icon.download"), informativeText: error.localizedDescription)
         }
     }
 
     func presentFirstIconDownloadHintIfNeeded() {
         guard !Self.didShowIconDownloadHint else { return }
         Self.didShowIconDownloadHint = true
-        let alert = NSAlert()
-        alert.messageText = L10n.tr("context.iconDownloaded")
-        alert.addButton(withTitle: L10n.tr("common.ok"))
-        if let window {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
+        presentAlert(title: L10n.tr("context.iconDownloaded"))
     }
 
     func canPasteIconFromClipboard() -> Bool {
@@ -1529,11 +1495,14 @@ extension LaunchpadMetalView {
         }
     }
 
-    func presentAlert(title: String, informativeText: String? = nil) {
+    func presentAlert(title: String, informativeText: String? = nil, icon: NSImage? = nil) {
         let alert = NSAlert()
         alert.messageText = title
         if let informativeText {
             alert.informativeText = informativeText
+        }
+        if let icon {
+            alert.icon = icon
         }
         alert.addButton(withTitle: L10n.tr("common.ok"))
         if let window {

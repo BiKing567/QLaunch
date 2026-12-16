@@ -702,19 +702,24 @@ extension LaunchpadMetalView {
         let pageOffset = interactionPageOffset
         let cap = store.pageCapacity
         let centerPage = max(0, Int(pageOffset.rounded()))
-        let start = centerPage * cap
-        let end = min(start + cap, items.count)
-        guard start < end else { return nil }
+        let useCustomPaging = store.isCustomPagingActive && store.openedFolderID == nil
+        let pageItems = gridPageItemsSlice(
+            from: items,
+            page: centerPage,
+            capacity: cap,
+            useCustomPaging: useCustomPaging
+        )
+        guard !pageItems.isEmpty else { return nil }
 
         // Check direct cell slot hit first (covers clicks on label or icon margins)
         if let slot = metrics.cellSlot(topPoint: topPoint, pageOffset: pageOffset),
            slot.page == centerPage {
-            if store.isCustomPagingActive && store.openedFolderID == nil {
+            if useCustomPaging {
                 if let item = store.item(atPage: centerPage, slot: slot.localIndex) {
                     return item
                 }
             } else {
-                let slotIndex = start + slot.localIndex
+                let slotIndex = centerPage * cap + slot.localIndex
                 if items.indices.contains(slotIndex) {
                     return items[slotIndex]
                 }
@@ -723,23 +728,16 @@ extension LaunchpadMetalView {
 
         var bestItem: (item: LaunchpadItem, distance: CGFloat)?
 
-        let pageItems: [LaunchpadItem]
-        if store.isCustomPagingActive && store.openedFolderID == nil {
-            pageItems = store.items(onPage: centerPage)
-        } else {
-            pageItems = Array(items[start..<end])
-        }
-
         for (local, item) in pageItems.enumerated() {
             let slotIndex = centerPage * cap + local
-            let visualIndex = reorderVisualSlots[item.id] ?? Double(slotIndex)
-            let restCenter = metrics.iconCenter(globalIndex: visualIndex, pageOffset: pageOffset)
-            let pose = applyPresentationTransform(
-                to: restCenter,
+            let (restCenter, pose) = evaluateRootGridItemPose(
+                itemID: item.id,
+                slotIndex: slotIndex,
                 localIndex: local,
+                pageOffset: pageOffset,
+                metrics: metrics,
                 midX: midX,
                 midY: midY,
-                offscreenIconSize: metrics.iconSize,
                 applyScaleAndOffset: true,
                 applyMotion: true
             )

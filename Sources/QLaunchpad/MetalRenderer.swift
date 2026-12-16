@@ -2925,6 +2925,51 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         )
     }
 
+    func gridPageItemsSlice(
+        from items: [LaunchpadItem],
+        page: Int,
+        capacity: Int,
+        useCustomPaging: Bool
+    ) -> ArraySlice<LaunchpadItem> {
+        if useCustomPaging {
+            return store.rootItems(onPage: page)[...]
+        }
+        let start = page * capacity
+        let end = min(start + capacity, items.count)
+        guard start < end else { return [] }
+        return items[start..<end]
+    }
+
+    func evaluateRootGridItemPose(
+        itemID: String,
+        slotIndex: Int,
+        localIndex: Int,
+        pageOffset: Double,
+        metrics: GridMetrics,
+        midX: CGFloat,
+        midY: CGFloat,
+        applyScaleAndOffset: Bool,
+        applyMotion: Bool,
+        openingAppOpacity: Float? = nil,
+        ignoreVisualSlot: Bool = false
+    ) -> (restCenter: CGPoint, pose: IconPresentationPose) {
+        let visualIndex = ignoreVisualSlot
+            ? Double(slotIndex)
+            : (reorderVisualSlots[itemID] ?? Double(slotIndex))
+        let restCenter = metrics.iconCenter(globalIndex: visualIndex, pageOffset: pageOffset)
+        let pose = applyPresentationTransform(
+            to: restCenter,
+            localIndex: localIndex,
+            midX: midX,
+            midY: midY,
+            offscreenIconSize: metrics.iconSize,
+            applyScaleAndOffset: applyScaleAndOffset,
+            applyMotion: applyMotion,
+            openingAppOpacity: openingAppOpacity
+        )
+        return (restCenter, pose)
+    }
+
     func buildGrid(
         items: [LaunchpadItem],
         pageOffset: Double,
@@ -3063,15 +3108,12 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         var pileIconDraws: [(layer: Int, texture: MTLTexture, nextTexture: MTLTexture, sprite: SpriteInstance)] = []
 
         for page in first...last {
-            let pageItems: ArraySlice<LaunchpadItem>
-            if useCustomPaging {
-                pageItems = store.rootItems(onPage: page)[...]
-            } else {
-                let start = page * cap
-                let end = min(start + cap, items.count)
-                if start >= end { continue }
-                pageItems = items[start..<end]
-            }
+            let pageItems = gridPageItemsSlice(
+                from: items,
+                page: page,
+                capacity: cap,
+                useCustomPaging: useCustomPaging
+            )
             guard !pageItems.isEmpty else { continue }
             for (local, item) in pageItems.enumerated() {
                 let slotIndex = page * cap + local

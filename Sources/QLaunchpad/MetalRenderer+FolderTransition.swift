@@ -1297,20 +1297,6 @@ extension LaunchpadMetalView {
         let fullUV = SIMD4<Float>(0, 0, 1, 1)
         let miniSize = FolderPreviewLayout.miniSize(in: transition.sourceSize)
 
-        func previewGeometry(index: Int) -> (center: CGPoint, size: CGFloat) {
-            let rawCenter = FolderPreviewLayout.miniCenter(
-                index: index,
-                folderCenter: transition.sourceCenter,
-                folderSize: transition.sourceSize,
-                yIncreasesDown: true
-            )
-            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            let originX = ((rawCenter.x - miniSize * 0.5) * scale).rounded() / scale
-            let originY = ((rawCenter.y - miniSize * 0.5) * scale).rounded() / scale
-            let snappedSize = (miniSize * scale).rounded() / scale
-            return (CGPoint(x: originX + snappedSize * 0.5, y: originY + snappedSize * 0.5), snappedSize)
-        }
-
         let activePage = max(0, Int(round(transition.folderPageOffset)))
         let pageCapacity = cardMetrics.pageCapacity
         let pageStartIndex = activePage * pageCapacity
@@ -1398,7 +1384,12 @@ extension LaunchpadMetalView {
                     let item = transition.folderItems[index]
                     guard case .app(let app) = item else { continue }
                     guard !foregroundOwnedPreviewIDs.contains(app.id) else { continue }
-                    let geometry = previewGeometry(index: index)
+                    let geometry = folderPreviewMiniGeometry(
+                        index: index,
+                        transition: transition,
+                        miniSize: miniSize,
+                        snapScale: windowScale
+                    )
                     let drawnAlpha = alphaScale * previewProgress * currentFolderFade
                     if let iconSlice = iconTextures.cachedTexture(for: app), drawnAlpha > 0.002 {
                         iconDrawTextures.append(iconSlice.texture)
@@ -1417,6 +1408,27 @@ extension LaunchpadMetalView {
         }
     }
 
+
+    func folderPreviewMiniGeometry(
+        index: Int,
+        transition: FolderTransition,
+        miniSize: CGFloat,
+        snapScale: CGFloat?
+    ) -> (center: CGPoint, size: CGFloat) {
+        let rawCenter = FolderPreviewLayout.miniCenter(
+            index: index,
+            folderCenter: transition.sourceCenter,
+            folderSize: transition.sourceSize,
+            yIncreasesDown: true
+        )
+        guard let scale = snapScale else {
+            return (rawCenter, miniSize)
+        }
+        let originX = ((rawCenter.x - miniSize * 0.5) * scale).rounded() / scale
+        let originY = ((rawCenter.y - miniSize * 0.5) * scale).rounded() / scale
+        let snappedSize = (miniSize * scale).rounded() / scale
+        return (CGPoint(x: originX + snappedSize * 0.5, y: originY + snappedSize * 0.5), snappedSize)
+    }
 
     func folderTransitionItemPose(
         index: Int,
@@ -1439,22 +1451,12 @@ extension LaunchpadMetalView {
         let fromCenter: CGPoint
         let fromSize: CGFloat
         if isPreviewIcon {
-            let rawCenter = FolderPreviewLayout.miniCenter(
+            (fromCenter, fromSize) = folderPreviewMiniGeometry(
                 index: index,
-                folderCenter: transition.sourceCenter,
-                folderSize: transition.sourceSize,
-                yIncreasesDown: true
+                transition: transition,
+                miniSize: miniSize,
+                snapScale: snapScale
             )
-            if let scale = snapScale {
-                let originX = ((rawCenter.x - miniSize * 0.5) * scale).rounded() / scale
-                let originY = ((rawCenter.y - miniSize * 0.5) * scale).rounded() / scale
-                let snappedSize = (miniSize * scale).rounded() / scale
-                fromCenter = CGPoint(x: originX + snappedSize * 0.5, y: originY + snappedSize * 0.5)
-                fromSize = snappedSize
-            } else {
-                fromCenter = rawCenter
-                fromSize = miniSize
-            }
         } else {
             fromCenter = transition.sourceCenter
             fromSize = destination.iconSize * 0.18
