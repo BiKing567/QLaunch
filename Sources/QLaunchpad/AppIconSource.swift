@@ -4,6 +4,8 @@ import QLaunchpadCore
 
 final class AppIconSource: @unchecked Sendable {
     static let shared = AppIconSource()
+    // Serial: NSGraphicsContext / AppKit / CG icon drawing is not safe across concurrent workers.
+    static let rasterQueue = DispatchQueue(label: "com.qzrzz.qlaunchpad.icon-raster", qos: .userInitiated)
 
     private init() {}
 
@@ -13,6 +15,23 @@ final class AppIconSource: @unchecked Sendable {
         }
         let source = NSWorkspace.shared.icon(forFile: app.url.path)
         return (source.copy() as? NSImage) ?? source
+    }
+
+    func cachedCGImage(
+        for app: AppInfo,
+        appearanceName: String,
+        minPixelSize: Int
+    ) -> CGImage? {
+        if let custom = CustomIconStore.shared.cgImage(for: app),
+           custom.width >= minPixelSize,
+           custom.height >= minPixelSize {
+            return custom
+        }
+        return AppIconImageProvider.shared.cachedCGImage(
+            for: app,
+            appearanceName: appearanceName,
+            minPixelSize: minPixelSize
+        )
     }
 
     func cgImage(

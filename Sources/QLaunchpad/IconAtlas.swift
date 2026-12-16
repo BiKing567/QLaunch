@@ -151,11 +151,6 @@ final class IconTextureStore: @unchecked Sendable {
     private var inflightBakes = Set<CacheKey>()
     /// When non-nil, only these app IDs may be baked or retained (page window).
     private var allowedAppIDs: Set<String>?
-    // Serial: NSGraphicsContext / CG drawing is not safe across concurrent workers.
-    private let bakeQueue = DispatchQueue(
-        label: "com.qzrzz.qlaunchpad.icon-bake",
-        qos: .userInitiated
-    )
     private let bakeNotifyQueue = DispatchQueue(label: "com.qzrzz.qlaunchpad.icon-bake.notify")
     private var bakeNotifyScheduled = false
 
@@ -630,7 +625,7 @@ final class IconTextureStore: @unchecked Sendable {
         generation: UInt64,
         invalidateStaleRevisions: Bool
     ) {
-        bakeQueue.async { [weak self] in
+        AppIconSource.rasterQueue.async { [weak self] in
             guard let self else { return }
             let currentRevision = CustomIconStore.shared.iconRevision(for: app)
             self.cacheLock.lock()
@@ -811,6 +806,15 @@ final class IconTextureStore: @unchecked Sendable {
 
     private func drawIcon(app: AppInfo, into context: CGContext, pixelSize px: Int, appearance: NSAppearance) {
         context.clear(CGRect(x: 0, y: 0, width: px, height: px))
+        if let cached = AppIconSource.shared.cachedCGImage(
+            for: app,
+            appearanceName: appearance.name.rawValue,
+            minPixelSize: px
+        ) {
+            context.interpolationQuality = .high
+            context.draw(cached, in: CGRect(x: 0, y: 0, width: px, height: px))
+            return
+        }
         let image = AppIconSource.shared.image(for: app, size: CGFloat(px))
 
         NSGraphicsContext.saveGraphicsState()

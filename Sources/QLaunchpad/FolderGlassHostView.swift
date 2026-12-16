@@ -216,14 +216,9 @@ final class AppIconImageProvider: @unchecked Sendable {
         let appearanceName: String
         let revision: UInt64
     }
-    private var cache = BoundedLRUCache<CacheKey, CGImage>(capacity: 200, costLimit: 48 * 1024 * 1024)
-    private let queue = DispatchQueue(label: "com.qzrzz.qlaunchpad.preview-load", qos: .userInitiated)
+    private var cache = BoundedLRUCache<CacheKey, CGImage>(capacity: 200, costLimit: 32 * 1024 * 1024)
     private let lock = NSLock()
-    private struct InflightRequest {
-        let id: UUID
-        var callbacks: [@MainActor (CGImage?) -> Void]
-    }
-    private var inflightCallbacks: [CacheKey: InflightRequest] = [:]
+    private var inflight = InflightDeduplicator<CacheKey, @MainActor (CGImage?) -> Void>()
     private var requestEpoch: UInt64 = 0
     private var appearanceState = AppearanceGenerationState()
     private let cacheVersionLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
@@ -244,7 +239,7 @@ final class AppIconImageProvider: @unchecked Sendable {
             lock.unlock()
             return
         }
-        inflightCallbacks.removeAll()
+        inflight.cancelAll()
         requestEpoch &+= 1
         lock.unlock()
         bumpCacheVersion()
@@ -253,7 +248,7 @@ final class AppIconImageProvider: @unchecked Sendable {
     func setTargetAppearance(_ appearance: NSAppearance, generation: UInt64) {
         lock.lock()
         appearanceState.setTarget(appearance, generation: generation)
-        inflightCallbacks.removeAll()
+        inflight.cancelAll()
         requestEpoch &+= 1
         lock.unlock()
         bumpCacheVersion()
@@ -266,7 +261,7 @@ final class AppIconImageProvider: @unchecked Sendable {
 
         let readyPaths = Set(cache.keys(where: { $0.appearanceName == name }).map(\.path))
         cache.removeWhere { $0.appearanceName != name && readyPaths.contains($0.path) }
-        inflightCallbacks.removeAll()
+        inflight.cancelAll()
         requestEpoch &+= 1
         lock.unlock()
         bumpCacheVersion()
@@ -278,6 +273,23 @@ final class AppIconImageProvider: @unchecked Sendable {
 
     func hasCachedCGImage(for app: AppInfo, appearanceName: String? = nil) -> Bool {
         cachedCGImage(for: app, appearanceName: appearanceName, allowFallback: false) != nil
+    }
+
+    func cachedCGImage(
+        for app: AppInfo,
+        appearanceName: String,
+        minPixelSize: Int
+    ) -> CGImage? {
+        let revision = CustomIconStore.shared.iconRevision(for: app)
+        lock.lock()
+        defer { lock.unlock() }
+        let key = cacheKey(for: app, appearanceName: appearanceName, revision: revision)
+        guard let exact = cache.get(key),
+              exact.width >= minPixelSize,
+              exact.height >= minPixelSize else {
+            return nil
+        }
+        return exact
     }
 
     func cachedCGImage(
@@ -374,21 +386,17 @@ final class AppIconImageProvider: @unchecked Sendable {
             return
         }
 
-        if var request = inflightCallbacks[key] {
-            request.callbacks.append(completion)
-            inflightCallbacks[key] = request
+        guard let requestID = inflight.beginOrJoin(key: key, callback: completion) else {
             lock.unlock()
             return
         }
-        let requestID = UUID()
-        inflightCallbacks[key] = InflightRequest(id: requestID, callbacks: [completion])
         lock.unlock()
 
-        queue.async { [weak self] in
+        AppIconSource.rasterQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
             guard self.appearanceState.generation == reqGen, self.requestEpoch == epoch,
-                  self.inflightCallbacks[key]?.id == requestID else {
+                  self.inflight.isCurrent(key: key, id: requestID) else {
                 self.lock.unlock()
                 return
             }
@@ -405,11 +413,10 @@ final class AppIconImageProvider: @unchecked Sendable {
 
             self.lock.lock()
             guard self.appearanceState.generation == reqGen, self.requestEpoch == epoch,
-                  self.inflightCallbacks[key]?.id == requestID else {
+                  let pending = self.inflight.complete(key: key, id: requestID) else {
                 self.lock.unlock()
                 return
             }
-            let pending = self.inflightCallbacks.removeValue(forKey: key)?.callbacks ?? []
             self.lock.unlock()
 
             DispatchQueue.main.async { [weak self] in
@@ -472,7 +479,7 @@ final class AppIconImageProvider: @unchecked Sendable {
     func clear() {
         lock.lock()
         cache.removeAll()
-        inflightCallbacks.removeAll()
+        inflight.cancelAll()
         requestEpoch &+= 1
         lock.unlock()
         bumpCacheVersion()
