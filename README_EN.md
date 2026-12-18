@@ -16,7 +16,7 @@
   <b>This branch is based on <a href="https://github.com/qzrzz/QLaunch">qzrzz/QLaunch</a>, featuring deep refactorings and optimizations for trackpad gestures, animation continuity, and stability.</b>
 </p>
 
-- 📦 **Download Latest Release**: [BiKing567/QLaunch Releases (V1.5.1)](https://github.com/BiKing567/QLaunch/releases)
+- 📦 **Download Latest Release**: [BiKing567/QLaunch Releases (V1.5.2)](https://github.com/BiKing567/QLaunch/releases)
 - 🏠 **Original Project Homepage**: [https://qzrzz.com/QLaunch/](https://qzrzz.com/QLaunch/)
 - 🔗 **Original Project Repository**: [https://github.com/qzrzz/QLaunch](https://github.com/qzrzz/QLaunch)
 
@@ -30,6 +30,12 @@
 ## 🌟 Key Improvements & Features in this Fork
 
 Built upon the excellent foundation of the original QLaunch, this fork deeply addresses multi-finger trackpad gestures, micro-interaction animation details, and system compatibility:
+
+### ⚡ Batched Metal Rendering, Gesture Fixes & Custom Icon Hot-Switching (V1.5.2)
+- **Metal Rendering & Memory Pipeline Overhaul**: Introduced chunked 2D texture arrays for batched icon draws, hidden-state main swapchain release, purgeable icon textures, and framebuffer compression; unified single-track folder depth blur, multi-display refresh-rate tracking, serial icon rasterization, and bounded LRU caches.
+- **Trackpad Gesture & Interaction Fixes**: Fixed fast two-finger trackpad paging wrap-around, momentum preemption, and diagonal axis lock; prevented three-finger drag from accidentally triggering four-finger pinch, and fixed custom pagination animation hit-testing and Settings window focus.
+- **Adaptive Custom Icon Contrast & Instant Hot-Switching**: Added luminance/chroma contrast analysis for transparent custom icons to prevent dark/light plate blending; eliminated lazy staging decode and multi-layer cache invalidation gaps so changing, pasting, or resetting custom icons (including folder previews) takes effect immediately without restarting.
+- **Layout Import/Export & Verification Hardening**: Improved layout import/export format handling, removed unused Sparkle bundling overhead, and added end-to-end custom icon & GPU texture readback tests.
 
 ### 🛠️ Folder Lifecycle Stability, Thumbnail Handover & CLI Custom Paging Fixes (V1.5.1)
 - **Folder Exit & Reopen Lifecycle Fixes**: Fixed page-flip freezes and unresponsive clicks when dismissing Launchpad directly from an open folder and reopening, backed by a sustained low-frequency redraw retry gate until a root frame actually presents.
