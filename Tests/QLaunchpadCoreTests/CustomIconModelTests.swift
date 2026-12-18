@@ -56,4 +56,105 @@ final class CustomIconModelTests: XCTestCase {
             specificAppID
         )
     }
+
+    func testTargetKeyFallsBackToAppIDWhenBundleIdentifierIsEmpty() {
+        XCTAssertEqual(
+            CustomIconManifestStore.targetKey(
+                appID: "com.example.app#/Applications/App.app",
+                bundleIdentifier: "",
+                preferAppID: false
+            ),
+            "com.example.app#/Applications/App.app"
+        )
+        XCTAssertEqual(
+            CustomIconManifestStore.targetKey(
+                appID: "com.example.app#/Applications/App.app",
+                bundleIdentifier: "com.example.app",
+                preferAppID: false
+            ),
+            "com.example.app"
+        )
+        XCTAssertEqual(
+            CustomIconManifestStore.targetKey(
+                appID: "com.example.app#/Applications/App.app",
+                bundleIdentifier: "com.example.app",
+                preferAppID: true
+            ),
+            "com.example.app#/Applications/App.app"
+        )
+    }
+
+    func testRemovingShadowedAppIDOverrideResolvesNewlyCommittedBundleIcon() {
+        let appID = "com.example.app#/Applications/App.app"
+        let bundleID = "com.example.app"
+        var manifest = CustomIconManifest()
+        manifest.icons[appID] = CustomIconRecord(fileName: "old-specific.png")
+        manifest.icons[bundleID] = CustomIconRecord(fileName: "new-bundle.png")
+
+        let removed = CustomIconManifestStore.removeShadowedAppIDOverride(
+            appID: appID,
+            bundleIdentifier: bundleID,
+            committedKey: bundleID,
+            in: &manifest
+        )
+
+        XCTAssertEqual(removed, appID)
+        XCTAssertNil(manifest.icons[appID])
+        XCTAssertEqual(
+            CustomIconManifestStore.resolveMatchedKey(
+                appID: appID,
+                bundleIdentifier: bundleID,
+                in: manifest
+            ),
+            bundleID
+        )
+    }
+
+    func testRemovalKeysIncludeBothAppIDAndBundleIdentifier() {
+        let appID = "com.example.app#/Applications/App.app"
+        let bundleID = "com.example.app"
+        var manifest = CustomIconManifest()
+        manifest.icons[appID] = CustomIconRecord(fileName: "specific.png")
+        manifest.icons[bundleID] = CustomIconRecord(fileName: "bundle.png")
+
+        let keys = CustomIconManifestStore.removalKeys(
+            appID: appID,
+            bundleIdentifier: bundleID,
+            matching: manifest
+        )
+
+        XCTAssertEqual(Set(keys), Set([appID, bundleID]))
+    }
+
+    func testAffectedKeysAndRevisionsNeverUseEmptyKeysAndStrictlyIncrease() {
+        let appID = "com.example.app#/Applications/App.app"
+        let keys = CustomIconManifestStore.affectedKeys(
+            appID: appID,
+            bundleIdentifier: "",
+            targetKey: appID
+        )
+        XCTAssertEqual(keys, [appID])
+        XCTAssertFalse(keys.contains(""))
+
+        var latest: UInt64 = 3
+        var revisions: [String: UInt64] = [:]
+        let first = CustomIconManifestStore.bumpRevisions(
+            latestRevision: &latest,
+            revisions: &revisions,
+            keys: keys
+        )
+        let second = CustomIconManifestStore.bumpRevisions(
+            latestRevision: &latest,
+            revisions: &revisions,
+            keys: keys
+        )
+
+        XCTAssertEqual(first, 4)
+        XCTAssertEqual(second, 5)
+        XCTAssertGreaterThan(second, first)
+        XCTAssertEqual(revisions[appID], second)
+        XCTAssertTrue(CustomIconManifestStore.isStaleCustomIconRevision(first, keepingRevision: second))
+        XCTAssertFalse(CustomIconManifestStore.isStaleCustomIconRevision(second, keepingRevision: second))
+        XCTAssertTrue(CustomIconManifestStore.isStaleCustomIconRevision(second, keepingRevision: nil))
+    }
 }

@@ -163,6 +163,9 @@ struct IconPrewarmSignature: Equatable, Sendable {
     let layout: String
     /// Point-size changes can invalidate every texture without changing quality.
     let pixelSize: Int
+    /// Global custom icon changes (including reset-all) alter baked pixels even
+    /// when catalog/appearance/layout stay the same.
+    let customIconGlobalRevision: UInt64
 }
 
 /// Reusable GPU storage for one in-flight frame. A slot is not written again
@@ -1340,7 +1343,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     }
 
     @objc func iconTexturesUpdated() {
-        guard !isHoldingPresentationPrime else { return }
+        guard !isHoldingPresentationPrime, !isHiddenSwapchainReleased else { return }
         if pendingTargetAppearance != nil {
             checkAndStartAppearanceCrossfadeIfNeeded(now: CACurrentMediaTime())
         }
@@ -1352,24 +1355,66 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         startDisplayLink()
     }
 
-    @objc func customIconsChanged(_ notification: Notification) {
-        if let bundleID = notification.userInfo?["bundleIdentifier"] as? String {
-            let matchingApps = store.apps.filter { $0.bundleIdentifier == bundleID }
-            for app in matchingApps {
-                iconTextures.refreshCustomIcon(for: app)
+    private func visibleCustomIconAppIDs() -> Set<String> {
+        var ids = Set<String>()
+        let (visibleApps, folderPreviewApps) = currentVisibleAppInfos()
+        ids.formUnion(visibleApps.map(\.id))
+        ids.formUnion(folderPreviewApps.map(\.id))
+        if let openedID = store.openedFolderID, let folder = store.folder(withID: openedID) {
+            ids.formUnion(folder.appIDs)
+        }
+        for item in displayedItems {
+            switch item {
+            case .app(let app):
+                ids.insert(app.id)
+            case .folder(let folder):
+                ids.formUnion(store.folder(withID: folder.id)?.appIDs ?? folder.appIDs)
             }
-        } else if let appID = notification.userInfo?["appID"] as? String {
-            if let app = store.app(withID: appID) {
-                iconTextures.refreshCustomIcon(for: app)
-            } else {
+        }
+        return ids
+    }
+
+    @objc func customIconsChanged(_ notification: Notification) {
+        let isGlobalChange = notification.userInfo == nil
+        if isGlobalChange {
+            iconTextures.clear()
+            AppIconImageProvider.shared.clear()
+            FolderPreviewCompositeCache.shared.clear()
+        } else {
+            let bundleID = (notification.userInfo?["bundleIdentifier"] as? String) ?? ""
+            let appID = (notification.userInfo?["appID"] as? String) ?? ""
+            var matchingApps: [AppInfo] = []
+            var seen = Set<String>()
+            if !bundleID.isEmpty {
+                for app in store.apps where app.bundleIdentifier == bundleID {
+                    if seen.insert(app.id).inserted {
+                        matchingApps.append(app)
+                    }
+                }
+            }
+            if !appID.isEmpty, let app = store.app(withID: appID), seen.insert(app.id).inserted {
+                matchingApps.append(app)
+            }
+            if matchingApps.isEmpty, !appID.isEmpty {
                 iconTextures.invalidate(for: appID)
             }
-        } else {
-            iconTextures.clear()
+            let visibleIDs = visibleCustomIconAppIDs()
+            let usesLazyLoading = IconRenderQuality.current.usesLazyTextureLoading
+            for app in matchingApps {
+                AppIconImageProvider.shared.invalidate(for: app)
+                FolderPreviewCompositeCache.shared.invalidate(for: app.id)
+                let forceBake = !usesLazyLoading || visibleIDs.contains(app.id)
+                iconTextures.refreshCustomIcon(for: app, forceBake: forceBake)
+            }
         }
-        if store.openedFolderID != nil, IconRenderQuality.current == .quality, folderTransition == nil, !isAppearanceCrossfadeActive, pendingTargetAppearance == nil {
+        resourcePrewarmSignature = nil
+        if store.openedFolderID != nil, IconRenderQuality.current == .quality, folderTransition == nil, !isAppearanceCrossfadeActive, pendingTargetAppearance == nil, !isHiddenSwapchainReleased {
             syncFolderDepthBackdropIfNeeded()
         }
+        if isGlobalChange, !isHiddenSwapchainReleased, window?.isVisible == true {
+            scheduleResourcePrewarmingIfNeeded(prune: IconRenderQuality.current.usesLazyTextureLoading)
+        }
+        guard !isHiddenSwapchainReleased, window?.isVisible == true else { return }
         needsDisplay = true
         startDisplayLink()
     }

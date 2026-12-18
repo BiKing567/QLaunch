@@ -9,9 +9,14 @@ final class AppIconSource: @unchecked Sendable {
 
     private init() {}
 
-    func image(for app: AppInfo, size: CGFloat = 512, appearance: NSAppearance? = nil) -> NSImage {
+    func image(
+        for app: AppInfo,
+        size: CGFloat = 512,
+        appearance: NSAppearance? = nil,
+        customIconStore: CustomIconStore = .shared
+    ) -> NSImage {
         let isDark = appearance.map { CustomAppIconRenderer.isDarkAppearanceName($0.name.rawValue) }
-        if let custom = CustomIconStore.shared.renderedImage(for: app, isDark: isDark, size: size) {
+        if let custom = customIconStore.renderedImage(for: app, isDark: isDark, size: size) {
             return custom
         }
         let source = NSWorkspace.shared.icon(forFile: app.url.path)
@@ -21,9 +26,10 @@ final class AppIconSource: @unchecked Sendable {
     func cachedCGImage(
         for app: AppInfo,
         appearanceName: String,
-        minPixelSize: Int
+        minPixelSize: Int,
+        customIconStore: CustomIconStore = .shared
     ) -> CGImage? {
-        if let custom = CustomIconStore.shared.renderedCGImage(
+        if let custom = customIconStore.renderedCGImage(
             for: app,
             appearanceName: appearanceName,
             pixelSize: max(minPixelSize, 512)
@@ -40,11 +46,12 @@ final class AppIconSource: @unchecked Sendable {
     func cgImage(
         for app: AppInfo,
         appearance: NSAppearance? = nil,
-        allowFallback: Bool = true
+        allowFallback: Bool = true,
+        customIconStore: CustomIconStore = .shared
     ) -> CGImage? {
         let isDark = appearance.map { CustomAppIconRenderer.isDarkAppearanceName($0.name.rawValue) }
             ?? CustomIconStore.currentSystemIsDark()
-        if let custom = CustomIconStore.shared.renderedCGImage(for: app, isDark: isDark, pixelSize: 512) {
+        if let custom = customIconStore.renderedCGImage(for: app, isDark: isDark, pixelSize: 512) {
             return custom
         }
         return AppIconImageProvider.shared.cgImage(

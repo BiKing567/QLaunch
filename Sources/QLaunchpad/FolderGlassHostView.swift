@@ -57,7 +57,8 @@ final class FolderPreviewCompositeCache {
         scale: CGFloat,
         displayMembers: [AppInfo],
         incomingDropAppID: String?,
-        appearanceName: String
+        appearanceName: String,
+        customIconStore: CustomIconStore = .shared
     ) -> PreviewKey {
         let pxW = max(1, Int((Self.canonicalPlatePt * scale).rounded()))
         let pxH = pxW
@@ -67,7 +68,7 @@ final class FolderPreviewCompositeCache {
             MemberKey(
                 id: $0.id,
                 sourcePath: $0.resourceSourcePath,
-                iconRevision: CustomIconStore.shared.iconRevision(for: $0)
+                iconRevision: customIconStore.iconRevision(for: $0)
             )
         }
         return PreviewKey(
@@ -88,7 +89,8 @@ final class FolderPreviewCompositeCache {
         displayMembers: [AppInfo],
         incomingDropAppID: String?,
         appearanceName: String,
-        imagesByID: [String: CGImage]
+        imagesByID: [String: CGImage],
+        customIconStore: CustomIconStore = .shared
     ) -> CGImage? {
         guard !displayMembers.isEmpty, boundsSize.width >= 1, boundsSize.height >= 1 else {
             return nil
@@ -99,7 +101,8 @@ final class FolderPreviewCompositeCache {
             scale: scale,
             displayMembers: displayMembers,
             incomingDropAppID: incomingDropAppID,
-            appearanceName: appearanceName
+            appearanceName: appearanceName,
+            customIconStore: customIconStore
         )
         if let cached = previewCache.get(key) {
             return cached
@@ -222,6 +225,7 @@ final class AppIconImageProvider: @unchecked Sendable {
     private var requestEpoch: UInt64 = 0
     private var appearanceState = AppearanceGenerationState()
     private let cacheVersionLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let customIconStore: CustomIconStore
 
     var cacheVersion: UInt64 {
         cacheVersionLock.withLock { $0 }
@@ -231,7 +235,9 @@ final class AppIconImageProvider: @unchecked Sendable {
         cacheVersionLock.withLock { $0 &+= 1 }
     }
 
-    private init() {}
+    init(customIconStore: CustomIconStore = .shared) {
+        self.customIconStore = customIconStore
+    }
 
     func setAppearance(_ appearance: NSAppearance) {
         lock.lock()
@@ -248,6 +254,16 @@ final class AppIconImageProvider: @unchecked Sendable {
     func setTargetAppearance(_ appearance: NSAppearance, generation: UInt64) {
         lock.lock()
         appearanceState.setTarget(appearance, generation: generation)
+        inflight.cancelAll()
+        requestEpoch &+= 1
+        lock.unlock()
+        bumpCacheVersion()
+    }
+
+    func invalidate(for app: AppInfo) {
+        let path = app.url.path
+        lock.lock()
+        cache.removeWhere { $0.path == path }
         inflight.cancelAll()
         requestEpoch &+= 1
         lock.unlock()
@@ -280,7 +296,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         appearanceName: String,
         minPixelSize: Int
     ) -> CGImage? {
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = customIconStore.iconRevision(for: app)
         lock.lock()
         defer { lock.unlock() }
         let key = cacheKey(for: app, appearanceName: appearanceName, revision: revision)
@@ -297,7 +313,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         appearanceName: String? = nil,
         allowFallback: Bool = true
     ) -> CGImage? {
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = customIconStore.iconRevision(for: app)
         lock.lock()
         let name = appearanceName ?? appearanceState.currentAppearanceName
         let key = cacheKey(for: app, appearanceName: name, revision: revision)
@@ -308,12 +324,12 @@ final class AppIconImageProvider: @unchecked Sendable {
         let epoch = requestEpoch
         lock.unlock()
 
-        if let custom = CustomIconStore.shared.renderedCGImage(for: app, appearanceName: name, pixelSize: 256) {
+        if let custom = customIconStore.renderedCGImage(for: app, appearanceName: name, pixelSize: 256) {
             return cacheImage(custom, for: app, key: key, revision: revision, epoch: epoch)
         }
 
         guard allowFallback else { return nil }
-        guard CustomIconStore.shared.iconRevision(for: app) == revision else { return nil }
+        guard customIconStore.iconRevision(for: app) == revision else { return nil }
         lock.lock()
         defer { lock.unlock() }
         guard requestEpoch == epoch else { return nil }
@@ -325,7 +341,7 @@ final class AppIconImageProvider: @unchecked Sendable {
     /// if `allowCreate` is true (non-animation contexts). In animation frames,
     /// pass `allowCreate: false` to avoid blocking the main thread.
     func cgImage(for app: AppInfo, appearanceName: String? = nil, allowCreate: Bool = true) -> CGImage? {
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = customIconStore.iconRevision(for: app)
         lock.lock()
         let name = appearanceName ?? appearanceState.currentAppearanceName
         let key = cacheKey(for: app, appearanceName: name, revision: revision)
@@ -337,7 +353,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         let appAppearance = (appearanceName != nil ? NSAppearance(named: NSAppearance.Name(name)) : nil) ?? appearanceState.currentAppearance
         lock.unlock()
 
-        if let custom = CustomIconStore.shared.renderedCGImage(for: app, appearanceName: name, pixelSize: 256) {
+        if let custom = customIconStore.renderedCGImage(for: app, appearanceName: name, pixelSize: 256) {
             return cacheImage(custom, for: app, key: key, revision: revision, epoch: epoch)
         }
 
@@ -366,7 +382,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         generation: UInt64? = nil,
         completion: @escaping @MainActor (CGImage?) -> Void
     ) {
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = customIconStore.iconRevision(for: app)
         lock.lock()
         let targetApp = appearance ?? appearanceState.activeBakeAppearance
         let targetName = targetApp.name.rawValue
@@ -430,7 +446,7 @@ final class AppIconImageProvider: @unchecked Sendable {
     }
 
     private func isCurrentRequest(epoch: UInt64, app: AppInfo, revision: UInt64) -> Bool {
-        guard CustomIconStore.shared.iconRevision(for: app) == revision else { return false }
+        guard customIconStore.iconRevision(for: app) == revision else { return false }
         lock.lock()
         defer { lock.unlock() }
         return requestEpoch == epoch
@@ -444,7 +460,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         epoch: UInt64
     ) -> CGImage? {
         var cg: CGImage?
-        if let custom = CustomIconStore.shared.renderedCGImage(
+        if let custom = customIconStore.renderedCGImage(
             for: app,
             appearanceName: appearance.name.rawValue,
             pixelSize: 256
@@ -470,7 +486,7 @@ final class AppIconImageProvider: @unchecked Sendable {
         revision: UInt64,
         epoch: UInt64
     ) -> CGImage? {
-        guard CustomIconStore.shared.iconRevision(for: app) == revision else { return nil }
+        guard customIconStore.iconRevision(for: app) == revision else { return nil }
         lock.lock()
         defer { lock.unlock() }
         guard requestEpoch == epoch else { return nil }
@@ -1154,6 +1170,7 @@ private final class FolderGlassPlateItemView: NSView {
         let requestGen = previewRequestGeneration
 
         let previousDisplayMemberIDs = currentDisplayMemberIDs
+        let previousMemberRevisions = previewState.memberRevisions
         let previousAppearanceName = previewState.appearanceName
         let previousLoadedImages = loadedMemberImages
         let canRetainExistingImages = previousDisplayMemberIDs == memberIDs
@@ -1197,7 +1214,12 @@ private final class FolderGlassPlateItemView: NSView {
                 layer.frame = CGRect(x: originX, y: originY, width: snappedSize, height: snappedSize)
                 layer.contentsScale = scale
 
-                let canRetainExistingImage = (canRetainExistingImages || (index < previousDisplayMemberIDs.count && previousDisplayMemberIDs[index] == app.id && previousAppearanceName == appearanceName)) && previousLoadedImages[app.id] != nil
+                let hasSameMemberRevision = index < previousMemberRevisions.count
+                    && index < currentRevisions.count
+                    && previousMemberRevisions[index] == currentRevisions[index]
+                let canRetainExistingImage = hasSameMemberRevision
+                    && (canRetainExistingImages || (index < previousDisplayMemberIDs.count && previousDisplayMemberIDs[index] == app.id && previousAppearanceName == appearanceName))
+                    && previousLoadedImages[app.id] != nil
 
                 let isTargetImageCached = AppIconImageProvider.shared.hasCachedCGImage(for: app, appearanceName: appearanceName)
 

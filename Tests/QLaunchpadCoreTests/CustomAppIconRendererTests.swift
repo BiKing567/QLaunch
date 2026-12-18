@@ -147,6 +147,135 @@ final class CustomAppIconRendererTests: XCTestCase {
         XCTAssertLessThan(topPlate.g, 100)
     }
 
+    func testBlackMonochromeLogoOnTransparentInvertsOnDarkBaseInDarkMode() throws {
+        // 256x256 transparent canvas with a wide black monochrome logo centered inside
+        let src = try makeTestCGImage(width: 256, height: 256) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 256, height: 256))
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+            ctx.fill(CGRect(x: 68, y: 93, width: 120, height: 70))
+        }
+
+        let light = try XCTUnwrap(CustomAppIconRenderer.render(src, pixelSize: 256, isDark: false))
+        let dark = try XCTUnwrap(CustomAppIconRenderer.render(src, pixelSize: 256, isDark: true))
+
+        let lightPixels = try extractRGBA(from: light)
+        let darkPixels = try extractRGBA(from: dark)
+
+        // Light Mode remains black logo on white plate
+        let lightLogo = pixel(atX: 128, y: 128, in: lightPixels, width: 256)
+        XCTAssertEqual(lightLogo.a, 255)
+        XCTAssertLessThan(lightLogo.r, 40)
+        XCTAssertEqual(pixel(atX: 128, y: 42, in: lightPixels, width: 256), RGBA(r: 255, g: 255, b: 255, a: 255))
+
+        // Dark Mode keeps the dark plate but inverts the black logo to bright artwork
+        let darkLogo = pixel(atX: 128, y: 128, in: darkPixels, width: 256)
+        XCTAssertEqual(darkLogo.a, 255)
+        XCTAssertGreaterThan(darkLogo.r, 200)
+        XCTAssertGreaterThan(darkLogo.g, 200)
+        XCTAssertGreaterThan(darkLogo.b, 200)
+        XCTAssertEqual(pixel(atX: 128, y: 42, in: darkPixels, width: 256), RGBA(r: 0, g: 0, b: 0, a: 255))
+    }
+
+    func testWhiteMonochromeLogoOnTransparentInvertsOnLightBaseInLightMode() throws {
+        // 256x256 transparent canvas with a wide white monochrome logo centered inside
+        let src = try makeTestCGImage(width: 256, height: 256) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 256, height: 256))
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 68, y: 93, width: 120, height: 70))
+        }
+
+        let light = try XCTUnwrap(CustomAppIconRenderer.render(src, pixelSize: 256, isDark: false))
+        let dark = try XCTUnwrap(CustomAppIconRenderer.render(src, pixelSize: 256, isDark: true))
+
+        let lightPixels = try extractRGBA(from: light)
+        let darkPixels = try extractRGBA(from: dark)
+
+        // Light Mode keeps the white plate but inverts the white logo to dark artwork
+        let lightLogo = pixel(atX: 128, y: 128, in: lightPixels, width: 256)
+        XCTAssertEqual(lightLogo.a, 255)
+        XCTAssertLessThan(lightLogo.r, 40)
+        XCTAssertLessThan(lightLogo.g, 40)
+        XCTAssertLessThan(lightLogo.b, 40)
+        XCTAssertEqual(pixel(atX: 128, y: 42, in: lightPixels, width: 256), RGBA(r: 255, g: 255, b: 255, a: 255))
+
+        // Dark Mode remains white logo on black plate
+        let darkLogo = pixel(atX: 128, y: 128, in: darkPixels, width: 256)
+        XCTAssertEqual(darkLogo.a, 255)
+        XCTAssertGreaterThan(darkLogo.r, 200)
+        XCTAssertEqual(pixel(atX: 128, y: 42, in: darkPixels, width: 256), RGBA(r: 0, g: 0, b: 0, a: 255))
+    }
+
+    func testFullBleedBlackShapeWithTransparentCutoutUsesWhiteBaseInDarkMode() throws {
+        // Opaque black full-bleed square with a transparent center cutout
+        let src = try makeTestCGImage(width: 200, height: 200) { ctx in
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+            ctx.clear(CGRect(x: 60, y: 60, width: 80, height: 80))
+        }
+
+        let dark = try XCTUnwrap(CustomAppIconRenderer.render(src, pixelSize: 256, isDark: true))
+        let darkPixels = try extractRGBA(from: dark)
+
+        // Center cutout must contrast against the black body rather than matching it
+        let center = pixel(atX: 128, y: 128, in: darkPixels, width: 256)
+        XCTAssertEqual(center.a, 255)
+        XCTAssertGreaterThan(center.r, 240)
+        XCTAssertGreaterThan(center.g, 240)
+        XCTAssertGreaterThan(center.b, 240)
+
+        let edge = pixel(atX: 128, y: 36, in: darkPixels, width: 256)
+        XCTAssertLessThan(edge.r, 40)
+        XCTAssertLessThan(edge.g, 40)
+        XCTAssertLessThan(edge.b, 40)
+    }
+
+    func testFullBleedWhiteShapeWithTransparentCutoutUsesBlackBaseInLightMode() throws {
+        // Opaque white full-bleed square with a transparent center cutout
+        let src = try makeTestCGImage(width: 200, height: 200) { ctx in
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+            ctx.clear(CGRect(x: 60, y: 60, width: 80, height: 80))
+        }
+
+        let light = try XCTUnwrap(CustomAppIconRenderer.render(src, pixelSize: 256, isDark: false))
+        let lightPixels = try extractRGBA(from: light)
+
+        // Center cutout must contrast against the white body rather than matching it
+        let center = pixel(atX: 128, y: 128, in: lightPixels, width: 256)
+        XCTAssertEqual(center.a, 255)
+        XCTAssertLessThan(center.r, 40)
+        XCTAssertLessThan(center.g, 40)
+        XCTAssertLessThan(center.b, 40)
+
+        let edge = pixel(atX: 128, y: 36, in: lightPixels, width: 256)
+        XCTAssertGreaterThan(edge.r, 240)
+        XCTAssertGreaterThan(edge.g, 240)
+        XCTAssertGreaterThan(edge.b, 240)
+    }
+
+    func testDarkColoredLogoOnTransparentUsesLightBaseInDarkMode() throws {
+        // Very dark navy (non-monochrome) wide logo on transparent canvas
+        let src = try makeTestCGImage(width: 256, height: 256) { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 256, height: 256))
+            ctx.setFillColor(CGColor(red: 0.02, green: 0.04, blue: 0.18, alpha: 1))
+            ctx.fill(CGRect(x: 68, y: 93, width: 120, height: 70))
+        }
+
+        let dark = try XCTUnwrap(CustomAppIconRenderer.render(src, pixelSize: 256, isDark: true))
+        let darkPixels = try extractRGBA(from: dark)
+
+        // Base flips to light so the dark blue artwork remains visible in its original hue
+        let bg = pixel(atX: 128, y: 42, in: darkPixels, width: 256)
+        XCTAssertGreaterThan(bg.r, 240)
+        XCTAssertGreaterThan(bg.g, 240)
+        XCTAssertGreaterThan(bg.b, 240)
+
+        let logo = pixel(atX: 128, y: 128, in: darkPixels, width: 256)
+        XCTAssertEqual(logo.a, 255)
+        XCTAssertGreaterThan(logo.b, logo.r + 15)
+        XCTAssertGreaterThan(logo.b, 25)
+    }
+
     // MARK: - Helpers
 
     private func makeTestCGImage(width: Int, height: Int, draw: (CGContext) -> Void) throws -> CGImage {

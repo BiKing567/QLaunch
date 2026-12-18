@@ -1381,7 +1381,7 @@ extension LaunchpadMetalView {
         presentAlert(
             title: app.name,
             informativeText: L10n.tr("context.appInfo", version, app.bundleIdentifier, app.url.path),
-            icon: NSWorkspace.shared.icon(forFile: app.url.path)
+            icon: AppIconSource.shared.image(for: app, size: 128)
         )
     }
 
@@ -1490,7 +1490,9 @@ extension LaunchpadMetalView {
             guard let self else { return }
             switch result {
             case .success(let staged):
-                CustomIconStore.shared.commitCustomIcon(staged: staged, for: app)
+                if !CustomIconStore.shared.commitCustomIcon(staged: staged, for: app) {
+                    self.presentAlert(title: L10n.tr("error.icon.generate"))
+                }
             case .failure(let error):
                 self.presentAlert(
                     title: L10n.tr("error.icon.invalidImage"),

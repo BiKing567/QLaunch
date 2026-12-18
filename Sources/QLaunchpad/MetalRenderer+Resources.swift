@@ -137,7 +137,8 @@ extension LaunchpadMetalView {
             page: -1,
             quality: quality.rawValue,
             layout: preset.rawValue,
-            pixelSize: preset.iconPixelSize(for: quality)
+            pixelSize: preset.iconPixelSize(for: quality),
+            customIconGlobalRevision: CustomIconStore.shared.globalRevision
         )
         // Unrestricted baking — always clear the allow-list first so a previous
         // low-memory session cannot block resident uploads.
@@ -233,7 +234,8 @@ extension LaunchpadMetalView {
             page: store.isSearching ? -2 : targetPage,
             quality: quality.rawValue,
             layout: preset.rawValue,
-            pixelSize: preset.iconPixelSize(for: quality)
+            pixelSize: preset.iconPixelSize(for: quality),
+            customIconGlobalRevision: CustomIconStore.shared.globalRevision
         )
 
         // Search: keep the whole result set (capped). Root/folder: page ± 1.

@@ -35,6 +35,11 @@ let package = Package(
             resources: [
                 .process("Fixtures")
             ]
-        )
+        ),
+        .testTarget(
+            name: "QLaunchpadTests",
+            dependencies: ["QLaunchpad", "QLaunchpadCore"],
+            path: "Tests/QLaunchpadTests"
+        ),
     ]
 )

@@ -114,8 +114,13 @@ final class CustomIconStore: @unchecked Sendable {
 
     func cgImage(for app: AppInfo) -> CGImage? {
         cachedOrLoadIcon(for: app, cache: cgImageCache) { fileURL in
-            guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
-            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: true]
+            let imageOptions: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+            guard let source = CGImageSourceCreateWithURL(
+                fileURL as CFURL,
+                sourceOptions as CFDictionary
+            ) else { return nil }
+            return CGImageSourceCreateImageAtIndex(source, 0, imageOptions as CFDictionary)
         }
     }
 
@@ -240,7 +245,11 @@ final class CustomIconStore: @unchecked Sendable {
         preferAppID: Bool = false,
         completion: @escaping @MainActor @Sendable (Result<CustomIconStagingResult, Error>) -> Void
     ) {
-        let targetKey = preferAppID ? app.id : app.bundleIdentifier
+        let targetKey = CustomIconManifestStore.targetKey(
+            appID: app.id,
+            bundleIdentifier: app.bundleIdentifier,
+            preferAppID: preferAppID
+        )
         let imagesDir = CustomIconManifestStore.imagesDirectoryURL(domain: domain)
 
         ioQueue.async {
@@ -271,9 +280,23 @@ final class CustomIconStore: @unchecked Sendable {
                 let stagedURL = stagingDir.appendingPathComponent("stage_\(UUID().uuidString).png")
                 try normalizedPNG.write(to: stagedURL, options: .atomic)
 
-                // Decode staged image for immediate preview/prewarm
-                guard let stagedSource = CGImageSourceCreateWithURL(stagedURL as CFURL, nil),
-                      let stagedCG = CGImageSourceCreateImageAtIndex(stagedSource, 0, nil) else {
+                // Decode staged image for immediate preview/prewarm.
+                // Must decode from the in-memory PNG data (and force eager
+                // rasterization): the staged file is moved to its final path
+                // during commit, so a lazy CGImage tied to stagedURL decodes
+                // as blank after the move and the custom icon only appears
+                // after a relaunch reloads it from the manifest path.
+                let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: true]
+                let imageOptions: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+                guard let stagedSource = CGImageSourceCreateWithData(
+                    normalizedPNG as CFData,
+                    sourceOptions as CFDictionary
+                ),
+                      let stagedCG = CGImageSourceCreateImageAtIndex(
+                          stagedSource,
+                          0,
+                          imageOptions as CFDictionary
+                      ) else {
                     throw NSError(
                         domain: "CustomIconStore",
                         code: 3,
@@ -321,13 +344,34 @@ final class CustomIconStore: @unchecked Sendable {
         }
 
         lock.lock()
+        _ = CustomIconManifestStore.removeShadowedAppIDOverride(
+            appID: app.id,
+            bundleIdentifier: app.bundleIdentifier,
+            committedKey: staged.targetKey,
+            in: &manifest
+        )
         manifest.icons[staged.targetKey] = CustomIconRecord(
             fileName: staged.targetFileName,
             updatedAt: Date().timeIntervalSince1970
         )
-        latestRevision &+= 1
-        globalRevisionLock.withLock { $0 = latestRevision }
-        revisions[staged.targetKey] = latestRevision
+        let affectedKeys = CustomIconManifestStore.affectedKeys(
+            appID: app.id,
+            bundleIdentifier: app.bundleIdentifier,
+            targetKey: staged.targetKey
+        )
+        let newRevision = CustomIconManifestStore.bumpRevisions(
+            latestRevision: &latestRevision,
+            revisions: &revisions,
+            keys: affectedKeys
+        )
+        globalRevisionLock.withLock { $0 = newRevision }
+        for key in affectedKeys {
+            let nsKey = key as NSString
+            imageCache.removeObject(forKey: nsKey)
+            cgImageCache.removeObject(forKey: nsKey)
+        }
+        renderedCGImageCache.removeAllObjects()
+        renderedImageCache.removeAllObjects()
         let nsKey = staged.targetKey as NSString
         imageCache.setObject(staged.image, forKey: nsKey)
         cgImageCache.setObject(staged.cgImage, forKey: nsKey)
@@ -344,27 +388,47 @@ final class CustomIconStore: @unchecked Sendable {
     @discardableResult
     func resetCustomIcon(for app: AppInfo) -> Bool {
         lock.lock()
-        guard let key = CustomIconManifestStore.resolveMatchedKey(
+        let keysToRemove = CustomIconManifestStore.removalKeys(
             appID: app.id,
             bundleIdentifier: app.bundleIdentifier,
-            in: manifest
-        ) else {
+            matching: manifest
+        )
+        guard !keysToRemove.isEmpty else {
             lock.unlock()
             return false
         }
-        manifest.icons.removeValue(forKey: key)
-        latestRevision &+= 1
-        globalRevisionLock.withLock { $0 = latestRevision }
-        revisions[key] = latestRevision
-        let nsKey = key as NSString
-        imageCache.removeObject(forKey: nsKey)
-        cgImageCache.removeObject(forKey: nsKey)
+        for key in keysToRemove {
+            manifest.icons.removeValue(forKey: key)
+        }
+        let affectedKeys = Set(
+            CustomIconManifestStore.affectedKeys(
+                appID: app.id,
+                bundleIdentifier: app.bundleIdentifier
+            ) + keysToRemove
+        )
+        let newRevision = CustomIconManifestStore.bumpRevisions(
+            latestRevision: &latestRevision,
+            revisions: &revisions,
+            keys: Array(affectedKeys)
+        )
+        globalRevisionLock.withLock { $0 = newRevision }
+        for key in affectedKeys {
+            let nsKey = key as NSString
+            imageCache.removeObject(forKey: nsKey)
+            cgImageCache.removeObject(forKey: nsKey)
+        }
+        renderedCGImageCache.removeAllObjects()
+        renderedImageCache.removeAllObjects()
         let currentManifest = manifest
         lock.unlock()
 
         persistAndNotify(
             manifest: currentManifest,
-            userInfo: ["appID": app.id, "bundleIdentifier": app.bundleIdentifier, "key": key]
+            userInfo: [
+                "appID": app.id,
+                "bundleIdentifier": app.bundleIdentifier,
+                "key": keysToRemove.joined(separator: ",")
+            ]
         )
         return true
     }
@@ -447,6 +511,7 @@ final class CustomIconStore: @unchecked Sendable {
             return nil
         }
 
+        ctx.clear(CGRect(x: 0, y: 0, width: targetW, height: targetH))
         ctx.interpolationQuality = .high
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
 

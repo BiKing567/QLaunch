@@ -1005,7 +1005,11 @@ private struct ApplicationSettingsView: View {
                 } else {
                     ForEach(store.hiddenApps) { app in
                         appRow(
-                            image: NSWorkspace.shared.icon(forFile: app.url.path),
+                            image: AppIconSource.shared.image(
+                                for: app,
+                                size: 64,
+                                appearance: NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+                            ),
                             app: app,
                             actionTitle: L10n.tr("settings.apps.unhide")
                         ) { store.unhide(app) }

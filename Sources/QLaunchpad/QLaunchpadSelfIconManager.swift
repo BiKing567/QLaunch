@@ -295,6 +295,9 @@ final class QLaunchpadSelfIconManager: ObservableObject {
                 NSWorkspace.shared.setIcon(img, forFile: bundlePath, options: [])
             }
         }
+        // Apply the new image to the Dock tile immediately instead of waiting
+        // for the next activation or app relaunch.
+        NSApp?.dockTile.display()
     }
 
     private func encodeRawDisplayP3CGImage(_ image: NSImage, maxDimension: CGFloat = 1024) -> CGImage? {

@@ -19,9 +19,45 @@ public enum CustomAppIconRenderer {
         case transparentArtwork
     }
 
+    private struct ArtworkTone {
+        let meanLuminance: Double
+        let meanChroma: Double
+        let contrastWithBlackRatio: Double
+        let contrastWithWhiteRatio: Double
+        let isNearMonochrome: Bool
+
+        init(
+            meanLuminance: Double = 0,
+            meanChroma: Double = 0,
+            contrastWithBlackRatio: Double = 0,
+            contrastWithWhiteRatio: Double = 0,
+            isNearMonochrome: Bool = true
+        ) {
+            self.meanLuminance = meanLuminance
+            self.meanChroma = meanChroma
+            self.contrastWithBlackRatio = contrastWithBlackRatio
+            self.contrastWithWhiteRatio = contrastWithWhiteRatio
+            self.isNearMonochrome = isNearMonochrome
+        }
+    }
+
     private struct SourceAnalysis {
         let mode: LayoutMode
         let cropRect: CGRect
+        let transparentRatio: Double
+        let tone: ArtworkTone
+
+        init(
+            mode: LayoutMode,
+            cropRect: CGRect,
+            transparentRatio: Double = 0,
+            tone: ArtworkTone = ArtworkTone()
+        ) {
+            self.mode = mode
+            self.cropRect = cropRect
+            self.transparentRatio = transparentRatio
+            self.tone = tone
+        }
     }
 
     public static func isDarkAppearanceName(_ name: String) -> Bool {
@@ -78,9 +114,29 @@ public enum CustomAppIconRenderer {
         ctx.clear(CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
         ctx.interpolationQuality = .high
 
-        let baseColor = isDark
-            ? CGColor(colorSpace: displayP3, components: [0, 0, 0, 1])!
-            : CGColor(colorSpace: displayP3, components: [1, 1, 1, 1])!
+        let darkBase = CGColor(colorSpace: displayP3, components: [0, 0, 0, 1])!
+        let lightBase = CGColor(colorSpace: displayP3, components: [1, 1, 1, 1])!
+        let preferredBaseColor = isDark ? darkBase : lightBase
+
+        let collidesWithDarkBase = analysis.tone.contrastWithBlackRatio < 0.18
+            && analysis.tone.meanLuminance < 0.22
+        let collidesWithLightBase = analysis.tone.contrastWithWhiteRatio < 0.18
+            && analysis.tone.meanLuminance > 0.78
+        let collidesWithPreferredBase = isDark ? collidesWithDarkBase : collidesWithLightBase
+
+        var baseColor = preferredBaseColor
+        var invertArtwork = false
+
+        if analysis.transparentRatio >= 0.01, collidesWithPreferredBase {
+            if analysis.mode == .transparentArtwork, analysis.tone.isNearMonochrome {
+                // Keep the appearance-matched base and invert monochrome artwork so it stays visible.
+                baseColor = preferredBaseColor
+                invertArtwork = true
+            } else {
+                // Keep artwork colors intact and flip the plate to the high-contrast opposite.
+                baseColor = isDark ? lightBase : darkBase
+            }
+        }
 
         // Subtle macOS icon drop shadow matching native Launchpad icons.
         ctx.saveGState()
@@ -103,13 +159,14 @@ public enum CustomAppIconRenderer {
         ctx.fill(plateRect)
 
         if !analysis.cropRect.isEmpty, let cropped = source.cropping(to: analysis.cropRect) {
+            let artwork = invertArtwork ? (invertRGB(cropped) ?? cropped) : cropped
             let drawRect = targetDrawRect(
                 for: analysis.mode,
                 croppedWidth: CGFloat(cropped.width),
                 croppedHeight: CGFloat(cropped.height),
                 plateRect: plateRect
             )
-            ctx.draw(cropped, in: drawRect)
+            ctx.draw(artwork, in: drawRect)
         }
 
         if pixelSize >= 64 {
@@ -226,8 +283,17 @@ public enum CustomAppIconRenderer {
         }
 
         let transparentRatio = Double(transparentCount) / Double(max(1, totalPixels))
+        let tone = analyzeTone(
+            ptr: ptr, aw: aw,
+            minX: cMinX, maxX: cMaxX, minY: cMinY, maxY: cMaxY
+        )
         if transparentRatio < 0.01 {
-            return SourceAnalysis(mode: .opaqueFullBleed, cropRect: fullRect)
+            return SourceAnalysis(
+                mode: .opaqueFullBleed,
+                cropRect: fullRect,
+                transparentRatio: transparentRatio,
+                tone: tone
+            )
         }
 
         if sMaxX >= sMinX, sMaxY >= sMinY {
@@ -259,7 +325,12 @@ public enum CustomAppIconRenderer {
                         minX: sMinX, maxX: sMaxX, minY: sMinY, maxY: sMaxY,
                         aw: aw, ah: ah, srcW: srcW, srcH: srcH
                     )
-                    return SourceAnalysis(mode: .existingSquircle, cropRect: crop)
+                    return SourceAnalysis(
+                        mode: .existingSquircle,
+                        cropRect: crop,
+                        transparentRatio: transparentRatio,
+                        tone: tone
+                    )
                 }
             }
         }
@@ -276,7 +347,12 @@ public enum CustomAppIconRenderer {
                     minX: cMinX, maxX: cMaxX, minY: cMinY, maxY: cMaxY,
                     aw: aw, ah: ah, srcW: srcW, srcH: srcH
                 )
-                return SourceAnalysis(mode: .transparentFullBleedCutout, cropRect: crop)
+                return SourceAnalysis(
+                    mode: .transparentFullBleedCutout,
+                    cropRect: crop,
+                    transparentRatio: transparentRatio,
+                    tone: tone
+                )
             }
         }
 
@@ -284,7 +360,99 @@ public enum CustomAppIconRenderer {
             minX: cMinX, maxX: cMaxX, minY: cMinY, maxY: cMaxY,
             aw: aw, ah: ah, srcW: srcW, srcH: srcH
         )
-        return SourceAnalysis(mode: .transparentArtwork, cropRect: crop)
+        return SourceAnalysis(
+            mode: .transparentArtwork,
+            cropRect: crop,
+            transparentRatio: transparentRatio,
+            tone: tone
+        )
+    }
+
+    private static func analyzeTone(
+        ptr: UnsafePointer<UInt8>,
+        aw: Int,
+        minX: Int,
+        maxX: Int,
+        minY: Int,
+        maxY: Int
+    ) -> ArtworkTone {
+        guard maxX >= minX, maxY >= minY else { return ArtworkTone() }
+
+        var totalWeight = 0.0
+        var luminanceSum = 0.0
+        var chromaSum = 0.0
+        var blackContrastWeight = 0.0
+        var whiteContrastWeight = 0.0
+
+        for y in minY...maxY {
+            for x in minX...maxX {
+                let offset = (y * aw + x) * 4
+                let a = Int(ptr[offset + 3])
+                guard a >= 40 else { continue }
+
+                let weight = Double(a) / 255.0
+                let alpha = Double(a)
+                let r = min(1.0, Double(ptr[offset]) / alpha)
+                let g = min(1.0, Double(ptr[offset + 1]) / alpha)
+                let b = min(1.0, Double(ptr[offset + 2]) / alpha)
+
+                let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                let maxChannel = max(r, g, b)
+                let minChannel = min(r, g, b)
+
+                totalWeight += weight
+                luminanceSum += luminance * weight
+                chromaSum += (maxChannel - minChannel) * weight
+                if luminance >= 0.18 || maxChannel >= 0.28 {
+                    blackContrastWeight += weight
+                }
+                if luminance <= 0.82 || minChannel <= 0.72 {
+                    whiteContrastWeight += weight
+                }
+            }
+        }
+
+        guard totalWeight > 0 else { return ArtworkTone() }
+        let meanChroma = chromaSum / totalWeight
+        return ArtworkTone(
+            meanLuminance: luminanceSum / totalWeight,
+            meanChroma: meanChroma,
+            contrastWithBlackRatio: blackContrastWeight / totalWeight,
+            contrastWithWhiteRatio: whiteContrastWeight / totalWeight,
+            isNearMonochrome: meanChroma < 0.12
+        )
+    }
+
+    private static func invertRGB(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let bytesPerRow = width * 4
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ), let data = ctx.data else {
+            return nil
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let ptr = data.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<(width * height) {
+            let offset = i * 4
+            let a = Int(ptr[offset + 3])
+            ptr[offset] = UInt8(max(0, a - Int(ptr[offset])))
+            ptr[offset + 1] = UInt8(max(0, a - Int(ptr[offset + 1])))
+            ptr[offset + 2] = UInt8(max(0, a - Int(ptr[offset + 2])))
+        }
+        return ctx.makeImage()
     }
 
     private static func edgesLookFullBleed(

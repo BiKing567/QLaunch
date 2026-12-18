@@ -141,6 +141,7 @@ final class IconTextureStore: @unchecked Sendable {
     }
 
     private let device: MTLDevice
+    private let customIconStore: CustomIconStore
     private let cacheLock = NSCondition()
     private var slicePool = TextureSlicePool<IconChunkDescriptor, MTLTexture>()
     private var cache: [CacheKey: IconTextureSlice] = [:]
@@ -164,8 +165,9 @@ final class IconTextureStore: @unchecked Sendable {
     private var chunksMarkedVolatile = false
     private var purgeGeneration: UInt64 = 0
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, customIconStore: CustomIconStore = .shared) {
         self.device = device
+        self.customIconStore = customIconStore
     }
 
     /// Switch texture resolution when the grid preset or render quality changes.
@@ -424,7 +426,7 @@ final class IconTextureStore: @unchecked Sendable {
     ) -> IconTextureSlice? {
         let quality = overrideQuality ?? IconRenderQuality.current
         let requestedPixelSize = overridePixelSize ?? GridLayoutPreset.current.iconPixelSize(for: quality)
-        let revision = overrideRevision ?? CustomIconStore.shared.iconRevision(for: app)
+        let revision = overrideRevision ?? customIconStore.iconRevision(for: app)
         cacheLock.lock()
         defer { cacheLock.unlock() }
         if chunksMarkedVolatile {
@@ -447,6 +449,7 @@ final class IconTextureStore: @unchecked Sendable {
         guard allowFallback else { return nil }
         if let fb = fallbackByAppID[app.id],
            fb.key.sourcePath == app.resourceSourcePath,
+           fb.key.iconRevision == revision,
            fb.key.pixelSize == requestedPixelSize,
            fb.key.quality == quality.rawValue {
             return fb.entry
@@ -481,12 +484,22 @@ final class IconTextureStore: @unchecked Sendable {
 
     /// Asynchronously rebake a customized or reset app icon on the serial bake
     /// queue so the main thread never blocks, then evict stale revisions.
-    func refreshCustomIcon(for app: AppInfo) {
+    func refreshCustomIcon(for app: AppInfo, forceBake: Bool = false) {
         let quality = IconRenderQuality.current
         let requestedPixelSize = GridLayoutPreset.current.iconPixelSize(for: quality)
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = customIconStore.iconRevision(for: app)
         cacheLock.lock()
         knownApps[app.id] = app
+        if chunksMarkedVolatile {
+            _ = restoreNonVolatileChunksLocked()
+        }
+        if pixelSize != requestedPixelSize || cachedQualityRaw != quality.rawValue {
+            applyPixelSizeAndClearLocked(requestedPixelSize, quality: quality)
+        }
+        if forceBake, var allowed = allowedAppIDs {
+            allowed.insert(app.id)
+            allowedAppIDs = allowed
+        }
         let bakeApp = appearanceState.activeBakeAppearance
         let bakeGen = appearanceState.generation
         let key = makeCacheKey(
@@ -497,9 +510,10 @@ final class IconTextureStore: @unchecked Sendable {
             iconRevision: revision
         )
         let allowed = allowedAppIDs?.contains(app.id) ?? true
-        if !allowed || cache[key] != nil || !inflightBakes.insert(key).inserted {
+        if (!forceBake && !allowed) || cache[key] != nil || !inflightBakes.insert(key).inserted {
             cacheLock.unlock()
             invalidate(for: app.id, keepingRevision: revision)
+            scheduleBakeNotification()
             return
         }
         cacheLock.unlock()
@@ -523,7 +537,7 @@ final class IconTextureStore: @unchecked Sendable {
     func ensureTexture(for app: AppInfo) -> IconTextureSlice? {
         let quality = IconRenderQuality.current
         let requestedPixelSize = GridLayoutPreset.current.iconPixelSize(for: quality)
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = customIconStore.iconRevision(for: app)
         let deadline = Date().addingTimeInterval(3.0)
 
         cacheLock.lock()
@@ -568,7 +582,7 @@ final class IconTextureStore: @unchecked Sendable {
     func texture(for app: AppInfo, allowCreate: Bool = true) -> IconTextureSlice? {
         let quality = IconRenderQuality.current
         let requestedPixelSize = GridLayoutPreset.current.iconPixelSize(for: quality)
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = customIconStore.iconRevision(for: app)
         cacheLock.lock()
         if chunksMarkedVolatile {
             _ = restoreNonVolatileChunksLocked()
@@ -641,11 +655,16 @@ final class IconTextureStore: @unchecked Sendable {
 
     private func rebuildFallbackIndexLocked() {
         fallbackByAppID.removeAll(keepingCapacity: true)
+        let currentAppearance = appearanceState.currentAppearanceName
         for (key, entry) in cache {
-            if let existing = fallbackByAppID[key.appID],
-               existing.key.appearanceName == appearanceState.currentAppearanceName,
-               existing.key.iconRevision >= key.iconRevision {
-                continue
+            if let existing = fallbackByAppID[key.appID] {
+                let existingIsCurrent = existing.key.appearanceName == currentAppearance
+                let candidateIsCurrent = key.appearanceName == currentAppearance
+                if existing.key.iconRevision > key.iconRevision { continue }
+                if existing.key.iconRevision == key.iconRevision {
+                    if existingIsCurrent && !candidateIsCurrent { continue }
+                    if existingIsCurrent == candidateIsCurrent { continue }
+                }
             }
             fallbackByAppID[key.appID] = (key, entry)
         }
@@ -658,7 +677,7 @@ final class IconTextureStore: @unchecked Sendable {
         appearance: NSAppearance? = nil,
         generation: UInt64? = nil
     ) {
-        let revision = CustomIconStore.shared.iconRevision(for: app)
+        let revision = customIconStore.iconRevision(for: app)
         cacheLock.lock()
         let bakeApp = appearance ?? appearanceState.activeBakeAppearance
         let bakeGen = generation ?? appearanceState.generation
@@ -702,14 +721,24 @@ final class IconTextureStore: @unchecked Sendable {
     ) {
         AppIconSource.rasterQueue.async { [weak self] in
             guard let self else { return }
-            let currentRevision = CustomIconStore.shared.iconRevision(for: app)
+            let currentRevision = self.customIconStore.iconRevision(for: app)
             self.cacheLock.lock()
-            let valid = self.appearanceState.generation == generation && currentRevision == key.iconRevision
+            let generationValid = self.appearanceState.generation == generation
+            let revisionValid = currentRevision == key.iconRevision
             let stillAllowed = self.allowedAppIDs?.contains(app.id) ?? true
-            if !valid || !stillAllowed {
+            if !generationValid || !revisionValid || !stillAllowed {
                 self.inflightBakes.remove(key)
                 self.cacheLock.broadcast()
                 self.cacheLock.unlock()
+                if stillAllowed, !revisionValid {
+                    // The custom icon changed while this bake was queued; bake
+                    // the latest revision instead of leaving the stale entry.
+                    self.refreshCustomIcon(for: app)
+                } else if stillAllowed, !generationValid {
+                    self.enqueueBake(app: app, pixelSize: pixelSize, quality: quality)
+                } else {
+                    self.scheduleBakeNotification()
+                }
                 return
             }
             self.cacheLock.unlock()
@@ -722,12 +751,16 @@ final class IconTextureStore: @unchecked Sendable {
                 appearance: appearance,
                 expectedRevision: key.iconRevision
             )
+            let latestRevision = self.customIconStore.iconRevision(for: app)
             self.cacheLock.lock()
             self.inflightBakes.remove(key)
             self.cacheLock.broadcast()
             self.cacheLock.unlock()
             if invalidateStaleRevisions {
-                self.invalidate(for: app.id, keepingRevision: key.iconRevision)
+                self.invalidate(for: app.id, keepingRevision: latestRevision)
+                if latestRevision != key.iconRevision {
+                    self.refreshCustomIcon(for: app)
+                }
             } else {
                 self.scheduleBakeNotification()
             }
@@ -761,7 +794,7 @@ final class IconTextureStore: @unchecked Sendable {
         appearance: NSAppearance? = nil,
         expectedRevision: UInt64? = nil
     ) -> IconTextureSlice? {
-        if let expectedRevision, expectedRevision != CustomIconStore.shared.iconRevision(for: app) {
+        if let expectedRevision, expectedRevision != customIconStore.iconRevision(for: app) {
             return nil
         }
         let targetAppearance: NSAppearance
@@ -779,7 +812,7 @@ final class IconTextureStore: @unchecked Sendable {
             appearance: targetAppearance
         ) else { return nil }
 
-        let latestRevision = CustomIconStore.shared.iconRevision(for: app)
+        let latestRevision = customIconStore.iconRevision(for: app)
         if let expectedRevision, expectedRevision != latestRevision {
             return nil
         }
@@ -844,18 +877,30 @@ final class IconTextureStore: @unchecked Sendable {
         cacheLock.lock()
         let staleKeys = cache.keys.filter { key in
             guard key.appID == appID else { return false }
-            if let keep = keepingRevision {
-                return key.iconRevision != keep
-            }
-            return true
+            return CustomIconManifestStore.isStaleCustomIconRevision(
+                key.iconRevision,
+                keepingRevision: keepingRevision
+            )
         }
         for k in staleKeys {
             removeCachedValueLocked(forKey: k)
             inflightBakes.remove(k)
         }
-        if !staleKeys.isEmpty {
+        let fallbackStale: Bool = {
+            guard let fallback = fallbackByAppID[appID] else { return false }
+            return CustomIconManifestStore.isStaleCustomIconRevision(
+                fallback.key.iconRevision,
+                keepingRevision: keepingRevision
+            )
+        }()
+        if !staleKeys.isEmpty || fallbackStale {
             fallbackByAppID.removeValue(forKey: appID)
             for (key, entry) in cache where key.appID == appID {
+                if let existing = fallbackByAppID[appID],
+                   existing.key.appearanceName == appearanceState.currentAppearanceName,
+                   existing.key.iconRevision >= key.iconRevision {
+                    continue
+                }
                 fallbackByAppID[appID] = (key, entry)
                 if key.appearanceName == appearanceState.currentAppearanceName { break }
             }
@@ -887,13 +932,19 @@ final class IconTextureStore: @unchecked Sendable {
         if let cached = AppIconSource.shared.cachedCGImage(
             for: app,
             appearanceName: appearance.name.rawValue,
-            minPixelSize: px
+            minPixelSize: px,
+            customIconStore: customIconStore
         ) {
             context.interpolationQuality = .high
             context.draw(cached, in: CGRect(x: 0, y: 0, width: px, height: px))
             return
         }
-        let image = AppIconSource.shared.image(for: app, size: CGFloat(px))
+        let image = AppIconSource.shared.image(
+            for: app,
+            size: CGFloat(px),
+            appearance: appearance,
+            customIconStore: customIconStore
+        )
 
         NSGraphicsContext.saveGraphicsState()
         let graphics = NSGraphicsContext(cgContext: context, flipped: false)
