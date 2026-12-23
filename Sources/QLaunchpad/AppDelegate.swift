@@ -42,7 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var settingsWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var showMenuItem: NSMenuItem?
+    private var mainShowMenuItem: NSMenuItem?
     private var statusMenu: NSMenu?
+    private var previousFrontmostApplication: NSRunningApplication?
+    private var dismissingForAppLaunch = false
     private var localHotKeyMonitor: Any?
     private var isAnimating = false
     private var isInteractiveOpening = false
@@ -82,7 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installHotKey()
         installHotCorner()
         installTrackpadGesture()
+        installMainMenu()
         installStatusItem()
+        capturePreviousFrontmostApplication()
         let defaultObservers: [(Notification.Name, Selector)] = [
             (.qlaunchpadDismiss, #selector(dismissRequested(_:))),
             (.qlaunchpadOpenSettings, #selector(openSettings)),
@@ -104,6 +109,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self,
             selector: #selector(systemDidWake),
             name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(workspaceDidActivateApplication(_:)),
+            name: NSWorkspace.didActivateApplicationNotification,
             object: nil
         )
         // 提前武装应用内更新器，自动检查不依赖是否打开关于页。
@@ -340,6 +351,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard self.launchpadPanel?.isVisible == true, self.store.presentation != .hidden else { return }
                 NSApp.activate(ignoringOtherApps: true)
                 self.launchpadPanel?.makeKey()
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.launchpadPanel?.isVisible != true,
+                      !self.hasVisibleAuxiliaryWindow(),
+                      NSApp.isActive else { return }
+                self.restorePreviousApplicationFocus()
             }
         }
     }
@@ -620,6 +639,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+
+        let appMenu = NSMenu(title: "QLaunch")
+        let showItem = NSMenuItem(
+            title: L10n.tr("menu.show"),
+            action: #selector(toggleLaunchpad),
+            keyEquivalent: ""
+        )
+        showItem.target = self
+        mainShowMenuItem = showItem
+        appMenu.addItem(showItem)
+
+        let settingsItem = NSMenuItem(
+            title: L10n.tr("menu.settings"),
+            action: #selector(openSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.keyEquivalentModifierMask = [.command]
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+
+        appMenu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: L10n.tr("menu.quit"),
+            action: #selector(quitApplication),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command]
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+
+        appMenuItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
+        updateStatusMenu()
+    }
+
+    private func capturePreviousFrontmostApplication() {
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != currentPID {
+            previousFrontmostApplication = frontmost
+        }
+    }
+
+    @objc private func workspaceDidActivateApplication(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+            return
+        }
+        if app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousFrontmostApplication = app
+        }
+    }
+
+    private func hasVisibleAuxiliaryWindow() -> Bool {
+        NSApp.windows.contains { window in
+            window !== launchpadPanel
+                && window.isVisible
+                && window.canBecomeKey
+        }
+    }
+
+    private func restorePreviousApplicationFocus() {
+        let target = previousFrontmostApplication
+        previousFrontmostApplication = nil
+        if let target,
+           !target.isTerminated,
+           target.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+           target.activate() {
+            return
+        }
+        NSApp.hide(nil)
+    }
+
     private func installStatusItem() {
         guard statusItem == nil, showMenuBarIconPreference else { return }
 
@@ -724,6 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func languageChanged() {
+        installMainMenu()
         if showMenuBarIconPreference {
             removeStatusItem()
             installStatusItem()
@@ -801,6 +898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isInteractiveOpening = true
         presentationGeneration &+= 1
         let baseProgress = interactiveTakeoverBaseProgress ?? 0.0
+        capturePreviousFrontmostApplication()
         store.beginPresenting()
         store.presentationProgress = baseProgress
 
@@ -808,6 +906,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         containerView.prepareForInteractiveShow(on: screen, style: animationStyle, initialProgress: baseProgress)
 
         launchpadPanel.alphaValue = 1
+        if NSApp.isHidden {
+            NSApp.unhideWithoutActivation()
+        }
         NSApp.activate(ignoringOtherApps: true)
         launchpadPanel.orderFrontRegardless()
         launchpadPanel.makeKey()
@@ -820,6 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !isAnimating, !isInteractiveOpening, !isInteractiveDismissing else { return }
         guard store.presentation == .visible || launchpadPanel?.isVisible == true else { return }
 
+        dismissingForAppLaunch = false
         let animationStyle = LaunchpadAnimationStyle.current
         activeAnimationStyle = animationStyle
         containerView.prepareForInteractiveDismiss(style: animationStyle)
@@ -890,6 +992,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let generation = presentationGeneration
         let animationStyle = LaunchpadAnimationStyle.current
         activeAnimationStyle = animationStyle
+        capturePreviousFrontmostApplication()
 
         store.beginPresenting()
         LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = true
@@ -899,6 +1002,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         containerView.prepareForShow(on: screen, animationStyle: animationStyle)
 
         launchpadPanel.alphaValue = 1
+        if NSApp.isHidden {
+            NSApp.unhideWithoutActivation()
+        }
         launchpadPanel.orderFrontRegardless()
         if animationStyle == .none {
             containerView.showWallpaperImmediately()
@@ -982,6 +1088,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         ignoreLaunchReopen = false
         resetPresentationFlags()
+        dismissingForAppLaunch = (openingAppID != nil)
         isAnimating = true
         presentationGeneration &+= 1
         let generation = presentationGeneration
@@ -1029,6 +1136,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func completeDismissal(generation: UInt) {
         guard generation == presentationGeneration else { return }
+        let launchedApp = dismissingForAppLaunch
+        dismissingForAppLaunch = false
         interactiveTakeoverBaseProgress = nil
         containerView.hideImmediately()
         launchpadPanel.animationBehavior = .none
@@ -1041,6 +1150,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         resetPresentationFlags()
         syncSettingsWindowLevel()
         updateStatusMenu()
+        if !launchedApp,
+           settingsWindow?.isVisible != true,
+           !hasVisibleAuxiliaryWindow(),
+           NSApp.isActive {
+            restorePreviousApplicationFocus()
+        }
     }
 
     @objc private func quitApplication() {
@@ -1049,7 +1164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func updateStatusMenu() {
         let visible = launchpadPanel?.isVisible == true && store.presentation != .hidden && store.presentation != .dismissing
-        showMenuItem?.title = L10n.tr(visible ? "menu.hide" : "menu.show")
+        let title = L10n.tr(visible ? "menu.hide" : "menu.show")
+        showMenuItem?.title = title
+        mainShowMenuItem?.title = title
     }
 
     @objc private func openSettings() {
