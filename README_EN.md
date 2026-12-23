@@ -16,7 +16,7 @@
   <b>This branch is based on <a href="https://github.com/qzrzz/QLaunch">qzrzz/QLaunch</a>, featuring deep refactorings and optimizations for trackpad gestures, animation continuity, and stability.</b>
 </p>
 
-- 📦 **Download Latest Release**: [BiKing567/QLaunch Releases (V1.5.2)](https://github.com/BiKing567/QLaunch/releases)
+- 📦 **Download Latest Release**: [BiKing567/QLaunch Releases (V1.5.3)](https://github.com/BiKing567/QLaunch/releases)
 - 🏠 **Original Project Homepage**: [https://qzrzz.com/QLaunch/](https://qzrzz.com/QLaunch/)
 - 🔗 **Original Project Repository**: [https://github.com/qzrzz/QLaunch](https://github.com/qzrzz/QLaunch)
 
@@ -30,6 +30,13 @@
 ## 🌟 Key Improvements & Features in this Fork
 
 Built upon the excellent foundation of the original QLaunch, this fork deeply addresses multi-finger trackpad gestures, micro-interaction animation details, and system compatibility:
+
+### 🚀 Drag to Dock, Headless Mole Uninstall, Independent Bundle ID & Menubar Focus Fix (V1.5.3)
+- **Drag Icons Directly to macOS Dock**: Drag Launchpad app icons straight onto the system Dock with a continuous proximity shrink ramp matching the user's actual Dock tile size, cursor-centered handoff, smooth scale-up fly-back on cancel, and guards for side-edge paging, multi-monitor boundaries, and panel levels.
+- **Right-Click App Uninstall with Headless Mole CLI**: Added an in-app SwiftUI sheet that previews leftover files and freed space via Mole dry-run, enforces exact-path verification against duplicate-name misdeletes, executes `mo uninstall` headlessly in a hidden PTY (moving files to Trash by default), falls back safely to native Trash when Mole is absent, and adds a Mole CLI version check & updater row in Settings → Applications.
+- **Independent Bundle ID & Code Signature Integrity**: Switched to independent bundle identifier `com.biking567.qlaunch` with one-time legacy preference and self-icon migration, and stopped writing Finder `Icon\r` into the signed `.app` bundle so macOS TCC permissions persist cleanly.
+- **App Rename/Notes, Appearance Sizes & Faster Search**: Added custom app rename and notes, Small/Medium/Large app label and search field size options, faster search matching, and disk catalog snapshot reuse.
+- **Standard Main Menu & Foreground Focus Restoration (PR #1)**: Installed standard `NSApp.mainMenu` (Show/Hide, Settings `⌘,`, Quit `⌘Q`) and automatically restored focus to the previous frontmost application after dismissing Launchpad or closing Settings.
 
 ### ⚡ Batched Metal Rendering, Gesture Fixes & Custom Icon Hot-Switching (V1.5.2)
 - **Metal Rendering & Memory Pipeline Overhaul**: Introduced chunked 2D texture arrays for batched icon draws, hidden-state main swapchain release, purgeable icon textures, and framebuffer compression; unified single-track folder depth blur, multi-display refresh-rate tracking, serial icon rasterization, and bounded LRU caches.
