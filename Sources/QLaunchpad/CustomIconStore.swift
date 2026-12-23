@@ -7,7 +7,7 @@ import os
 import QLaunchpadCore
 
 extension Notification.Name {
-    static let qlaunchpadCustomIconsChanged = Notification.Name("com.qzrzz.qlaunchpad.customIconsChanged")
+    static let qlaunchpadCustomIconsChanged = Notification.Name("com.biking567.qlaunch.customIconsChanged")
 }
 
 struct CustomIconStagingResult: Sendable {
@@ -46,7 +46,7 @@ final class CustomIconStore: @unchecked Sendable {
     private let cgImageCache = NSCache<NSString, CGImage>()
     private let renderedCGImageCache = NSCache<NSString, CGImage>()
     private let renderedImageCache = NSCache<NSString, NSImage>()
-    private let ioQueue = DispatchQueue(label: "com.qzrzz.qlaunchpad.custom-icons.io", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.biking567.qlaunch.custom-icons.io", qos: .userInitiated)
 
     private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
 

@@ -35,7 +35,7 @@ bun run layout:validate -- --in "$HOME/Library/Application Support/QLaunch/qlaun
   import --in "$HOME/Library/Application Support/QLaunch/qlaunch-layout.json" --dry-run --strict
 ```
 
-从打包 `.app` 启动时，偏好域就是该包的 `CFBundleIdentifier`（Release `com.qzrzz.qlaunchpad`，Dev `com.qzrzz.qlaunchpad.dev`）。裸 `swift run QLaunchpad …` **没有**这些 bundle id，会被拒绝，必须显式 `--domain` / `--dev` / `--app`。不要把它当作默认入口。
+从打包 `.app` 启动时，偏好域就是该包的 `CFBundleIdentifier`（Release `com.biking567.qlaunch`，Dev `com.biking567.qlaunch.dev`）。裸 `swift run QLaunchpad …` **没有**这些 bundle id，会被拒绝，必须显式 `--domain` / `--dev` / `--app`。不要把它当作默认入口。
 
 ## Schema 字段
 
@@ -166,7 +166,7 @@ appendedLeftover: com.apple.Freeform
 hiddenReplaced: false
 unhiddenByClaim: com.apple.Chess
 newlyHiddenByReplace: (none)
-wouldWriteDomain: com.qzrzz.qlaunchpad.dev
+wouldWriteDomain: com.biking567.qlaunch.dev
 ```
 
 正式 import 前，`--dry-run --strict` 的 `skippedUnknown` **必须为空**。
@@ -202,7 +202,7 @@ QLaunchpad help
 
 - `export` 无 `--out` → stdout。`import` / `validate` 无 `--in` → stdin。
 - `--merge` 与 `--replace` 同时出现 → 用法错误（exit 1）。缺省 merge。
-- 域解析：`--domain` → `--app` 读 `CFBundleIdentifier` → `--dev`（`com.qzrzz.qlaunchpad.dev`）→ 打包二进制自身的 bundle id → 否则 exit 1。**不得**静默写 Release 域。
+- 域解析：`--domain` → `--app` 读 `CFBundleIdentifier` → `--dev`（`com.biking567.qlaunch.dev`）→ 打包二进制自身的 bundle id → 否则 exit 1。**不得**静默写 Release 域。
 - stderr 打印 `usingDomain: …`。人类诊断走 stderr；`--dry-run` 报告走 stdout。JSON 只出现在 export 的 stdout / `--out`。
 - 退出码：`0` 成功；`1` 用法（含缺域）；`2` 校验 / strict；`3` IO；`4` 偏好域不可用。
 
@@ -210,8 +210,8 @@ QLaunchpad help
 
 | 域 | 路径 |
 | --- | --- |
-| `com.qzrzz.qlaunchpad` | `~/Library/Application Support/QLaunch/layout.backup.json` |
-| `com.qzrzz.qlaunchpad.dev` | `~/Library/Application Support/QLaunch Dev/layout.backup.json` |
+| `com.biking567.qlaunch` | `~/Library/Application Support/QLaunch/layout.backup.json` |
+| `com.biking567.qlaunch.dev` | `~/Library/Application Support/QLaunch Dev/layout.backup.json` |
 
 恢复 = 再导入该 JSON。不要去清任何 icon cache。
 

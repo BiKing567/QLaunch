@@ -3,7 +3,7 @@ import XCTest
 @testable import QLaunchpadCore
 
 final class LaunchpadPreferenceStoreTests: XCTestCase {
-    private let domain = "com.qzrzz.qlaunchpad.tests.preference-store"
+    private let domain = "com.biking567.qlaunch.tests.preference-store"
 
     override func tearDown() {
         clearLayoutDomain(domain)
@@ -155,6 +155,89 @@ final class LaunchpadPreferenceStoreTests: XCTestCase {
         )
     }
 
+    func testBundleIdentifiersAndLegacyDomainMapping() {
+        XCTAssertEqual(LaunchpadPreferenceStore.releaseDomain, "com.biking567.qlaunch")
+        XCTAssertEqual(LaunchpadPreferenceStore.developmentDomain, "com.biking567.qlaunch.dev")
+        XCTAssertEqual(LaunchpadPreferenceStore.legacyReleaseDomain, "com.qzrzz.qlaunchpad")
+        XCTAssertEqual(LaunchpadPreferenceStore.legacyDevelopmentDomain, "com.qzrzz.qlaunchpad.dev")
+        XCTAssertEqual(
+            LaunchpadPreferenceStore.legacyDomain(for: LaunchpadPreferenceStore.releaseDomain),
+            LaunchpadPreferenceStore.legacyReleaseDomain
+        )
+        XCTAssertEqual(
+            LaunchpadPreferenceStore.legacyDomain(for: LaunchpadPreferenceStore.developmentDomain),
+            LaunchpadPreferenceStore.legacyDevelopmentDomain
+        )
+        XCTAssertNil(LaunchpadPreferenceStore.legacyDomain(for: "com.example.other"))
+        XCTAssertNil(LaunchpadPreferenceStore.legacyDomain(for: LaunchpadPreferenceStore.legacyReleaseDomain))
+    }
+
+    func testMigrateLegacyPreferencesCopiesMissingKeysOnce() {
+        let oldDomain = "com.biking567.qlaunch.tests.legacy.\(UUID().uuidString)"
+        let newDomain = "com.biking567.qlaunch.tests.migrated.\(UUID().uuidString)"
+        defer {
+            clearPreferencesDomain(oldDomain)
+            clearPreferencesDomain(newDomain)
+        }
+        let oldAppID = oldDomain as CFString
+        let newAppID = newDomain as CFString
+        CFPreferencesSetAppValue("legacyOnlyKey" as CFString, "from-legacy" as CFString, oldAppID)
+        CFPreferencesSetAppValue("sharedKey" as CFString, "old-value" as CFString, oldAppID)
+        CFPreferencesSetAppValue("sharedKey" as CFString, "new-value" as CFString, newAppID)
+        CFPreferencesAppSynchronize(oldAppID)
+        CFPreferencesAppSynchronize(newAppID)
+
+        XCTAssertTrue(
+            LaunchpadPreferenceStore.migrateLegacyPreferencesIfNeeded(
+                from: oldDomain,
+                to: newDomain
+            )
+        )
+
+        XCTAssertEqual(
+            LaunchpadPreferenceStore.readString(domain: newDomain, key: "legacyOnlyKey"),
+            "from-legacy"
+        )
+        XCTAssertEqual(
+            LaunchpadPreferenceStore.readString(domain: newDomain, key: "sharedKey"),
+            "new-value"
+        )
+        XCTAssertEqual(
+            CFPreferencesCopyAppValue(
+                LaunchpadPreferenceStore.legacyMigrationCompletedKey as CFString,
+                newAppID
+            ) as? Bool,
+            true
+        )
+        // Legacy domain remains intact.
+        XCTAssertEqual(
+            LaunchpadPreferenceStore.readString(domain: oldDomain, key: "legacyOnlyKey"),
+            "from-legacy"
+        )
+        XCTAssertEqual(
+            LaunchpadPreferenceStore.readString(domain: oldDomain, key: "sharedKey"),
+            "old-value"
+        )
+        XCTAssertNil(
+            CFPreferencesCopyAppValue(
+                LaunchpadPreferenceStore.legacyMigrationCompletedKey as CFString,
+                oldAppID
+            )
+        )
+
+        // Second run is a no-op.
+        XCTAssertFalse(
+            LaunchpadPreferenceStore.migrateLegacyPreferencesIfNeeded(
+                from: oldDomain,
+                to: newDomain
+            )
+        )
+        XCTAssertEqual(
+            LaunchpadPreferenceStore.readString(domain: newDomain, key: "legacyOnlyKey"),
+            "from-legacy"
+        )
+    }
+
     func testEncodeFoldersWrapperMatchesPersistenceEncoder() throws {
         let folders = [
             AppFolder(id: "folder-1", name: "开发", appIDs: ["com.example.Foo#/Users/alex/Applications/Foo.app"])
@@ -168,6 +251,22 @@ final class LaunchpadPreferenceStoreTests: XCTestCase {
     private func preferencesPlistURL(_ domain: String) -> URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Preferences/\(domain).plist")
+    }
+
+    private func clearPreferencesDomain(_ domain: String) {
+        let applicationID = domain as CFString
+        CFPreferencesAppSynchronize(applicationID)
+        if let keys = CFPreferencesCopyKeyList(
+            applicationID,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) as? [String] {
+            for key in keys {
+                CFPreferencesSetAppValue(key as CFString, nil, applicationID)
+            }
+        }
+        CFPreferencesAppSynchronize(applicationID)
+        try? FileManager.default.removeItem(at: preferencesPlistURL(domain))
     }
 
     private func clearLayoutDomain(_ domain: String) {

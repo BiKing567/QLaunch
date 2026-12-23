@@ -190,7 +190,7 @@ async function main(): Promise<void> {
     version: readPackageVersion(),
     buildNumber: readBuildNumber(),
     productName: "QLaunch Dev",
-    bundleIdentifier: "com.qzrzz.qlaunchpad.dev",
+    bundleIdentifier: "com.biking567.qlaunch.dev",
     signIdentity: "-",
   });
 

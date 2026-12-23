@@ -668,7 +668,7 @@ export async function buildApp(options: AppBuildOptions): Promise<AppBuildResult
   const configuration = options.configuration;
   const productName = options.productName ?? (configuration === "debug" ? "QLaunch Dev" : "QLaunch");
   const bundleIdentifier = options.bundleIdentifier ?? (
-    configuration === "debug" ? "com.qzrzz.qlaunchpad.dev" : "com.qzrzz.qlaunchpad"
+    configuration === "debug" ? "com.biking567.qlaunch.dev" : "com.biking567.qlaunch"
   );
   const scratchPath = join(ROOT_DIR, "build/SwiftPM");
 

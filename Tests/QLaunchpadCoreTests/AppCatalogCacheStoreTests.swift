@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 
 final class AppCatalogCacheStoreTests: XCTestCase {
-    private let testDomain = "com.qzrzz.qlaunchpad.test.\(UUID().uuidString)"
+    private let testDomain = "com.biking567.qlaunch.test.\(UUID().uuidString)"
 
     override func tearDown() {
         AppCatalogCacheStore.clear(domain: testDomain)

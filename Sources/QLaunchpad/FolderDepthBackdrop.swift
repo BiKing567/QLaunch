@@ -6,7 +6,7 @@ import QuartzCore
 /// Dedicated worker that executes Gaussian blur and CAMetalLayer presentation
 /// on a private serial queue so drawable waits never block the main thread.
 private final class BackdropBlurWorker: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.qzrzz.qlaunchpad.backdrop-blur", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "com.biking567.qlaunch.backdrop-blur", qos: .userInteractive)
     private var isBlurInFlight = false
     private var pendingProgress: Float?
     private var blurKernels: [Int: MPSImageGaussianBlur] = [:]

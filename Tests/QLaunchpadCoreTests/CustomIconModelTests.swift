@@ -7,7 +7,7 @@ final class CustomIconModelTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        testDomain = "com.qzrzz.qlaunchpad.test-\(UUID().uuidString)"
+        testDomain = "com.biking567.qlaunch.test-\(UUID().uuidString)"
         tempDir = CustomIconManifestStore.customIconsDirectoryURL(domain: testDomain)
         try? FileManager.default.removeItem(at: tempDir)
     }

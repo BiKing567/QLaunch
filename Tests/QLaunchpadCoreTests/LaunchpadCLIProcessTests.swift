@@ -3,7 +3,7 @@ import XCTest
 @testable import QLaunchpadCore
 
 final class LaunchpadCLIProcessTests: XCTestCase {
-    private let dryRunDomain = "com.qzrzz.qlaunchpad.tests.cli.\(UUID().uuidString)"
+    private let dryRunDomain = "com.biking567.qlaunch.tests.cli.\(UUID().uuidString)"
     private let cliHomeDirectory = FileManager.default.temporaryDirectory
         .appendingPathComponent("qlaunch-cli-tests-\(UUID().uuidString)", isDirectory: true)
 

@@ -12,6 +12,8 @@ public enum LaunchpadPersistence {
     public static let iconSizeTierKey = "launchpadIconSizeTier"
     public static let paginationTypeKey = "launchpadPaginationType"
     public static let pagesKey = "launchpadPages"
+    public static let customAppNamesKey = "customAppNames"
+    public static let appNotesKey = "appNotes"
 
     /// Compact `[{id,name,appIDs}]`. Key order is fixed so persist-if-changed
     /// can compare encoded `Data` without false dirty writes.

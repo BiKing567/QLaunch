@@ -6,6 +6,16 @@ import QLaunchpadCore
 import simd
 import UniformTypeIdentifiers
 
+extension AppLabelSize {
+    static var current: Self {
+        guard let rawValue = UserDefaults.standard.string(forKey: defaultsKey),
+              let size = Self(rawValue: rawValue) else {
+            return .medium
+        }
+        return size
+    }
+}
+
 // MARK: - GPU instance layout (four float4/uint4 slots, 64-byte stride)
 
 /// One quad. Keeping every field at 16-byte alignment makes the Swift and Metal
@@ -245,6 +255,15 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     let folderDrawableProvider = FolderDrawableProvider()
     var hasDrawnFolderFrame = false
     let store: AppStore
+    lazy var appRenameEditor = AppRenameEditor(store: store)
+    lazy var appNoteEditor = AppNoteEditor(store: store)
+    lazy var appUninstallCoordinator: AppUninstallCoordinator = {
+        let coordinator = AppUninstallCoordinator(store: store)
+        coordinator.onExecutionStateChanged = { [weak self] executing in
+            self?.onUninstallExecutionChanged?(executing)
+        }
+        return coordinator
+    }()
     let commandQueue: MTLCommandQueue
     let iconPipelineFloat16: MTLRenderPipelineState
     let textPipelineFloat16: MTLRenderPipelineState
@@ -260,6 +279,10 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     var currentPageOffset = 0.0
     var lastRenderQuality = IconRenderQuality.current
     var lastCatalogSignature: AppResourceSignature?
+    /// Last observed app display names. App IDs and bundle paths stay stable
+    /// during a custom rename, so text caches and visible items need this
+    /// separate signal to refresh immediately.
+    var lastAppDisplayNames: [String: String] = [:]
     /// Folder metadata covered by the current resource-prewarm plan. Page-only
     /// changes must not invalidate a full-catalog resident bake.
     var lastResourceFolders: [AppFolder]?
@@ -322,9 +345,25 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
 
     var dragSource: Int?
     var draggedAppID: String?
+    var isExternalDockDragActive = false
+    var externalDockDragAppID: String?
+    var externalDockDragPreviewSize: CGFloat = 0
+    var isDockOnlyDrag = false
+    var dockDragFallbackAppID: String?
+    var onExternalDockDragChanged: ((Bool, Bool) -> Void)?
+    var onUninstallExecutionChanged: ((Bool) -> Void)?
     var dragGeneration: UInt64 = 0
     var dragDestination: Int?
     var dragStart: CGPoint = .zero
+    /// Last sampled AppKit pointer position for editable Dock drag direction.
+    var lastDockDragCheckPoint: CGPoint?
+    struct DockApproachContext {
+        let edge: DockEdge
+        let screenSafeInsets: LaunchpadSafeInsets
+        let tileSizePreference: CGFloat?
+    }
+    /// Cached once per drag so the 120fps draw loop never hits CFPreferences.
+    var dockApproachContext: DockApproachContext?
     /// Current pointer position in top-left view coordinates.
     var dragPoint: CGPoint = .zero
     /// Keeps the icon under the same part of the pointer that was clicked.
@@ -473,6 +512,22 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let itemID: String
         let from: CGPoint
         let startTime: CFTimeInterval
+        let fromScale: CGFloat
+        let fadeLabel: Bool
+
+        init(
+            itemID: String,
+            from: CGPoint,
+            startTime: CFTimeInterval,
+            fromScale: CGFloat = 1.0,
+            fadeLabel: Bool = false
+        ) {
+            self.itemID = itemID
+            self.from = from
+            self.startTime = startTime
+            self.fromScale = fromScale
+            self.fadeLabel = fadeLabel
+        }
     }
     var dragReleaseAnimation: DragReleaseAnimation?
     let dragReleaseDuration: CFTimeInterval = 0.24
@@ -747,6 +802,10 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             name: UserDefaults.didChangeNotification, object: nil
         )
         NotificationCenter.default.addObserver(
+            self, selector: #selector(settingsChanged),
+            name: .qlaunchpadSettingsChanged, object: nil
+        )
+        NotificationCenter.default.addObserver(
             self, selector: #selector(presentationChanged(_:)),
             name: .qlaunchpadPresentationChanged, object: nil
         )
@@ -962,11 +1021,16 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     var appliedDrawableCount: Int?
 
     var textAtlasOptions: TextAtlas.Options {
+        var options: TextAtlas.Options
         switch IconRenderQuality.current {
-        case .quality: .standard
-        case .performance: .performance
-        case .lowMemory: .lowMemory
+        case .quality: options = .standard
+        case .performance: options = .performance
+        case .lowMemory: options = .lowMemory
         }
+        let labelSize = AppLabelSize.current
+        options.pointSize = labelSize.pointSize
+        options.maxWidthPoints = labelSize.maxWidthPoints
+        return options
     }
 
     // MARK: Shader source
@@ -1320,6 +1384,38 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 cachedResidentTextAtlasItems = nil
                 folderAppInfoCache.removeAll()
             }
+            let currentNames = Dictionary(
+                store.apps.map { ($0.id, $0.name) },
+                uniquingKeysWith: { _, latest in latest }
+            )
+            if lastAppDisplayNames.isEmpty {
+                lastAppDisplayNames = currentNames
+            } else if currentNames != lastAppDisplayNames {
+                lastAppDisplayNames = currentNames
+                cancelTextAtlasBuild()
+                lastTextSignature = nil
+                cachedResidentTextAtlasItems = nil
+                folderAppInfoCache.removeAll()
+                func updatingAppNames(_ items: [LaunchpadItem]) -> [LaunchpadItem] {
+                    items.map { item in
+                        guard case .app(let app) = item,
+                              let updated = store.app(withID: app.id) else { return item }
+                        return .app(updated)
+                    }
+                }
+                displayedItems = updatingAppNames(displayedItems)
+                if let pending = pendingDisplayItems {
+                    pendingDisplayItems = updatingAppNames(pending)
+                }
+                if store.openedFolderID != nil,
+                   IconRenderQuality.current == .quality,
+                   folderTransition == nil,
+                   !isAppearanceCrossfadeActive,
+                   pendingTargetAppearance == nil,
+                   !isHiddenSwapchainReleased {
+                    syncFolderDepthBackdropIfNeeded()
+                }
+            }
             scheduleResourcePrewarmingIfNeeded(prune: true)
         }
         // A catalog update during first-page bake must not present a rest-pose
@@ -1336,6 +1432,9 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             return
         }
         needsDisplay = true
+        if store.presentation != .hidden || window?.isVisible == true {
+            startDisplayLink()
+        }
     }
 
     @objc func renderQualityChanged() {
@@ -1768,6 +1867,11 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     }
 
     func resetForHiddenState() {
+        if DockDragStateRules.shouldClearExternalStateForHidden(
+            isExternalDockDragActive: isExternalDockDragActive
+        ) {
+            clearExternalDockDragState(notifyDelegate: true)
+        }
         resetInteractivePresentationState()
         if GridLayoutPreset.current.isInfiniteCanvas, let snapshot = lastFolderSource {
             let rootItems = store.isSearching ? store.launchpadItems : store.displayItems
@@ -3252,6 +3356,14 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         let dragSourceItemID: String? = dragSource.flatMap {
             displayedItems.indices.contains($0) ? displayedItems[$0].id : nil
         }
+        let dockApproach: (progress: CGFloat, scale: CGFloat, labelAlpha: Float) =
+            (didDrag && draggedAppID != nil)
+                ? dockApproachVisualState(metrics: metrics)
+                : (progress: 0, scale: 1, labelAlpha: 1)
+        let effectiveDraggedCenter = CGPoint(
+            x: dragPoint.x - dragGrabOffset.x * (1 - dockApproach.progress),
+            y: dragPoint.y - dragGrabOffset.y * (1 - dockApproach.progress)
+        )
         var focusSprites: [SpriteInstance] = []
         var draggedIconDraw: (texture: MTLTexture, nextTexture: MTLTexture, sprite: SpriteInstance)?
         let pileAnchorID = draggedAppID ?? dragReleaseAnimation?.itemID
@@ -3306,7 +3418,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     activeCardMetrics: activeCardMetrics,
                     restCanvas: style.restCanvas,
                     canvasMetrics: canvasMetrics,
-                    draggedCenterOverride: isDragged ? draggedItemCenter : nil,
+                    draggedCenterOverride: isDragged ? effectiveDraggedCenter : nil,
                     applyScaleAndOffset: !viewTransitionActive,
                     applyMotion: !viewTransitionActive && !isOpeningAppTarget,
                     openingAppOpacity: isOpeningAppTarget ? Float(pow(presentationPhase, 5)) : nil,
@@ -3318,12 +3430,18 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 let entrance = pose.entrance
                 let finalCenter = pose.finalCenter
                 var c = pose.center
+                var releaseScale: CGFloat = 1
+                var releaseLabelAlpha: Float = 1
                 if let release = dragReleaseAnimation, isReturning {
                     let elapsed = CACurrentMediaTime() - release.startTime
                     let raw = CGFloat(elapsed / dragReleaseDuration)
                     let progress = smoothstep(raw)
                     c.x = release.from.x + (finalCenter.x - release.from.x) * progress
                     c.y = release.from.y + (finalCenter.y - release.from.y) * progress
+                    releaseScale = release.fromScale + (1 - release.fromScale) * progress
+                    if release.fadeLabel {
+                        releaseLabelAlpha = Float(progress)
+                    }
                 }
                 if style.recedeTowardCenter < 0.999 {
                     c.x = midX + (c.x - midX) * style.recedeTowardCenter
@@ -3392,9 +3510,12 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     hasTexture: hasTexture,
                     now: now
                 )
-                let drawnAlpha = alpha * reveal
+                var drawnAlpha = alpha * reveal
                     * (isCollapsedSibling ? Float(1 - collapseProgress) : 1)
                     * (isExpandingSibling ? Float(expandProgress) : 1)
+                if isExternalDockDragActive, externalDockDragAppID == itemID {
+                    drawnAlpha = 0
+                }
 
                 // Preserve the exact 40% pressed opacity while the launched
                 // icon fades. Clearing dragSource on mouse-up must not briefly
@@ -3413,7 +3534,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 let isFolderDropTarget = isHoverVisualTarget && folder != nil
                 let targetScale = isFolderDropTarget ? 1 + 0.08 * hoverProgress : 1
                 let baseIconSize = activeCardMetrics?.iconSize ?? metrics.iconSize
-                let iconSize = baseIconSize * itemScale * targetScale
+                let iconSize = baseIconSize * itemScale * targetScale * releaseScale
+                    * (isDragged ? dockApproach.scale : 1)
 
                 if let folder, drawnAlpha > 0.005 {
                     let padSize = iconSize * 0.8125
@@ -3561,7 +3683,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                             center: lc,
                             size: size,
                             uv: label.uv,
-                            alpha: drawnAlpha * 0.95,
+                            alpha: drawnAlpha * 0.95 * releaseLabelAlpha
+                                * (isDragged ? dockApproach.labelAlpha : 1),
                             snapToPixels: snapToPixels
                         )
                     )

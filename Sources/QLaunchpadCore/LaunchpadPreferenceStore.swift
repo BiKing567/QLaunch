@@ -24,8 +24,61 @@ public struct LaunchpadPersistedLayout: Equatable, Sendable {
 }
 
 public enum LaunchpadPreferenceStore {
-    public static let releaseDomain = "com.qzrzz.qlaunchpad"
-    public static let developmentDomain = "com.qzrzz.qlaunchpad.dev"
+    public static let releaseDomain = "com.biking567.qlaunch"
+    public static let developmentDomain = "com.biking567.qlaunch.dev"
+    public static let legacyReleaseDomain = "com.qzrzz.qlaunchpad"
+    public static let legacyDevelopmentDomain = "com.qzrzz.qlaunchpad.dev"
+    public static let legacyMigrationCompletedKey = "didMigrateFromLegacyBundleID"
+
+    public static func legacyDomain(for domain: String) -> String? {
+        switch domain {
+        case releaseDomain:
+            return legacyReleaseDomain
+        case developmentDomain:
+            return legacyDevelopmentDomain
+        default:
+            return nil
+        }
+    }
+
+    @discardableResult
+    public static func migrateLegacyPreferencesIfNeeded(from oldDomain: String, to newDomain: String) -> Bool {
+        guard !oldDomain.isEmpty, !newDomain.isEmpty, oldDomain != newDomain else {
+            return false
+        }
+        let oldAppID = oldDomain as CFString
+        let newAppID = newDomain as CFString
+        CFPreferencesAppSynchronize(newAppID)
+        if CFPreferencesCopyAppValue(legacyMigrationCompletedKey as CFString, newAppID) as? Bool == true {
+            return false
+        }
+
+        CFPreferencesAppSynchronize(oldAppID)
+        let keys = CFPreferencesCopyKeyList(
+            oldAppID,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) as? [String] ?? []
+
+        var migratedAny = false
+        for key in keys where key != legacyMigrationCompletedKey {
+            let keyRef = key as CFString
+            guard CFPreferencesCopyAppValue(keyRef, newAppID) == nil,
+                  let value = CFPreferencesCopyAppValue(keyRef, oldAppID) else {
+                continue
+            }
+            CFPreferencesSetAppValue(keyRef, value, newAppID)
+            migratedAny = true
+        }
+
+        CFPreferencesSetAppValue(
+            legacyMigrationCompletedKey as CFString,
+            kCFBooleanTrue,
+            newAppID
+        )
+        CFPreferencesAppSynchronize(newAppID)
+        return migratedAny
+    }
 
     public static func encodeFolders(_ folders: [AppFolder]) throws -> Data {
         try LaunchpadPersistence.encodeFolders(folders)

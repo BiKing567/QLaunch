@@ -214,6 +214,7 @@ extension LaunchpadMetalView {
               contentTransitionPhase == .idle,
               !isFolderTransitionActive,
               !isPanningPage,
+              !DockDragStateRules.blocksCanvasEdgePan(isExternalDockDragActive: isExternalDockDragActive),
               canvasEdgePanArmed,
               let pointer = canvasEdgePointer else {
             return .zero

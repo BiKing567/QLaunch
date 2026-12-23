@@ -35,7 +35,7 @@ test -x /Applications/QLaunch.app/Contents/MacOS/QLaunchpad && echo ok
 - 无 `--dev` / `--domain` / `--app` 的 `swift run QLaunchpad …`（会被拒绝，还可能写错偏好域）
 - 只跑 `validate` 就宣布整理成功（`validate` 不扫本机应用，编造的 id 也能通过）
 
-从 `.app` 启动时，自动读写该包自己的偏好（正式版 `com.qzrzz.qlaunchpad`，开发包 `.dev`）。不要乱加 `--domain`，除非用户明确指定另一个安装。
+从 `.app` 启动时，自动读写该包自己的偏好（正式版 `com.biking567.qlaunch`，开发包 `.dev`）。不要乱加 `--domain`，除非用户明确指定另一个安装。
 
 ## 2. 如何获取当前列表
 

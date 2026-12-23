@@ -51,7 +51,12 @@ extension LaunchpadMetalView {
         lastGroupingMotionTime = now
     }
 
-    func beginDragReleaseAnimation(itemID: String) {
+    func beginDragReleaseAnimation(
+        itemID: String,
+        from: CGPoint? = nil,
+        fromScale: CGFloat = 1.0,
+        fadeLabel: Bool = false
+    ) {
         if let index = displayedItems.firstIndex(where: { $0.id == itemID }) {
             let slot = slotIndex(for: itemID, in: displayedItems, fallbackIndex: index)
             reorderVisualSlots[itemID] = Double(slot)
@@ -59,13 +64,34 @@ extension LaunchpadMetalView {
         }
         dragReleaseAnimation = DragReleaseAnimation(
             itemID: itemID,
-            from: CGPoint(
+            from: from ?? CGPoint(
                 x: dragPoint.x - dragGrabOffset.x,
                 y: dragPoint.y - dragGrabOffset.y
             ),
-            startTime: CACurrentMediaTime()
+            startTime: CACurrentMediaTime(),
+            fromScale: fromScale,
+            fadeLabel: fadeLabel
         )
         startDisplayLink()
+    }
+
+    func beginDragReleaseAnimationForCurrentDrag(itemID: String) {
+        let metrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
+        let approach = dockApproachVisualState(metrics: metrics)
+        if approach.progress > 0.01 {
+            let center = CGPoint(
+                x: dragPoint.x - dragGrabOffset.x * (1 - approach.progress),
+                y: dragPoint.y - dragGrabOffset.y * (1 - approach.progress)
+            )
+            beginDragReleaseAnimation(
+                itemID: itemID,
+                from: center,
+                fromScale: approach.scale,
+                fadeLabel: approach.progress > 0.05
+            )
+        } else {
+            beginDragReleaseAnimation(itemID: itemID)
+        }
     }
 
     func commitDragSession(draggedID: String?) {
@@ -314,6 +340,13 @@ extension LaunchpadMetalView {
             return
         }
 
+        let approachMetrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
+        let suppressGroupingForDockApproach =
+            dockApproachVisualState(
+                metrics: approachMetrics,
+                respectGroupingLock: false
+            ).progress > 0.35
+
         if selectedItemIDs.count > 1, selectedItemIDs.contains(draggedAppID) {
             if store.isCustomPagingActive {
                 let metrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
@@ -403,15 +436,17 @@ extension LaunchpadMetalView {
         // When centered over an icon, retain the candidate in place so it stays steady
         // and never swaps slots or dodges away while the user is aiming to group.
         var nearestCandidate: (id: String, distance: CGFloat)?
-        for (index, item) in displayedItems.enumerated() where item.id != draggedAppID {
-            guard canGroup(sourceID: draggedAppID, targetID: item.id) else { continue }
-            let itemSlot = slotIndex(for: item.id, in: displayedItems, fallbackIndex: index)
-            let visualIndex = reorderVisualSlots[item.id] ?? Double(itemSlot)
-            let center = interactionIconCenter(globalIndex: visualIndex, metrics: metrics)
-            let distance = hypot(draggedCenter.x - center.x, draggedCenter.y - center.y)
-            guard distance <= groupingAcquireRadius else { continue }
-            if nearestCandidate == nil || distance < nearestCandidate!.distance {
-                nearestCandidate = (item.id, distance)
+        if !suppressGroupingForDockApproach {
+            for (index, item) in displayedItems.enumerated() where item.id != draggedAppID {
+                guard canGroup(sourceID: draggedAppID, targetID: item.id) else { continue }
+                let itemSlot = slotIndex(for: item.id, in: displayedItems, fallbackIndex: index)
+                let visualIndex = reorderVisualSlots[item.id] ?? Double(itemSlot)
+                let center = interactionIconCenter(globalIndex: visualIndex, metrics: metrics)
+                let distance = hypot(draggedCenter.x - center.x, draggedCenter.y - center.y)
+                guard distance <= groupingAcquireRadius else { continue }
+                if nearestCandidate == nil || distance < nearestCandidate!.distance {
+                    nearestCandidate = (item.id, distance)
+                }
             }
         }
 
@@ -721,12 +756,17 @@ extension LaunchpadMetalView {
         applyAnimatedLayout(store.activeDisplayItems)
     }
 
-    private func resetDragInteractionState(isCancelled: Bool) {
+    func resetDragInteractionState(isCancelled: Bool) {
         hasCreatedTentativePageDuringDrag = false
         if store.isDragSessionActive {
             store.endDragSession(committed: false)
         }
         dragSource = nil
+        isDockOnlyDrag = false
+        dockDragFallbackAppID = nil
+        lastDockDragCheckPoint = nil
+        dockApproachContext = nil
+        edgePageDirection = 0
         resetTransientDragTracking(includeReleaseFields: !isCancelled)
         store.setFolderDragState(isDragging: false)
 
@@ -755,7 +795,17 @@ extension LaunchpadMetalView {
 
     @discardableResult
     func cancelActiveDrag() -> Bool {
-        guard didDrag || draggedAppID != nil || store.isDragSessionActive else { return false }
+        guard DockDragStateRules.shouldCancelActiveDrag(
+            didDrag: didDrag,
+            draggedAppID: draggedAppID,
+            isDragSessionActive: store.isDragSessionActive,
+            isExternalDockDragActive: isExternalDockDragActive
+        ) else {
+            return false
+        }
+        if isExternalDockDragActive {
+            clearExternalDockDragState(notifyDelegate: true)
+        }
         discardCancelledDrag()
         startDisplayLink()
         needsDisplay = true
@@ -837,6 +887,9 @@ extension LaunchpadMetalView {
         updateCanvasEdgePointer(with: event)
         isMouseDown = true
         dragStart = convert(event.locationInWindow, from: nil)
+        lastDockDragCheckPoint = nil
+        dockDragFallbackAppID = nil
+        dockApproachContext = nil
         dragGeneration = store.dragGeneration
         dragPoint = CGPoint(x: dragStart.x, y: bounds.height - dragStart.y)
         resetTransientDragTracking(includeReleaseFields: true)
@@ -1177,6 +1230,27 @@ extension LaunchpadMetalView {
         menu.addItem(withTitle: L10n.tr("common.open"), action: #selector(openContextMenuApp), keyEquivalent: "")
         menu.addItem(withTitle: L10n.tr("common.revealInFinder"), action: #selector(revealContextMenuApp), keyEquivalent: "")
         menu.addItem(withTitle: L10n.tr("context.showInfo"), action: #selector(showContextMenuAppInfo), keyEquivalent: "")
+
+        appRenameEditor.parentWindow = window
+        let renameItem = NSMenuItem(
+            title: L10n.tr("common.rename"),
+            action: #selector(AppRenameEditor.renameFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        renameItem.target = appRenameEditor
+        renameItem.representedObject = app.id
+        menu.addItem(renameItem)
+
+        appNoteEditor.parentWindow = window
+        let noteItem = NSMenuItem(
+            title: L10n.tr("context.appNote"),
+            action: #selector(AppNoteEditor.noteFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        noteItem.target = appNoteEditor
+        noteItem.representedObject = app.id
+        menu.addItem(noteItem)
+
         menu.addItem(.separator())
 
         let iconImageItem = NSMenuItem(title: L10n.tr("context.iconImage"), action: nil, keyEquivalent: "")
@@ -1259,7 +1333,22 @@ extension LaunchpadMetalView {
         menu.addItem(.separator())
         let hideItem = menu.addItem(withTitle: L10n.tr("common.hide"), action: #selector(hideContextMenuApp), keyEquivalent: "")
         hideItem.isEnabled = !store.hiddenAppIDs.contains(app.id)
-        for item in menu.items where item.action != nil {
+        if AppUninstallerCore.isUninstallable(
+            appURL: app.url,
+            ownBundleURL: Bundle.main.bundleURL
+        ) {
+            menu.addItem(.separator())
+            appUninstallCoordinator.parentWindow = window
+            let uninstallItem = NSMenuItem(
+                title: L10n.tr("context.uninstallApp"),
+                action: #selector(AppUninstallCoordinator.uninstallFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            uninstallItem.target = appUninstallCoordinator
+            uninstallItem.representedObject = app.id
+            menu.addItem(uninstallItem)
+        }
+        for item in menu.items where item.action != nil && item.target == nil {
             item.target = self
         }
         return menu
@@ -1591,6 +1680,9 @@ extension LaunchpadMetalView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isExternalDockDragActive {
+            return
+        }
         if isMouseDownSwallowedDuringLock || isFolderCloseInputBlocked {
             return
         }
@@ -1601,6 +1693,17 @@ extension LaunchpadMetalView {
         let point = convert(event.locationInWindow, from: nil)
         dragPoint = CGPoint(x: point.x, y: bounds.height - point.y)
         canvasEdgePointer = dragPoint
+        let recentDelta = CGVector(
+            dx: point.x - (lastDockDragCheckPoint?.x ?? dragStart.x),
+            dy: point.y - (lastDockDragCheckPoint?.y ?? dragStart.y)
+        )
+        if let last = lastDockDragCheckPoint {
+            if hypot(point.x - last.x, point.y - last.y) >= 4 {
+                lastDockDragCheckPoint = point
+            }
+        } else {
+            lastDockDragCheckPoint = point
+        }
         if hypot(point.x - dragStart.x, point.y - dragStart.y) > 12 {
             if !didDrag {
                 didDrag = true
@@ -1628,17 +1731,48 @@ extension LaunchpadMetalView {
         }
 
         if !store.allowsUserLayoutEditing,
-           draggedAppID != nil,
+           let draggedID = draggedAppID,
            !isPanningPage,
            didDrag {
-            if case .auto = store.layoutMode {
-                pendingAutoLayoutReorderHint = true
+            if !isDockOnlyDrag {
+                let delta = CGVector(
+                    dx: point.x - dragStart.x,
+                    dy: point.y - dragStart.y
+                )
+                let edge = currentSystemDockEdgeAndInsets(for: point).edge
+                if canInitiateExternalDockDrag(for: draggedID) != nil,
+                   DockDropEdgeDetector.isDragMovingTowardDock(
+                       deltaAppKit: delta,
+                       edge: edge
+                   ) {
+                    isDockOnlyDrag = true
+                } else {
+                    if case .auto = store.layoutMode {
+                        pendingAutoLayoutReorderHint = true
+                    }
+                    dockDragFallbackAppID = canInitiateExternalDockDrag(for: draggedID) != nil
+                        ? draggedID
+                        : nil
+                    draggedAppID = nil
+                    dragSource = nil
+                    beginEmptyAreaPagePan(from: dragStart)
+                    applyPagePan(at: point)
+                    return
+                }
             }
-            draggedAppID = nil
-            dragSource = nil
-            beginEmptyAreaPagePan(from: dragStart)
-            applyPagePan(at: point)
-            return
+            if isDockOnlyDrag {
+                if tryBeginExternalDockDragIfNeeded(
+                    at: point,
+                    recentDelta: recentDelta,
+                    requireEditableGate: !isDockOnlyDrag,
+                    event: event
+                ) {
+                    return
+                }
+                startDisplayLink()
+                needsDisplay = true
+                return
+            }
         }
 
         if pageIndicatorClick {
@@ -1656,9 +1790,64 @@ extension LaunchpadMetalView {
             return
         }
 
+        if store.openedFolderID == nil,
+           !isPanningPage,
+           dragSource != nil,
+           didDrag,
+           tryBeginExternalDockDragIfNeeded(
+               at: point,
+               recentDelta: recentDelta,
+               requireEditableGate: !isDockOnlyDrag,
+               event: event
+           ) {
+            return
+        }
+
         updateEdgePageDirection(for: point)
 
         if isPanningPage {
+            if let fallbackID = dockDragFallbackAppID,
+               store.openedFolderID == nil,
+               !store.allowsUserLayoutEditing {
+                let (edge, screenInsets) = currentSystemDockEdgeAndInsets(for: point)
+                let totalDelta = CGVector(
+                    dx: point.x - dragStart.x,
+                    dy: point.y - dragStart.y
+                )
+                let movingTowardDock = DockDropEdgeDetector.isDragMovingTowardDock(
+                    deltaAppKit: recentDelta,
+                    edge: edge
+                )
+                let inTriggerZone = DockDropEdgeDetector.isPointInDockTriggerZone(
+                    point,
+                    in: bounds,
+                    edge: edge,
+                    screenSafeInsets: screenInsets
+                )
+                let minimalPanTowardDock = DockDropEdgeDetector.isDragMovingTowardDock(
+                    deltaAppKit: totalDelta,
+                    edge: edge
+                ) && abs(currentPageOffset - store.targetPage) < 0.2
+                if movingTowardDock && (inTriggerZone || minimalPanTowardDock) {
+                    endPagePanIfNeeded(includingActiveGesture: true)
+                    isPanningPage = false
+                    pendingAutoLayoutReorderHint = false
+                    draggedAppID = fallbackID
+                    isDockOnlyDrag = true
+                    dockDragFallbackAppID = nil
+                    if tryBeginExternalDockDragIfNeeded(
+                        at: point,
+                        recentDelta: recentDelta,
+                        requireEditableGate: false,
+                        event: event
+                    ) {
+                        return
+                    }
+                    startDisplayLink()
+                    needsDisplay = true
+                    return
+                }
+            }
             applyPagePan(at: point)
             return
         }
@@ -1670,6 +1859,9 @@ extension LaunchpadMetalView {
 
     override func mouseUp(with event: NSEvent) {
         isMouseDown = false
+        if isExternalDockDragActive {
+            return
+        }
         if isMouseDownSwallowedDuringLock {
             isMouseDownSwallowedDuringLock = false
             dragSource = nil
@@ -1683,6 +1875,11 @@ extension LaunchpadMetalView {
         }
         defer {
             resetDragInteractionState(isCancelled: false)
+        }
+
+        if isDockOnlyDrag, didDrag, let draggedAppID {
+            beginDragReleaseAnimationForCurrentDrag(itemID: draggedAppID)
+            return
         }
 
         if marqueeStart != nil {
@@ -1778,7 +1975,7 @@ extension LaunchpadMetalView {
                     applyAnimatedLayout(store.activeDisplayItems)
                 } else {
                     beginMultiDragReleaseIfNeeded(for: draggedAppID)
-                    beginDragReleaseAnimation(itemID: draggedAppID)
+                    beginDragReleaseAnimationForCurrentDrag(itemID: draggedAppID)
                 }
                 return
             }
@@ -1791,7 +1988,7 @@ extension LaunchpadMetalView {
             if selectedItemIDs.count > 1 && selectedItemIDs.contains(draggedAppID) {
                 commitDragSession(draggedID: draggedAppID)
                 beginMultiDragReleaseIfNeeded(for: draggedAppID)
-                beginDragReleaseAnimation(itemID: draggedAppID)
+                beginDragReleaseAnimationForCurrentDrag(itemID: draggedAppID)
                 return
             }
             var completedGrouping = false
@@ -1857,7 +2054,7 @@ extension LaunchpadMetalView {
                         }
                     }
                     commitDragSession(draggedID: draggedAppID)
-                    beginDragReleaseAnimation(itemID: draggedAppID)
+                    beginDragReleaseAnimationForCurrentDrag(itemID: draggedAppID)
                     return
                 }
 
@@ -1893,7 +2090,7 @@ extension LaunchpadMetalView {
                     }
                 }
                 commitDragSession(draggedID: draggedAppID)
-                beginDragReleaseAnimation(itemID: draggedAppID)
+                beginDragReleaseAnimationForCurrentDrag(itemID: draggedAppID)
             }
             return
         }

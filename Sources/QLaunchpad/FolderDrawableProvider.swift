@@ -14,7 +14,7 @@ private struct FolderDrawableRequest: @unchecked Sendable {
 @MainActor
 final class FolderDrawableProvider {
     private let queue = DispatchQueue(
-        label: "com.qzrzz.qlaunchpad.folder-drawable",
+        label: "com.biking567.qlaunch.folder-drawable",
         qos: .userInteractive
     )
     private var readyDrawable: CAMetalDrawable?

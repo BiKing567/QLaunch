@@ -152,7 +152,7 @@ final class IconTextureStore: @unchecked Sendable {
     private var inflightBakes = Set<CacheKey>()
     /// When non-nil, only these app IDs may be baked or retained (page window).
     private var allowedAppIDs: Set<String>?
-    private let bakeNotifyQueue = DispatchQueue(label: "com.qzrzz.qlaunchpad.icon-bake.notify")
+    private let bakeNotifyQueue = DispatchQueue(label: "com.biking567.qlaunch.icon-bake.notify")
     private var bakeNotifyScheduled = false
 
     private var pixelSize = GridLayoutPreset.current.iconPixelSize(

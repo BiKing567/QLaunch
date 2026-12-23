@@ -88,10 +88,180 @@ final class AppSearchMatcherTests: XCTestCase {
     }
 
     func testEmptyQueryHasNoRank() {
-        XCTAssertNil(AppSearchMatcher(query: " \n ").rank(
+        let matcher = AppSearchMatcher(query: " \n ")
+        XCTAssertTrue(matcher.isEmpty)
+        XCTAssertNil(matcher.rank(
             name: "Adobe Photoshop",
             bundleIdentifier: "com.adobe.photoshop",
             pinyin: .empty
         ))
+    }
+
+    func testNonEmptyQueryReportsNotEmpty() {
+        XCTAssertFalse(AppSearchMatcher(query: "ps").isEmpty)
+    }
+
+    func testAlternateNameMatchesAllNameRanks() {
+        let exact = AppSearchMatcher(query: "Visual Studio Code").rank(
+            name: "Code",
+            bundleIdentifier: "com.microsoft.VSCode",
+            pinyin: .empty,
+            alternateName: "Visual Studio Code"
+        )
+        let prefix = AppSearchMatcher(query: "visual").rank(
+            name: "Code",
+            bundleIdentifier: "com.microsoft.VSCode",
+            pinyin: .empty,
+            alternateName: "Visual Studio Code"
+        )
+        let substring = AppSearchMatcher(query: "studio").rank(
+            name: "Code",
+            bundleIdentifier: "com.microsoft.VSCode",
+            pinyin: .empty,
+            alternateName: "Visual Studio Code"
+        )
+
+        XCTAssertEqual(exact, .exactName)
+        XCTAssertEqual(prefix, .namePrefix)
+        XCTAssertEqual(substring, .nameSubstring)
+    }
+
+    func testAlternateNameSupportsOrderedCharacters() {
+        let matcher = AppSearchMatcher(query: "vco")
+        let rank = matcher.rank(
+            name: "Code",
+            bundleIdentifier: "com.microsoft.VSCode",
+            pinyin: .empty,
+            alternateName: "Visual Studio Code"
+        )
+
+        XCTAssertEqual(rank, .orderedCharacters)
+    }
+
+    func testAlternateNameDoesNotBlockMetadataRank() {
+        let metadata = AppSearchMatcher(query: "microsoft").rank(
+            name: "Code",
+            bundleIdentifier: "com.microsoft.VSCode",
+            pinyin: .empty,
+            alternateName: "Visual Studio Code"
+        )
+        XCTAssertEqual(metadata, .existingMetadata)
+    }
+
+    func testAlternatePinyinMatchesExistingMetadata() {
+        let alternateMusic = PinyinSearchMetadata.make(for: "音乐")
+        let matcher = AppSearchMatcher(query: "yy")
+
+        let rank = matcher.rank(
+            name: "NetEase",
+            bundleIdentifier: "com.netease.music",
+            pinyin: .empty,
+            alternateName: "音乐",
+            alternatePinyin: alternateMusic
+        )
+
+        XCTAssertEqual(rank, .existingMetadata)
+    }
+
+    func testNoteMatchesExistingMetadata() {
+        let matcher = AppSearchMatcher(query: "favorite")
+        let rank = matcher.rank(
+            name: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            pinyin: .empty,
+            note: "My favorite browser"
+        )
+
+        XCTAssertEqual(rank, .existingMetadata)
+    }
+
+    func testBlankNoteDoesNotMatch() {
+        let matcher = AppSearchMatcher(query: "favorite")
+        let rank = matcher.rank(
+            name: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            pinyin: .empty,
+            note: "   \n ",
+            alternateName: "   "
+        )
+
+        XCTAssertNil(rank)
+    }
+
+    func testASCIINameUsesFastPathWithCaseInsensitiveMatch() {
+        let matcher = AppSearchMatcher(query: "PS")
+        let rank = matcher.rank(
+            name: "Adobe Photoshop",
+            bundleIdentifier: "com.adobe.photoshop",
+            pinyin: .empty
+        )
+
+        XCTAssertEqual(rank, .orderedCharacters)
+    }
+
+    func testDiacriticFallbackMatchesUnicodeName() {
+        let exact = AppSearchMatcher(query: "cafe").rank(
+            name: "Café",
+            bundleIdentifier: "com.example.cafe",
+            pinyin: .empty
+        )
+        let substring = AppSearchMatcher(query: "España").rank(
+            name: "Café España",
+            bundleIdentifier: "com.example.cafe",
+            pinyin: .empty
+        )
+
+        XCTAssertEqual(exact, .exactName)
+        XCTAssertEqual(substring, .nameSubstring)
+    }
+
+    func testUnicodeOrderedFallbackHandlesNonASCIIValue() {
+        let matcher = AppSearchMatcher(query: "bt")
+        let rank = matcher.rank(
+            name: "α Beta",
+            bundleIdentifier: "com.example.beta",
+            pinyin: .empty,
+            note: "unrelated",
+            alternateName: nil
+        )
+
+        XCTAssertEqual(rank, .orderedCharacters)
+    }
+
+    func testUnicodeOrderedFallbackHandlesNonASCIIQuery() {
+        let matcher = AppSearchMatcher(query: "φγ")
+        let rank = matcher.rank(
+            name: "Φωτογραφία",
+            bundleIdentifier: "com.example.photo",
+            pinyin: .empty
+        )
+
+        XCTAssertEqual(rank, .orderedCharacters)
+    }
+
+    func testCapitalINormalizationIsLocaleSafe() {
+        let prefix = AppSearchMatcher(query: "I").rank(
+            name: "Instagram",
+            bundleIdentifier: "com.burbn.instagram",
+            pinyin: .empty
+        )
+        let exact = AppSearchMatcher(query: "IDLE").rank(
+            name: "Idle",
+            bundleIdentifier: "com.example.idle",
+            pinyin: .empty
+        )
+
+        XCTAssertEqual(prefix, .namePrefix)
+        XCTAssertEqual(exact, .exactName)
+    }
+
+    func testExistingCallersRemainCompatibleWithDefaultedParameters() {
+        let rank = AppSearchMatcher(query: "safari").rank(
+            name: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            pinyin: .empty
+        )
+
+        XCTAssertEqual(rank, .exactName)
     }
 }

@@ -5,7 +5,7 @@ import Foundation
 import os
 import QLaunchpadCore
 
-private let layoutLogger = Logger(subsystem: "com.qzrzz.qlaunchpad", category: "layout")
+private let layoutLogger = Logger(subsystem: "com.biking567.qlaunch", category: "layout")
 
 enum QLaunchpadPreferences {
     static let showMenuBarIconKey = "showMenuBarIcon"
@@ -105,7 +105,10 @@ enum LaunchpadHotKeyPreferences {
 
 struct AppInfo: Identifiable, Hashable, Sendable {
     let id: String
+    /// Displayed name (`appName.display`), including any custom override.
     let name: String
+    let appName: AppName
+    let note: String
     let url: URL
     /// Pre-normalized once because icon cache lookups run for every visible item
     /// on every frame.
@@ -124,15 +127,24 @@ struct AppInfo: Identifiable, Hashable, Sendable {
         url: URL,
         bundleIdentifier: String,
         pinyin: PinyinSearchMetadata? = nil,
+        customName: String? = nil,
+        note: String = "",
         installedAt: Date? = nil,
         lastUsedAt: Date? = nil
     ) {
+        let resolvedName = AppName(
+            original: name,
+            custom: customName,
+            originalPinyin: pinyin
+        )
         self.id = id
-        self.name = name
+        self.name = resolvedName.display
+        self.appName = resolvedName
+        self.note = note
         self.url = url
         self.resourceSourcePath = url.standardizedFileURL.path
         self.bundleIdentifier = bundleIdentifier
-        self.pinyin = pinyin ?? PinyinSearchMetadata.make(for: name)
+        self.pinyin = resolvedName.pinyin
         self.installedAt = installedAt
         self.lastUsedAt = lastUsedAt
     }
@@ -180,14 +192,17 @@ enum AppScanner {
 
     /// Real bundles for system apps whose `/Applications` entries are only
     /// cryptex symlinks. Kept as a fallback when that front-door link is missing.
-    private static var implicitRoots: [URL] {
+    static var implicitRoots: [URL] {
         [
             URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications"),
             URL(fileURLWithPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications")
         ]
     }
 
-    static func scan(additionalRoots: [URL] = []) -> [AppInfo] {
+    static func scan(
+        additionalRoots: [URL] = [],
+        recordPath: ((String) -> Void)? = nil
+    ) -> [AppInfo] {
         struct Candidate {
             let url: URL
             let bundleIdentifier: String
@@ -195,9 +210,23 @@ enum AppScanner {
             let fileName: String
         }
 
-        let appURLs = collectApplicationURLs(
-            from: defaultRoots + implicitRoots + additionalRoots
-        )
+        var recordedPaths = Set<String>()
+        func record(_ path: String) {
+            guard recordedPaths.insert(path).inserted else { return }
+            recordPath?(path)
+        }
+
+        let roots = defaultRoots + implicitRoots + additionalRoots
+        for root in roots {
+            record(root.standardizedFileURL.path)
+        }
+        let appURLs = collectApplicationURLs(from: roots, recordPath: record)
+        for url in appURLs {
+            record(
+                url.appendingPathComponent("Contents/Info.plist")
+                    .standardizedFileURL.path
+            )
+        }
 
         var candidates: [Candidate] = []
         var seenPaths = Set<String>()
@@ -263,7 +292,10 @@ enum AppScanner {
     /// `FileManager.enumerator` does not yield symbolic-link packages, so
     /// `/Applications/Safari.app` (a cryptex symlink) is invisible to it.
     /// Walk with `contentsOfDirectory` and resolve `.app` links ourselves.
-    private static func collectApplicationURLs(from roots: [URL]) -> [URL] {
+    private static func collectApplicationURLs(
+        from roots: [URL],
+        recordPath: ((String) -> Void)? = nil
+    ) -> [URL] {
         let fileManager = FileManager.default
         var urls: [URL] = []
         var seenDirectories = Set<String>()
@@ -288,6 +320,7 @@ enum AppScanner {
         while let directory = stack.popLast() {
             let directoryPath = directory.standardizedFileURL.path
             guard seenDirectories.insert(directoryPath).inserted else { continue }
+            recordPath?(directoryPath)
             // Do not pass `.skipsHiddenFiles`: `/Applications/Safari.app` is a
             // cryptex symlink that reports `isHidden == true` and would be dropped.
             guard let entries = try? fileManager.contentsOfDirectory(
@@ -620,6 +653,11 @@ final class AppStore: ObservableObject {
     /// Root-grid page captured when search starts, restored when search clears.
     private var pageBeforeSearch: Double?
     private var scanTask: Task<Void, Never>?
+    private var lastCatalogSnapshot: ApplicationCatalogSnapshot?
+    private var lastCatalogRoots: [String] = []
+    private var lastCatalogLayoutGeneration: UInt64 = 0
+    private var customAppNames: [String: String] = [:]
+    private var appNotes: [String: String] = [:]
     private var layoutGeneration: UInt64 = 0
     /// Bumped by import / external reload so Metal can drop an in-flight drag.
     private(set) var dragGeneration: UInt64 = 0
@@ -684,6 +722,8 @@ final class AppStore: ObservableObject {
         activeLayoutProfileID = profileIndex.activeID
 
         let defaults = UserDefaults.standard
+        customAppNames = (defaults.dictionary(forKey: LaunchpadPersistence.customAppNamesKey) as? [String: String]) ?? [:]
+        appNotes = (defaults.dictionary(forKey: LaunchpadPersistence.appNotesKey) as? [String: String]) ?? [:]
         customApplicationSourcePaths = defaults.stringArray(forKey: LaunchpadPersistence.customSourcesKey) ?? []
         showHiddenAppsInSearch = defaults.bool(forKey: LaunchpadPersistence.showHiddenAppsKey)
         showSystemDock = defaults.bool(forKey: QLaunchpadPreferences.showDockInLaunchpadKey)
@@ -713,6 +753,8 @@ final class AppStore: ObservableObject {
                     name: entry.name,
                     url: URL(fileURLWithPath: entry.path),
                     bundleIdentifier: entry.bundleIdentifier,
+                    customName: customAppNames[entry.id],
+                    note: appNotes[entry.id] ?? "",
                     installedAt: entry.installedAt,
                     lastUsedAt: entry.lastUsedAt
                 )
@@ -846,6 +888,61 @@ final class AppStore: ObservableObject {
         appsByID[id]
     }
 
+    func note(for appID: String) -> String {
+        appNotes[appID] ?? ""
+    }
+
+    func setCustomName(_ rawName: String, for appID: String) {
+        guard let current = appsByID[appID] ?? apps.first(where: { $0.id == appID }) else { return }
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == current.appName.original {
+            customAppNames.removeValue(forKey: appID)
+        } else {
+            customAppNames[appID] = trimmed
+        }
+        UserDefaults.standard.set(customAppNames, forKey: LaunchpadPersistence.customAppNamesKey)
+        replaceAppInfo(for: appID)
+    }
+
+    func setNote(_ rawNote: String, for appID: String) {
+        guard appsByID[appID] != nil || apps.contains(where: { $0.id == appID }) else { return }
+        let trimmed = rawNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            appNotes.removeValue(forKey: appID)
+        } else {
+            appNotes[appID] = trimmed
+        }
+        UserDefaults.standard.set(appNotes, forKey: LaunchpadPersistence.appNotesKey)
+        replaceAppInfo(for: appID)
+    }
+
+    private func replaceAppInfo(for appID: String) {
+        guard let index = apps.firstIndex(where: { $0.id == appID }) else { return }
+        let current = apps[index]
+        let updated = AppInfo(
+            id: current.id,
+            name: current.appName.original,
+            url: current.url,
+            bundleIdentifier: current.bundleIdentifier,
+            pinyin: current.appName.originalPinyin,
+            customName: customAppNames[appID],
+            note: appNotes[appID] ?? "",
+            installedAt: current.installedAt,
+            lastUsedAt: current.lastUsedAt
+        )
+        apps[index] = updated
+        appsByID[appID] = updated
+        if current.name != updated.name || current.url.path != updated.url.path {
+            invalidateAllAutoLayouts()
+        } else {
+            rebindAutoLayoutItemsToCurrentCatalog()
+            rebuildAutoLayoutFallbackItems()
+        }
+        reconcileLaunchpadItems()
+        refreshFilteredApps(resetPage: false)
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
     private static func buildFolderIndexes(
         for folders: [AppFolder]
     ) -> (byID: [String: AppFolder], folderIDByAppID: [String: String]) {
@@ -891,7 +988,7 @@ final class AppStore: ObservableObject {
         load()
     }
 
-    func load() {
+    func load(force: Bool = false) {
         // A detached scan cannot be stopped reliably once it has started.
         // Ignore duplicate requests instead of allowing two filesystem scans
         // to run at the same time. Import / external reload must not cancel
@@ -899,21 +996,63 @@ final class AppStore: ObservableObject {
         guard scanTask == nil else { return }
 
         lastScanTime = Date()
+        let additionalRoots = customApplicationSourcePaths.map { URL(fileURLWithPath: $0) }
+        let currentRoots = (AppScanner.defaultRoots + AppScanner.implicitRoots + additionalRoots)
+            .map { $0.standardizedFileURL.path }
+
+        if !force,
+           !apps.isEmpty,
+           lastCatalogRoots == currentRoots,
+           let snapshot = lastCatalogSnapshot,
+           snapshot.matchesDisk() {
+            let persistedLayoutChanged = layoutGeneration != lastCatalogLayoutGeneration
+            if persistedLayoutChanged {
+                let hiddenBeforeReload = hiddenAppIDs
+                adoptPersistedLayout()
+                reconcileLaunchpadItems()
+                if hiddenAppIDs != hiddenBeforeReload {
+                    invalidateAllAutoLayouts()
+                }
+                refreshFilteredApps(resetPage: false)
+                NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+            }
+            lastCatalogLayoutGeneration = layoutGeneration
+            isLoading = false
+            return
+        }
+
         isLoading = true
         let generationAtStart = layoutGeneration
-        let additionalRoots = customApplicationSourcePaths.map { URL(fileURLWithPath: $0) }
         scanTask = Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .utility) {
-                AppScanner.scan(additionalRoots: additionalRoots)
+            let scanResult = await Task.detached(priority: .utility) {
+                () -> (apps: [AppInfo], snapshot: ApplicationCatalogSnapshot) in
+                var snapshot = ApplicationCatalogSnapshot()
+                let apps = AppScanner.scan(additionalRoots: additionalRoots) { path in
+                    snapshot.record(path)
+                }
+                return (apps, snapshot)
             }.value
             guard let self else { return }
+            let result = scanResult.apps.map { scanned -> AppInfo in
+                AppInfo(
+                    id: scanned.id,
+                    name: scanned.appName.original,
+                    url: scanned.url,
+                    bundleIdentifier: scanned.bundleIdentifier,
+                    pinyin: scanned.appName.originalPinyin,
+                    customName: self.customAppNames[scanned.id],
+                    note: self.appNotes[scanned.id] ?? "",
+                    installedAt: scanned.installedAt,
+                    lastUsedAt: scanned.lastUsedAt
+                )
+            }
             let catalogChanged = apps != result
             let shouldSaveCache = catalogChanged || !FileManager.default.fileExists(atPath: AppCatalogCacheStore.cacheFileURL(domain: Self.preferenceDomain).path)
             if shouldSaveCache {
                 let entries = result.map { app in
                     CachedAppEntry(
                         id: app.id,
-                        name: app.name,
+                        name: app.appName.original,
                         path: app.url.standardizedFileURL.path,
                         bundleIdentifier: app.bundleIdentifier,
                         installedAt: app.installedAt,
@@ -957,6 +1096,9 @@ final class AppStore: ObservableObject {
                 // still clamps it if the refreshed catalog has fewer pages.
                 refreshFilteredApps(resetPage: false)
             }
+            lastCatalogSnapshot = scanResult.snapshot
+            lastCatalogRoots = currentRoots
+            lastCatalogLayoutGeneration = layoutGeneration
             isLoading = false
             scanTask = nil
             NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
@@ -2477,10 +2619,14 @@ final class AppStore: ObservableObject {
             }
 
             guard !query.isEmpty else { return (0, index, app) }
+            let hasCustomName = app.appName.custom != nil
             guard let rank = matcher.rank(
                 name: app.name,
                 bundleIdentifier: app.bundleIdentifier,
-                pinyin: app.pinyin
+                pinyin: app.pinyin,
+                note: note(for: app.id),
+                alternateName: hasCustomName ? app.appName.original : nil,
+                alternatePinyin: hasCustomName ? app.appName.originalPinyin : .empty
             ) else {
                 return nil
             }

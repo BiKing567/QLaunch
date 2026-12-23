@@ -5,7 +5,7 @@ import QLaunchpadCore
 final class AppIconSource: @unchecked Sendable {
     static let shared = AppIconSource()
     // Serial: NSGraphicsContext / AppKit / CG icon drawing is not safe across concurrent workers.
-    static let rasterQueue = DispatchQueue(label: "com.qzrzz.qlaunchpad.icon-raster", qos: .userInitiated)
+    static let rasterQueue = DispatchQueue(label: "com.biking567.qlaunch.icon-raster", qos: .userInitiated)
 
     private init() {}
 

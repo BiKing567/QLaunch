@@ -64,7 +64,7 @@ import {
 
 const ROOT_DIR = join(import.meta.dir, "..");
 const DEFAULT_NOTARY_PROFILE = "QLaunch-notary";
-const DEFAULT_GITHUB_REPOSITORY = "qzrzz/QLaunch";
+const DEFAULT_GITHUB_REPOSITORY = "BiKing567/QLaunch";
 const SPARKLE_PUBLIC_ED_KEY =
   process.env.SPARKLE_PUBLIC_ED_KEY?.trim() || "rIu1scWZ0i+1pucGPQPhBmKpHUNjrJuiU2jDHHRAA20=";
 const ARTIFACT_PREFIX = "QLaunch";
@@ -112,8 +112,12 @@ async function resolveSigningIdentity(env: Record<string, string>): Promise<stri
     return env.MACOS_SIGNING_IDENTITY.trim();
   }
   try {
-    const identities = await captureCommand(["security", "find-identity", "-p", "codesigning"]);
-    return identities.match(/"([^\"]*Developer ID Application[^\"]*)"/)?.[1] ?? "-";
+    const identities = await captureCommand(["security", "find-identity", "-v", "-p", "codesigning"]);
+    return (
+      identities.match(/"([^\"]*Developer ID Application[^\"]*)"/)?.[1] ??
+      identities.match(/"([^\"]*Apple Development[^\"]*)"/)?.[1] ??
+      "-"
+    );
   } catch {
     return "-";
   }
@@ -706,7 +710,7 @@ async function main(): Promise<void> {
     version,
     buildNumber,
     productName: "QLaunch",
-    bundleIdentifier: "com.qzrzz.qlaunchpad",
+    bundleIdentifier: "com.biking567.qlaunch",
     signIdentity: identity,
   });
 

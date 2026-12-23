@@ -412,7 +412,7 @@ final class Updater: ObservableObject {
             if let id = runningBundleID, !id.isEmpty {
                 return [id]
             }
-            return ["com.qzrzz.qlaunchpad", "com.qzrzz.qlaunchpad.dev"]
+            return [LaunchpadPreferenceStore.releaseDomain, LaunchpadPreferenceStore.developmentDomain]
         }()
         guard expectedBundleIDs.contains(candidateBundleID) else {
             throw updateError(6, "更新包 Bundle ID 不匹配 (期望: \(expectedBundleIDs.joined(separator: " 或 ")), 实际: \(candidateBundleID))")

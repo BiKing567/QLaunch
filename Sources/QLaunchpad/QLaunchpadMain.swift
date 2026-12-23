@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import QLaunchpadCore
 
 @main
 enum QLaunchpadMain {
@@ -7,6 +8,11 @@ enum QLaunchpadMain {
         let args = Array(CommandLine.arguments.dropFirst())
         if LaunchpadCLI.isInvocation(args) {
             Darwin.exit(LaunchpadCLI.run(args))
+        }
+
+        if let bundleID = Bundle.main.bundleIdentifier,
+           let legacyID = LaunchpadPreferenceStore.legacyDomain(for: bundleID) {
+            LaunchpadPreferenceStore.migrateLegacyPreferencesIfNeeded(from: legacyID, to: bundleID)
         }
 
         let application = NSApplication.shared

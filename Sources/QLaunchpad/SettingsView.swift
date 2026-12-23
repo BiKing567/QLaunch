@@ -518,6 +518,10 @@ private struct AppIconCard: View {
 private struct LayoutSettingsView: View {
     @ObservedObject var store: AppStore
     @AppStorage("showLabels") private var showLabels = true
+    @AppStorage(AppLabelSize.defaultsKey)
+    private var appLabelSize = AppLabelSize.defaultSize.rawValue
+    @AppStorage(LaunchpadSearchFieldSize.defaultsKey)
+    private var searchFieldSize = LaunchpadSearchFieldSize.defaultSize.rawValue
     @AppStorage(QLaunchpadPreferences.loopPagesKey)
     private var loopPages = QLaunchpadPreferences.defaultLoopPages
     @AppStorage(QLaunchpadPreferences.showDockInLaunchpadKey)
@@ -576,6 +580,27 @@ private struct LayoutSettingsView: View {
 
                 Toggle(L10n.tr("settings.showAppNames"), isOn: $showLabels)
                     .toggleStyle(.switch)
+
+                Picker(L10n.tr("settings.appLabelSize"), selection: $appLabelSize) {
+                    ForEach(AppLabelSize.allCases) { size in
+                        Text(L10n.tr("settings.appLabelSize.\(size.rawValue)")).tag(size.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!showLabels)
+                .onChange(of: appLabelSize) { _, _ in
+                    post(.qlaunchpadSettingsChanged)
+                }
+
+                Picker(L10n.tr("settings.searchFieldSize"), selection: $searchFieldSize) {
+                    ForEach(LaunchpadSearchFieldSize.allCases) { size in
+                        Text(L10n.tr("settings.searchFieldSize.\(size.rawValue)")).tag(size.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: searchFieldSize) { _, _ in
+                    post(.qlaunchpadSettingsChanged)
+                }
 
                 SettingsToggleRow(
                     title: L10n.tr("settings.loopPages"),
@@ -969,8 +994,474 @@ private struct ShortcutsSettingsView: View {
 
 // MARK: - 5. 应用管理 (Applications)
 
+private struct MoleVersionProcessResult: Sendable {
+    let exitCode: Int32
+    let output: String
+    let launchError: String?
+}
+
+private final class MoleVersionProcessOutputBox: @unchecked Sendable {
+    var stdout = Data()
+    var stderr = Data()
+}
+
+private struct MoleLocalVersionRead: Sendable {
+    let executable: String?
+    let info: AppUninstallerCore.MoleInstalledInfo?
+}
+
+private enum MoleVersionStatus: Equatable {
+    case checking(installed: AppUninstallerCore.MoleInstalledInfo?)
+    case notInstalled
+    case upToDate(installed: AppUninstallerCore.MoleInstalledInfo, latest: String)
+    case updateAvailable(installed: AppUninstallerCore.MoleInstalledInfo, latest: String)
+    case checkFailed(installed: AppUninstallerCore.MoleInstalledInfo?, reason: String)
+    case updating(installed: AppUninstallerCore.MoleInstalledInfo, latest: String)
+    case updateFailed(
+        installed: AppUninstallerCore.MoleInstalledInfo,
+        latest: String,
+        reason: String
+    )
+}
+
+@MainActor
+private final class MoleVersionCheckState: ObservableObject {
+    static let shared = MoleVersionCheckState()
+
+    @Published private(set) var status: MoleVersionStatus = .checking(installed: nil)
+    private var hasChecked = false
+    private var task: Task<Void, Never>?
+    private var generation: UInt = 0
+
+    private nonisolated static let enrichedPATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    var currentInstalled: AppUninstallerCore.MoleInstalledInfo? {
+        switch status {
+        case .checking(let installed):
+            return installed
+        case .notInstalled:
+            return nil
+        case .upToDate(let installed, _),
+             .updateAvailable(let installed, _),
+             .updating(let installed, _),
+             .updateFailed(let installed, _, _):
+            return installed
+        case .checkFailed(let installed, _):
+            return installed
+        }
+    }
+
+    func checkIfNeeded() {
+        guard !hasChecked else { return }
+        checkVersion()
+    }
+
+    func checkVersion() {
+        if case .updating = status { return }
+        hasChecked = true
+        let previousInstalled = currentInstalled
+        status = .checking(installed: previousInstalled)
+
+        generation &+= 1
+        let token = generation
+        task?.cancel()
+
+        task = Task { [weak self] in
+            let localRead = await Task.detached(priority: .userInitiated) {
+                Self.readLocalVersion()
+            }.value
+
+            guard let self, !Task.isCancelled, token == self.generation else { return }
+
+            guard let installed = localRead.info else {
+                if localRead.executable == nil {
+                    self.status = .notInstalled
+                } else {
+                    self.status = .checkFailed(
+                        installed: nil,
+                        reason: L10n.tr("settings.apps.mole.error.versionUnreadable")
+                    )
+                }
+                return
+            }
+
+            let latest = await Task.detached(priority: .userInitiated) {
+                await Self.fetchLatestVersion()
+            }.value
+
+            guard !Task.isCancelled, token == self.generation else { return }
+
+            guard let latest else {
+                self.status = .checkFailed(
+                    installed: installed,
+                    reason: L10n.tr("settings.apps.mole.error.remoteUnavailable")
+                )
+                return
+            }
+
+            switch AppUninstallerCore.compareMoleVersions(
+                installed: installed.version,
+                latest: latest
+            ) {
+            case .upToDate:
+                self.status = .upToDate(installed: installed, latest: latest)
+            case .updateAvailable(let newLatest):
+                self.status = .updateAvailable(installed: installed, latest: newLatest)
+            }
+        }
+    }
+
+    func update() {
+        guard case .updateAvailable(let installed, let latest) = status else { return }
+        startUpdate(installed: installed, latest: latest)
+    }
+
+    func retryUpdate() {
+        guard case .updateFailed(let installed, let latest, _) = status else { return }
+        startUpdate(installed: installed, latest: latest)
+    }
+
+    private func startUpdate(
+        installed: AppUninstallerCore.MoleInstalledInfo,
+        latest: String
+    ) {
+        status = .updating(installed: installed, latest: latest)
+
+        generation &+= 1
+        let token = generation
+        task?.cancel()
+
+        let notFoundReason = L10n.tr("settings.apps.mole.error.notFound")
+        let unreadableReason = L10n.tr("settings.apps.mole.error.versionUnreadable")
+        let exitCodeFormat: (Int32) -> String = { code in
+            L10n.tr("settings.apps.mole.error.exitCode", Int(code))
+        }
+
+        task = Task { [weak self] in
+            let localRead = await Task.detached(priority: .userInitiated) {
+                Self.readLocalVersion()
+            }.value
+
+            guard let self, !Task.isCancelled, token == self.generation else { return }
+            guard let executable = localRead.executable else {
+                self.status = .updateFailed(
+                    installed: installed,
+                    latest: latest,
+                    reason: notFoundReason
+                )
+                return
+            }
+
+            let result = await Task.detached(priority: .userInitiated) {
+                Self.runProcess(executable: executable, arguments: ["update"])
+            }.value
+
+            guard !Task.isCancelled, token == self.generation else { return }
+
+            let refreshed = await Task.detached(priority: .userInitiated) {
+                Self.readLocalVersion()
+            }.value
+
+            guard !Task.isCancelled, token == self.generation else { return }
+
+            let refreshedInfo = refreshed.info ?? localRead.info
+            if result.exitCode == 0 {
+                guard let refreshedInfo else {
+                    self.status = .updateFailed(
+                        installed: installed,
+                        latest: latest,
+                        reason: unreadableReason
+                    )
+                    return
+                }
+                switch AppUninstallerCore.compareMoleVersions(
+                    installed: refreshedInfo.version,
+                    latest: latest
+                ) {
+                case .upToDate:
+                    self.status = .upToDate(installed: refreshedInfo, latest: latest)
+                case .updateAvailable(let newLatest):
+                    self.status = .updateAvailable(
+                        installed: refreshedInfo,
+                        latest: newLatest
+                    )
+                }
+            } else {
+                let reason = Self.failureReason(
+                    exitCode: result.exitCode,
+                    result: result,
+                    exitCodeFormat: exitCodeFormat
+                )
+                self.status = .updateFailed(
+                    installed: refreshedInfo ?? installed,
+                    latest: latest,
+                    reason: reason
+                )
+            }
+        }
+    }
+
+    private nonisolated static func readLocalVersion() -> MoleLocalVersionRead {
+        guard let executable = AppUninstallerCore.findMoleExecutable(
+            pathEnvironment: enrichedPATH
+        ) else {
+            return MoleLocalVersionRead(executable: nil, info: nil)
+        }
+        let result = runProcess(executable: executable, arguments: ["--version"])
+        guard result.launchError == nil,
+              let info = AppUninstallerCore.parseInstalledVersion(result.output) else {
+            return MoleLocalVersionRead(executable: executable, info: nil)
+        }
+        return MoleLocalVersionRead(executable: executable, info: info)
+    }
+
+    private nonisolated static func runProcess(
+        executable: String,
+        arguments: [String]
+    ) -> MoleVersionProcessResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = enrichedPATH
+        environment["HOME"] = NSHomeDirectory()
+        environment["TERM"] = "xterm-256color"
+        process.environment = environment
+        process.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.standardInput = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            return MoleVersionProcessResult(
+                exitCode: -1,
+                output: error.localizedDescription,
+                launchError: error.localizedDescription
+            )
+        }
+
+        let box = MoleVersionProcessOutputBox()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.stderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        process.waitUntilExit()
+        group.wait()
+
+        try? stdoutPipe.fileHandleForReading.close()
+        try? stderrPipe.fileHandleForReading.close()
+
+        let outString = String(decoding: box.stdout, as: UTF8.self)
+        let errString = String(decoding: box.stderr, as: UTF8.self)
+        let combined: String
+        if errString.isEmpty {
+            combined = outString
+        } else if outString.isEmpty {
+            combined = errString
+        } else {
+            combined = outString + "\n" + errString
+        }
+
+        return MoleVersionProcessResult(
+            exitCode: process.terminationStatus,
+            output: combined,
+            launchError: nil
+        )
+    }
+
+    private nonisolated static func fetchLatestVersion() async -> String? {
+        if let data = await fetchData(
+            from: "https://api.github.com/repos/tw93/mole/releases/latest",
+            accept: "application/vnd.github+json"
+        ), let version = AppUninstallerCore.parseGitHubLatestVersion(from: data) {
+            return version
+        }
+        if let data = await fetchData(
+            from: "https://formulae.brew.sh/api/formula/mole.json",
+            accept: "application/json"
+        ), let version = AppUninstallerCore.parseHomebrewFormulaVersion(from: data) {
+            return version
+        }
+        return nil
+    }
+
+    private nonisolated static func fetchData(
+        from urlString: String,
+        accept: String
+    ) async -> Data? {
+        guard let url = URL(string: urlString) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 10
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        request.setValue("QLaunch", forHTTPHeaderField: "User-Agent")
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return nil
+            }
+            return data
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func failureReason(
+        exitCode: Int32,
+        result: MoleVersionProcessResult,
+        exitCodeFormat: (Int32) -> String
+    ) -> String {
+        if let launchError = result.launchError, !launchError.isEmpty {
+            return launchError
+        }
+        let clean = AppUninstallerCore.stripANSI(result.output)
+        let lines = clean
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if let last = lines.last {
+            return last.count > 200 ? String(last.prefix(200)) + "…" : last
+        }
+        return exitCodeFormat(exitCode)
+    }
+}
+
+private struct MoleVersionSectionRow: View {
+    @ObservedObject var state: MoleVersionCheckState
+
+    var body: some View {
+        SettingsActionRow(
+            title: L10n.tr("settings.apps.mole.title"),
+            detail: detailText,
+            detailColor: detailColor
+        ) {
+            actions
+        }
+    }
+
+    private var channelSuffix: String {
+        guard let channel = state.currentInstalled?.installChannel, !channel.isEmpty else {
+            return ""
+        }
+        return " · \(channel)"
+    }
+
+    private var detailText: String {
+        switch state.status {
+        case .checking(let installed):
+            if let installed {
+                return L10n.tr("settings.apps.mole.checkingWithVersion", installed.version)
+                    + channelSuffix
+            }
+            return L10n.tr("settings.apps.mole.checking")
+        case .notInstalled:
+            return L10n.tr("settings.apps.mole.notInstalled.detail")
+        case .upToDate(let installed, _):
+            return L10n.tr("settings.apps.mole.upToDate", installed.version) + channelSuffix
+        case .updateAvailable(let installed, let latest):
+            return L10n.tr(
+                "settings.apps.mole.updateAvailable",
+                installed.version,
+                latest
+            ) + channelSuffix
+        case .checkFailed(let installed, _):
+            if let installed {
+                return L10n.tr("settings.apps.mole.checkFailed", installed.version) + channelSuffix
+            }
+            return L10n.tr("settings.apps.mole.checkFailedNoVersion")
+        case .updating:
+            return L10n.tr("settings.apps.mole.updating")
+        case .updateFailed(_, let latest, let reason):
+            return L10n.tr("settings.apps.mole.updateFailed", latest, reason)
+        }
+    }
+
+    private var detailColor: Color? {
+        if case .updateAvailable = state.status { return .accentColor }
+        return nil
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        switch state.status {
+        case .checking:
+            ProgressView()
+                .controlSize(.small)
+        case .notInstalled:
+            Button(L10n.tr("settings.apps.mole.recheck")) {
+                state.checkVersion()
+            }
+            .buttonStyle(.bordered)
+            Button(L10n.tr("settings.apps.mole.website")) {
+                if let url = URL(string: "https://mole.fit") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .buttonStyle(.bordered)
+        case .upToDate:
+            Button(L10n.tr("settings.apps.mole.checkUpdates")) {
+                state.checkVersion()
+            }
+            .buttonStyle(.bordered)
+        case .updateAvailable:
+            Button(L10n.tr("settings.apps.mole.update")) {
+                state.update()
+            }
+            .buttonStyle(.borderedProminent)
+            Button(L10n.tr("settings.apps.mole.checkUpdates")) {
+                state.checkVersion()
+            }
+            .buttonStyle(.bordered)
+        case .checkFailed:
+            Button(L10n.tr("settings.apps.mole.retry")) {
+                state.checkVersion()
+            }
+            .buttonStyle(.bordered)
+        case .updating:
+            ProgressView()
+                .controlSize(.small)
+            Button(L10n.tr("settings.apps.mole.update")) {}
+                .buttonStyle(.borderedProminent)
+                .disabled(true)
+            Button(L10n.tr("settings.apps.mole.checkUpdates")) {}
+                .buttonStyle(.bordered)
+                .disabled(true)
+        case .updateFailed:
+            Button(L10n.tr("settings.apps.mole.retryUpdate")) {
+                state.retryUpdate()
+            }
+            .buttonStyle(.borderedProminent)
+            Button(L10n.tr("settings.apps.mole.checkUpdates")) {
+                state.checkVersion()
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+}
+
 private struct ApplicationSettingsView: View {
     @ObservedObject var store: AppStore
+    @ObservedObject private var moleState = MoleVersionCheckState.shared
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSource: String?
     @State private var customIconRevision: UInt64 = 0
@@ -981,6 +1472,10 @@ private struct ApplicationSettingsView: View {
                 LabeledContent(L10n.tr("settings.apps.count"), value: "\(store.apps.count)")
             }
 
+            Section {
+                MoleVersionSectionRow(state: moleState)
+            }
+
             Section(L10n.tr("settings.apps.sources")) {
                 ApplicationSourceList(
                     items: sourceItems,
@@ -988,7 +1483,7 @@ private struct ApplicationSettingsView: View {
                     isLoading: store.isLoading,
                     onAdd: addSource,
                     onRemove: removeSelectedSource,
-                    onRescan: { store.load() },
+                    onRescan: { store.load(force: true) },
                     onReveal: revealSource
                 )
                 .frame(maxWidth: .infinity)
@@ -1055,6 +1550,9 @@ private struct ApplicationSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            moleState.checkIfNeeded()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .qlaunchpadCustomIconsChanged)) { _ in
             customIconRevision &+= 1
         }
@@ -1414,12 +1912,17 @@ private func settingsCaption(_ text: String, color: Color = .secondary) -> some 
 private struct SettingsRowLabel: View {
     let title: String
     var detail: String? = nil
+    var detailColor: Color? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
             if let detail {
-                settingsCaption(detail)
+                if let detailColor {
+                    settingsCaption(detail, color: detailColor)
+                } else {
+                    settingsCaption(detail)
+                }
             }
         }
     }
@@ -1441,11 +1944,12 @@ private struct SettingsToggleRow: View {
 private struct SettingsActionRow<Actions: View>: View {
     let title: String
     let detail: String
+    var detailColor: Color? = nil
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
         HStack {
-            SettingsRowLabel(title: title, detail: detail)
+            SettingsRowLabel(title: title, detail: detail, detailColor: detailColor)
             Spacer()
             actions()
         }

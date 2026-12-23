@@ -5,7 +5,7 @@ import SwiftUI
 
 extension Notification.Name {
     static let qlaunchpadStoreChanged = Notification.Name("QLaunchpadStoreChanged")
-    static let qlaunchpadLayoutDidChange = Notification.Name("com.qzrzz.qlaunchpad.layoutDidChange")
+    static let qlaunchpadLayoutDidChange = Notification.Name("com.biking567.qlaunch.layoutDidChange")
     static let qlaunchpadDismiss = Notification.Name("QLaunchpadDismiss")
     static let qlaunchpadPresentationChanged = Notification.Name("QLaunchpadPresentationChanged")
     static let qlaunchpadFocusSearch = Notification.Name("QLaunchpadFocusSearch")
@@ -16,6 +16,17 @@ extension Notification.Name {
     /// Posted when a background icon bake finishes (may batch multiple).
     static let qlaunchpadIconTexturesUpdated = Notification.Name("QLaunchpadIconTexturesUpdated")
     static let qlaunchpadShowSystemDockChanged = Notification.Name("QLaunchpadShowSystemDockChanged")
+    static let qlaunchpadSettingsChanged = Notification.Name("QLaunchpadSettingsChanged")
+}
+
+extension LaunchpadSearchFieldSize {
+    static var current: Self {
+        guard let rawValue = UserDefaults.standard.string(forKey: defaultsKey),
+              let size = Self(rawValue: rawValue) else {
+            return .standard
+        }
+        return size
+    }
 }
 
 private final class PassthroughFlippedView: NSView {
@@ -131,7 +142,10 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
 
 /// Hit pad around the 320×38 glass field. Clicks here must not dismiss.
 enum LaunchpadFieldHitArea {
-    static let fieldSize = NSSize(width: 320, height: 38)
+    static var fieldSize: NSSize {
+        let dimensions = LaunchpadSearchFieldSize.current.dimensions
+        return NSSize(width: dimensions.width, height: dimensions.height)
+    }
     static let topInset: CGFloat = 36
     static let horizontalSlop: CGFloat = 48
     static let verticalSlop: CGFloat = 32
@@ -1045,6 +1059,13 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
 struct LaunchpadOverlayView: View {
     @ObservedObject var store: AppStore
     @ObservedObject private var language = LocalizationManager.shared
+    @AppStorage(LaunchpadSearchFieldSize.defaultsKey)
+    private var searchFieldSizeRaw = LaunchpadSearchFieldSize.defaultSize.rawValue
+
+    private var fieldPadSize: NSSize {
+        _ = searchFieldSizeRaw
+        return LaunchpadFieldHitArea.padSize
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -1057,8 +1078,8 @@ struct LaunchpadOverlayView: View {
                             .background {
                                 Color.clear
                                     .frame(
-                                        width: LaunchpadFieldHitArea.padSize.width,
-                                        height: LaunchpadFieldHitArea.padSize.height
+                                        width: fieldPadSize.width,
+                                        height: fieldPadSize.height
                                     )
                                     .contentShape(Rectangle())
                                     .onTapGesture {
@@ -1142,9 +1163,15 @@ private struct FolderRemovalDropZone: View {
 
 private struct SearchField: View {
     @ObservedObject var store: AppStore
+    @AppStorage(LaunchpadSearchFieldSize.defaultsKey)
+    private var searchFieldSizeRaw = LaunchpadSearchFieldSize.defaultSize.rawValue
     @State private var isFocused = false
     /// Bumped to request first-responder; survives overlay reuse across presentations.
     @State private var focusRequestID = 0
+
+    private var fieldSize: LaunchpadSearchFieldSize {
+        LaunchpadSearchFieldSize(rawValue: searchFieldSizeRaw) ?? .standard
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1163,7 +1190,8 @@ private struct SearchField: View {
                 isFocused: $isFocused,
                 focusRequestID: focusRequestID,
                 placeholder: L10n.tr("launchpad.search"),
-                isDark: true
+                isDark: true,
+                fieldSize: fieldSize
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onReceive(NotificationCenter.default.publisher(for: .qlaunchpadFocusSearch)) { _ in
@@ -1206,15 +1234,23 @@ private struct SearchField: View {
             .help(L10n.tr("launchpad.openSettings"))
             .accessibilityLabel(L10n.tr("launchpad.openSettings"))
         }
-        .launchpadGlassField(isEmphasized: !store.searchText.isEmpty)
+        .launchpadGlassField(isEmphasized: !store.searchText.isEmpty, fieldSize: fieldSize)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(L10n.tr("launchpad.searchApps"))
     }
 }
 
 private extension View {
-    func launchpadGlassField(isEmphasized: Bool) -> some View {
-        modifier(LaunchpadGlassFieldChrome(isEmphasized: isEmphasized))
+    func launchpadGlassField(
+        isEmphasized: Bool,
+        fieldSize: LaunchpadSearchFieldSize
+    ) -> some View {
+        modifier(
+            LaunchpadGlassFieldChrome(
+                isEmphasized: isEmphasized,
+                fieldSize: fieldSize
+            )
+        )
     }
 }
 
@@ -1222,9 +1258,10 @@ private extension View {
 /// the field holds first-responder (search is auto-focused on open).
 private struct LaunchpadGlassFieldChrome: ViewModifier {
     var isEmphasized: Bool
-    private let width: CGFloat = 320
-    private let height: CGFloat = 38
-    private let cornerRadius: CGFloat = 19
+    var fieldSize: LaunchpadSearchFieldSize
+    private var width: CGFloat { fieldSize.dimensions.width }
+    private var height: CGFloat { fieldSize.dimensions.height }
+    private var cornerRadius: CGFloat { fieldSize.cornerRadius }
 
     func body(content: Content) -> some View {
         content
@@ -1311,6 +1348,7 @@ private struct AppKitSearchTextField: NSViewRepresentable {
     var focusRequestID: Int
     var placeholder: String
     var isDark: Bool
+    var fieldSize: LaunchpadSearchFieldSize = .standard
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -1319,6 +1357,7 @@ private struct AppKitSearchTextField: NSViewRepresentable {
     func makeNSView(context: Context) -> IMESearchTextView {
         let view = IMESearchTextView(frame: .zero)
         view.explicitIsDark = isDark
+        view.applyFieldSize(fieldSize)
         view.setSearchText(text)
         view.placeholder = placeholder
         view.delegate = context.coordinator
@@ -1331,6 +1370,7 @@ private struct AppKitSearchTextField: NSViewRepresentable {
     func updateNSView(_ field: IMESearchTextView, context: Context) {
         context.coordinator.parent = self
         field.explicitIsDark = isDark
+        field.applyFieldSize(fieldSize)
 
         // Never replace the text while IME marked text is active.
         if !field.hasMarkedText(), field.string != text {
@@ -1391,6 +1431,7 @@ private struct AppKitSearchTextField: NSViewRepresentable {
 private final class IMESearchTextView: NSTextView {
     var placeholder = "Search"
     var onTextChange: ((String) -> Void)?
+    private var fieldSize: LaunchpadSearchFieldSize = .standard
     var explicitIsDark: Bool? {
         didSet {
             if oldValue != explicitIsDark {
@@ -1457,10 +1498,19 @@ private final class IMESearchTextView: NSTextView {
         textContainer?.lineFragmentPadding = 0
         textContainer?.widthTracksTextView = true
         textContainerInset = .zero
-        font = NSFont.systemFont(ofSize: 16, weight: .medium)
+        font = NSFont.systemFont(ofSize: fieldSize.fontSize, weight: .medium)
         backgroundColor = .clear
         allowsUndo = true
         updateColors()
+    }
+
+    func applyFieldSize(_ size: LaunchpadSearchFieldSize) {
+        guard fieldSize != size else { return }
+        fieldSize = size
+        font = NSFont.systemFont(ofSize: size.fontSize, weight: .medium)
+        updateColors()
+        needsLayout = true
+        needsDisplay = true
     }
 
     func updateColors() {
@@ -1472,9 +1522,8 @@ private final class IMESearchTextView: NSTextView {
         ]
         typingAttributes = attributes
         if let textStorage, textStorage.length > 0 {
-            textStorage.addAttribute(
-                .foregroundColor,
-                value: currentTextColor,
+            textStorage.addAttributes(
+                attributes,
                 range: NSRange(location: 0, length: textStorage.length)
             )
         }
@@ -1557,7 +1606,7 @@ private final class IMESearchTextView: NSTextView {
         super.draw(dirtyRect)
         guard string.isEmpty, !hasMarkedText() else { return }
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 16, weight: .medium),
+            .font: font ?? NSFont.systemFont(ofSize: fieldSize.fontSize, weight: .medium),
             .foregroundColor: currentPlaceholderColor
         ]
         let size = placeholder.size(withAttributes: attributes)

@@ -55,6 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var ignoreReopenUntil: Date?
     /// Ignore Dock reopen until the first homepage icons are on screen.
     private var ignoreLaunchReopen = false
+    private var isExternalDockDragActive = false
+    private var externalDockDragGeneration: UInt64 = 0
+    private var isAppUninstallExecuting = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // The login-item Apple Event is only reliable while launch is in flight.
@@ -76,7 +79,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             name: .qlaunchpadLayoutDidChange,
             object: nil
         )
-        store.load()
         installHotKey()
         installHotCorner()
         installTrackpadGesture()
@@ -179,9 +181,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showSystemDockChanged() {
         guard let screen = launchpadPanel?.screen ?? currentTargetScreen else { return }
         updateSafeInsets(for: screen)
-        launchpadPanel?.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+        if isExternalDockDragActive {
+            launchpadPanel?.level = Self.dockSubLevel
+        } else {
+            launchpadPanel?.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+        }
         containerView?.needsLayout = true
         containerView?.metal.needsDisplay = true
+    }
+
+    private func handleExternalDockDragChanged(_ active: Bool, didAcceptDrop: Bool = false) {
+        externalDockDragGeneration &+= 1
+        let gen = externalDockDragGeneration
+        isExternalDockDragActive = active
+        if active {
+            if !store.showSystemDock {
+                launchpadPanel?.level = Self.dockSubLevel
+            }
+        } else {
+            if launchpadPanel?.isVisible == true && store.presentation != .hidden {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.externalDockDragGeneration == gen else { return }
+                    let frontmost = NSWorkspace.shared.frontmostApplication
+                    guard DockDragStateRules.shouldRestoreFocusAfterExternalDockDrag(
+                        isExternalDockDragActive: self.isExternalDockDragActive,
+                        panelVisible: self.launchpadPanel?.isVisible == true,
+                        presentation: self.store.presentation,
+                        didAcceptDrop: didAcceptDrop,
+                        frontmostProcessIdentifier: frontmost?.processIdentifier,
+                        frontmostBundleIdentifier: frontmost?.bundleIdentifier
+                    ) else { return }
+                    NSApp.activate(ignoringOtherApps: true)
+                    self.launchpadPanel?.makeKey()
+                }
+            }
+            if store.showSystemDock || !didAcceptDrop {
+                launchpadPanel?.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self,
+                          self.externalDockDragGeneration == gen,
+                          !self.isExternalDockDragActive,
+                          !self.store.showSystemDock else { return }
+                    self.launchpadPanel?.level = .screenSaver + 1
+                }
+            }
+        }
     }
 
     @objc private func screensChanged() {
@@ -215,6 +261,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.contentView = container
         containerView = container
         launchpadPanel = panel
+        container.metal.onExternalDockDragChanged = { [weak self] active, didAcceptDrop in
+            self?.handleExternalDockDragChanged(active, didAcceptDrop: didAcceptDrop)
+        }
+        container.metal.onUninstallExecutionChanged = { [weak self] executing in
+            self?.handleAppUninstallExecutionChanged(executing)
+        }
+    }
+
+    private func handleAppUninstallExecutionChanged(_ executing: Bool) {
+        isAppUninstallExecuting = executing
+        if executing {
+            if !store.showSystemDock {
+                launchpadPanel?.level = .normal
+            }
+            return
+        }
+
+        if isExternalDockDragActive {
+            launchpadPanel?.level = Self.dockSubLevel
+        } else {
+            launchpadPanel?.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+        }
+        if launchpadPanel?.isVisible == true && store.presentation != .hidden {
+            NSApp.activate(ignoringOtherApps: true)
+            if let sheet = launchpadPanel?.attachedSheet {
+                sheet.makeKey()
+            } else {
+                launchpadPanel?.makeKey()
+            }
+        }
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
@@ -225,6 +301,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         guard notification.object as? NSWindow === launchpadPanel else { return }
+        guard !isExternalDockDragActive else { return }
+        guard !isAppUninstallExecuting, launchpadPanel?.attachedSheet == nil else { return }
 
         // While an interactive gesture is active, never dismiss the panel
         guard !isInteractiveOpening, !isInteractiveDismissing else {
@@ -236,6 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // deciding whether the Launchpad should be dismissed.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            guard !self.isExternalDockDragActive else { return }
+            guard !self.isAppUninstallExecuting else { return }
             guard !self.isInteractiveOpening, !self.isInteractiveDismissing else { return }
             let keyWindow = NSApp.keyWindow
             let isLaunchpadSheet = self.launchpadPanel.attachedSheet != nil
@@ -256,6 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if launchpadPanel?.isVisible == true, store.presentation != .hidden {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                guard !self.isExternalDockDragActive else { return }
                 guard self.launchpadPanel?.isVisible == true, self.store.presentation != .hidden else { return }
                 NSApp.activate(ignoringOtherApps: true)
                 self.launchpadPanel?.makeKey()
@@ -268,6 +349,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// System Settings. Hide the fullscreen overlay so those windows are
     /// not covered.
     func applicationDidResignActive(_ notification: Notification) {
+        guard !isExternalDockDragActive else { return }
+        guard !isAppUninstallExecuting, launchpadPanel?.attachedSheet == nil else { return }
         guard !isInteractiveOpening, !isInteractiveDismissing else { return }
         if settingsWindow?.isVisible == true || store.showSystemDock {
             dismissLaunchpad()
@@ -277,6 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Updater and other in-app windows stay at the normal level. If one
     /// becomes key while the overlay is up, hide the overlay so it is visible.
     @objc private func appWindowDidBecomeKey(_ notification: Notification) {
+        guard !isExternalDockDragActive else { return }
         guard let window = notification.object as? NSWindow,
               window !== launchpadPanel,
               window !== settingsWindow,
@@ -299,6 +383,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let center = LaunchpadHotCornerCenter.shared
         center.onTrigger = { [weak self] in
             guard let self else { return }
+            guard !self.isExternalDockDragActive else { return }
+            guard !self.isAppUninstallExecuting, self.launchpadPanel?.attachedSheet == nil else { return }
             if !self.store.isPresented && self.launchpadPanel?.isVisible != true {
                 self.showLaunchpad()
             }
@@ -396,6 +482,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         center.onPinchOut = { [weak self] in
             guard let self else { return }
+            guard !self.isExternalDockDragActive else { return }
+            guard !self.isAppUninstallExecuting, self.launchpadPanel?.attachedSheet == nil else { return }
             if self.store.presentation == .dismissing {
                 return
             }
@@ -659,6 +747,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func toggleLaunchpad() {
+        guard !isExternalDockDragActive else { return }
+        guard !isAppUninstallExecuting, launchpadPanel?.attachedSheet == nil else { return }
         if isInteractiveFinishing {
             interruptInteractiveFinishing()
         }
@@ -725,6 +815,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func beginInteractiveDismiss() {
+        guard !isExternalDockDragActive else { return }
+        guard !isAppUninstallExecuting, launchpadPanel?.attachedSheet == nil else { return }
         guard !isAnimating, !isInteractiveOpening, !isInteractiveDismissing else { return }
         guard store.presentation == .visible || launchpadPanel?.isVisible == true else { return }
 
@@ -871,6 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func beginDismissal(openingAppID: String?) {
+        guard !isExternalDockDragActive else { return }
         // Ignore when already dismissed or mid-dismiss.
         if store.presentation == .dismissing || store.presentation == .hidden {
             if !isAnimating && !isInteractiveFinishing && launchpadPanel.isVisible {

@@ -93,15 +93,15 @@ final class CustomIconHotSwitchTests: XCTestCase {
 
     private func makeProbeApp() -> AppInfo {
         AppInfo(
-            id: "com.qzrzz.hotswitch.probe",
+            id: "com.biking567.hotswitch.probe",
             name: "Probe",
             url: URL(fileURLWithPath: "/System/Applications/Calculator.app"),
-            bundleIdentifier: "com.qzrzz.hotswitch.probe"
+            bundleIdentifier: "com.biking567.hotswitch.probe"
         )
     }
 
     func testStageCommitResetRenderedPixels() async throws {
-        let domain = "com.qzrzz.qlaunchpad.probe-\(UUID().uuidString)"
+        let domain = "com.biking567.qlaunch.probe-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(at: CustomIconManifestStore.customIconsDirectoryURL(domain: domain)) }
         let store = CustomIconStore(domain: domain)
         let app = makeProbeApp()
@@ -131,7 +131,7 @@ final class CustomIconHotSwitchTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
-        let domain = "com.qzrzz.qlaunchpad.probe-\(UUID().uuidString)"
+        let domain = "com.biking567.qlaunch.probe-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(at: CustomIconManifestStore.customIconsDirectoryURL(domain: domain)) }
         let store = CustomIconStore(domain: domain)
         let app = makeProbeApp()
@@ -209,15 +209,15 @@ final class CustomIconHotSwitchTests: XCTestCase {
 
     func testFolderPreviewProviderAndCompositeHotSwitch() async throws {
         _ = NSApplication.shared
-        let domain = "com.qzrzz.qlaunchpad.probe-\(UUID().uuidString)"
+        let domain = "com.biking567.qlaunch.probe-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(at: CustomIconManifestStore.customIconsDirectoryURL(domain: domain)) }
         let store = CustomIconStore(domain: domain)
         let unique = UUID().uuidString
         let app = AppInfo(
-            id: "com.qzrzz.hotswitch.folder.\(unique)",
+            id: "com.biking567.hotswitch.folder.\(unique)",
             name: "Probe",
             url: URL(fileURLWithPath: "/System/Applications/Calculator.app"),
-            bundleIdentifier: "com.qzrzz.hotswitch.folder.\(unique)"
+            bundleIdentifier: "com.biking567.hotswitch.folder.\(unique)"
         )
         let provider = AppIconImageProvider(customIconStore: store)
         let appearance = NSAppearance(named: .aqua)!
@@ -300,7 +300,7 @@ final class CustomIconHotSwitchTests: XCTestCase {
     }
 
     func testCommitAndResetPostCustomIconsChangedWithAppIdentity() async throws {
-        let domain = "com.qzrzz.qlaunchpad.probe-\(UUID().uuidString)"
+        let domain = "com.biking567.qlaunch.probe-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(at: CustomIconManifestStore.customIconsDirectoryURL(domain: domain)) }
         let store = CustomIconStore(domain: domain)
         let app = makeProbeApp()

@@ -6,7 +6,7 @@ import QLaunchpadCore
 import UniformTypeIdentifiers
 
 extension Notification.Name {
-    static let qlaunchpadSelfIconChanged = Notification.Name("com.qzrzz.qlaunchpad.selfIconChanged")
+    static let qlaunchpadSelfIconChanged = Notification.Name("com.biking567.qlaunch.selfIconChanged")
 }
 
 enum AppIconPreset: String, CaseIterable, Identifiable {
@@ -102,9 +102,23 @@ final class QLaunchpadSelfIconManager: ObservableObject {
     var customIconFileURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let dir = appSupport.appendingPathComponent("com.qzrzz.qlaunchpad", isDirectory: true)
+        let dir = appSupport.appendingPathComponent("com.biking567.qlaunch", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("self_app_icon.png")
+        let url = dir.appendingPathComponent("self_app_icon.png")
+        migrateLegacyCustomIconIfNeeded(to: url, appSupport: appSupport)
+        return url
+    }
+
+    private func migrateLegacyCustomIconIfNeeded(to url: URL, appSupport: URL) {
+        let migrationKey = "didMigrateLegacySelfIcon"
+        guard !UserDefaults.standard.bool(forKey: migrationKey) else { return }
+        if !FileManager.default.fileExists(atPath: url.path) {
+            let legacyURL = appSupport.appendingPathComponent("com.qzrzz.qlaunchpad/self_app_icon.png")
+            if FileManager.default.fileExists(atPath: legacyURL.path) {
+                try? FileManager.default.copyItem(at: legacyURL, to: url)
+            }
+        }
+        UserDefaults.standard.set(true, forKey: migrationKey)
     }
 
     /// The default application icon
@@ -281,19 +295,25 @@ final class QLaunchpadSelfIconManager: ObservableObject {
         let isPackagedApp = Bundle.main.bundleURL.pathExtension == "app"
         let bundlePath = Bundle.main.bundlePath
 
+        // Never write a Finder custom icon (`Icon\r` + `com.apple.FinderInfo`)
+        // onto a signed `.app` bundle: that immediately invalidates the code
+        // signature and causes macOS TCC to forget permissions on every launch.
+        if isPackagedApp {
+            let legacyFinderIconPath = (bundlePath as NSString).appendingPathComponent("Icon\r")
+            if FileManager.default.fileExists(atPath: legacyFinderIconPath) {
+                NSWorkspace.shared.setIcon(nil, forFile: bundlePath, options: [])
+            }
+        }
+
         if preset == .default {
             if isPackagedApp {
                 // Restore Assets.car CFBundleIconName rendering for Dock
                 NSApp.applicationIconImage = nil
-                NSWorkspace.shared.setIcon(nil, forFile: bundlePath, options: [])
             } else {
                 NSApp.applicationIconImage = defaultAppIcon
             }
         } else if let img = image(for: preset) {
             NSApp.applicationIconImage = img
-            if isPackagedApp {
-                NSWorkspace.shared.setIcon(img, forFile: bundlePath, options: [])
-            }
         }
         // Apply the new image to the Dock tile immediately instead of waiting
         // for the next activation or app relaunch.

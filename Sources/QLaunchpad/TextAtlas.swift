@@ -28,18 +28,35 @@ final class TextAtlas: @unchecked Sendable {
         var maxWidth: Int
         var maxHeight: Int
         var fitToContent: Bool
+        var pointSize: CGFloat = AppLabelSize.defaultSize.pointSize
+        var maxWidthPoints: CGFloat = AppLabelSize.defaultSize.maxWidthPoints
 
         /// Quality: compact POT float16 sheet sized to content.
         static let standard = Options(
-            useUnorm8: false, maxWidth: 2048, maxHeight: 2048, fitToContent: true
+            useUnorm8: false,
+            maxWidth: 2048,
+            maxHeight: 2048,
+            fitToContent: true,
+            pointSize: AppLabelSize.defaultSize.pointSize,
+            maxWidthPoints: AppLabelSize.defaultSize.maxWidthPoints
         )
         /// Performance: compact POT 8-bit sheet sized to content.
         static let performance = Options(
-            useUnorm8: true, maxWidth: 2048, maxHeight: 2048, fitToContent: true
+            useUnorm8: true,
+            maxWidth: 2048,
+            maxHeight: 2048,
+            fitToContent: true,
+            pointSize: AppLabelSize.defaultSize.pointSize,
+            maxWidthPoints: AppLabelSize.defaultSize.maxWidthPoints
         )
         /// Low memory: 8-bit sheet sized to the current page window.
         static let lowMemory = Options(
-            useUnorm8: true, maxWidth: 1024, maxHeight: 1024, fitToContent: true
+            useUnorm8: true,
+            maxWidth: 1024,
+            maxHeight: 1024,
+            fitToContent: true,
+            pointSize: AppLabelSize.defaultSize.pointSize,
+            maxWidthPoints: AppLabelSize.defaultSize.maxWidthPoints
         )
     }
 
@@ -51,8 +68,8 @@ final class TextAtlas: @unchecked Sendable {
     /// replacements can then use CoreText exclusively while building off-main.
     private let fontName: String
 
-    static let pointSize: CGFloat = 14
-    static let maxWidthPoints: CGFloat = 152
+    static let pointSize: CGFloat = AppLabelSize.defaultSize.pointSize
+    static let maxWidthPoints: CGFloat = AppLabelSize.defaultSize.maxWidthPoints
     static let shadowOffsetPoints = CGSize(width: 0, height: 1)
     static let shadowBlurPoints: CGFloat = 2
     static let shadowOpacity: CGFloat = 0.55
@@ -95,8 +112,8 @@ final class TextAtlas: @unchecked Sendable {
         guard !apps.isEmpty else { return }
 
         let scale = max(1, scale.rounded())
-        let pixelFontSize = Self.pointSize * scale
-        let maxWidthPixels = Self.maxWidthPoints * scale
+        let pixelFontSize = options.pointSize * scale
+        let maxWidthPixels = options.maxWidthPoints * scale
         let shadowOffsetPx = CGSize(
             width: Self.shadowOffsetPoints.width * scale,
             height: Self.shadowOffsetPoints.height * scale
