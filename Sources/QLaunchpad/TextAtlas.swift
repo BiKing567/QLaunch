@@ -31,6 +31,14 @@ final class TextAtlas: @unchecked Sendable {
         var pointSize: CGFloat = AppLabelSize.defaultSize.pointSize
         var maxWidthPoints: CGFloat = AppLabelSize.defaultSize.maxWidthPoints
 
+        var truncateMiddle = false
+        var usesBlackText = false
+
+        mutating func fitHalfScreenLabels(columnWidth: CGFloat) {
+            maxWidthPoints = min(maxWidthPoints, max(16, floor(columnWidth) - 12))
+            truncateMiddle = true
+        }
+
         /// Quality: compact POT float16 sheet sized to content.
         static let standard = Options(
             useUnorm8: false,
@@ -60,6 +68,7 @@ final class TextAtlas: @unchecked Sendable {
         )
     }
 
+    private(set) var contentRevision: UInt64 = 0
     private(set) var sheets: [MTLTexture] = []
     private(set) var layouts: [String: LabelLayout] = [:]
 
@@ -98,11 +107,13 @@ final class TextAtlas: @unchecked Sendable {
 
     /// Constant-time main-thread adoption of a completed background build.
     func replaceContents(with replacement: TextAtlas) {
+        contentRevision &+= 1
         sheets = replacement.sheets
         layouts = replacement.layouts
     }
 
     func clear() {
+        contentRevision &+= 1
         layouts.removeAll(keepingCapacity: true)
         sheets.removeAll(keepingCapacity: true)
     }
@@ -125,8 +136,9 @@ final class TextAtlas: @unchecked Sendable {
         let uiFont = CTFontCreateWithName(fontName as CFString, pixelFontSize, nil)
 
         let colorSpace = IconPixelHelpers.displayP3
-        let textColor = CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1]) ?? NSColor.white.cgColor
-        let shadowColor = CGColor(colorSpace: colorSpace, components: [0, 0, 0, Self.shadowOpacity])
+        let ink: CGFloat = options.usesBlackText ? 0 : 1
+        let textColor = CGColor(colorSpace: colorSpace, components: [ink, ink, ink, 1]) ?? NSColor(white: ink, alpha: 1).cgColor
+        let shadowColor = CGColor(colorSpace: colorSpace, components: [0, 0, 0, options.usesBlackText ? 0 : Self.shadowOpacity])
             ?? NSColor(white: 0, alpha: Self.shadowOpacity).cgColor
         let rasterBytesPerPixel = 4
         let textureBytesPerPixel = options.useUnorm8 ? 4 : 4 * MemoryLayout<Float16>.size
@@ -165,7 +177,11 @@ final class TextAtlas: @unchecked Sendable {
 
             let line: CTLine
             let textWidthPx: CGFloat
-            if rawWidthPx > maxWidthPixels,
+            if rawWidthPx > maxWidthPixels, options.truncateMiddle {
+                let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
+                line = CTLineCreateTruncatedLine(fullLine, Double(maxWidthPixels), .middle, token) ?? token
+                textWidthPx = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            } else if rawWidthPx > maxWidthPixels,
                let truncated = CTLineCreateTruncatedLine(fullLine, Double(maxWidthPixels), .end, nil) {
                 line = truncated
                 textWidthPx = min(
@@ -470,6 +486,7 @@ final class TextAtlas: @unchecked Sendable {
         guard let shadowData = shadowCtx.data, let textData = textCtx.data else { return }
         let shadow = shadowData.assumingMemoryBound(to: UInt8.self)
         let text = textData.assumingMemoryBound(to: UInt8.self)
+        let black = textColor.components?.first == 0
         let gain = qualityShadowAlphaGain
         for y in 0..<height {
             for x in 0..<width {
@@ -478,10 +495,11 @@ final class TextAtlas: @unchecked Sendable {
                 let tA = srgbToLinear(Float(text[src + 3]) * (1.0 / 255.0))
                 let outA = tA + sA * (1 - tA)
                 let destIndex = ((destY + y) * atlasWidth + (destX + x)) * 4
-                linearSheet[destIndex] = Float16(tA)
-                linearSheet[destIndex + 1] = Float16(tA)
-                linearSheet[destIndex + 2] = Float16(tA)
-                linearSheet[destIndex + 3] = Float16(outA)
+                let channel = black ? Float16.zero : Float16(tA)
+                linearSheet[destIndex] = channel
+                linearSheet[destIndex + 1] = channel
+                linearSheet[destIndex + 2] = channel
+                linearSheet[destIndex + 3] = Float16(black ? tA : outA)
             }
         }
     }

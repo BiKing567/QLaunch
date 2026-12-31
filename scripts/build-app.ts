@@ -339,7 +339,7 @@ async function actoolCompileIcon(
     "--target-device",
     "mac",
     "--minimum-deployment-target",
-    "14.0",
+    "26.0",
     "--platform",
     "macosx",
   ]);
@@ -606,7 +606,7 @@ function makeInfoPlist(
     "  <key>CFBundleVersion</key>",
     "  <string>" + buildNumber + "</string>",
     "  <key>LSMinimumSystemVersion</key>",
-    "  <string>14.0</string>",
+    "  <string>26.0</string>",
     "  <key>LSUIElement</key>",
     "  <true/>",
     "  <key>NSHighResolutionCapable</key>",
@@ -673,12 +673,15 @@ export async function buildApp(options: AppBuildOptions): Promise<AppBuildResult
   const scratchPath = join(ROOT_DIR, "build/SwiftPM");
 
   console.log("▸ 编译 " + (configuration === "debug" ? "Debug" : "Release") + " Swift Package…");
+  // Use the native build system so SwiftPM propagates the active SDK to the
+  // linker; the default swiftbuild path records minos as LC_BUILD_VERSION sdk.
   await runCommand([
     "swift", "build", "-c", configuration, "--scratch-path", scratchPath, "--disable-sandbox",
+    "--build-system", "native",
   ]);
   const binPath = await captureCommand([
     "swift", "build", "-c", configuration, "--scratch-path", scratchPath, "--disable-sandbox",
-    "--show-bin-path",
+    "--build-system", "native", "--show-bin-path",
   ]);
 
   const executableSource = join(binPath, TARGET_NAME);

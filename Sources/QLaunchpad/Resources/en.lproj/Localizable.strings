@@ -321,3 +321,17 @@
 "appUninstall.error.failed" = "Uninstall failed: %@";
 "appUninstall.error.recycleFailed" = "Could not move to Trash: %@";
 "appUninstall.error.stillExists" = "The app still exists after uninstall.";
+"settings.section.panel" = "Panel Mode";
+"settings.panel.mode" = "Display Mode";
+"settings.panel.mode.detail" = "Full screen keeps the system Launchpad experience; centered half screen appears centered on the screen with the mouse pointer";
+"panel.mode.fullscreen" = "Full Screen";
+"panel.mode.half-screen" = "Centered Half Screen";
+"settings.panel.automatic" = "Automatic panel size";
+"settings.panel.width" = "Panel Width";
+"settings.panel.width.detail" = "Defaults to 68% of the usable screen width, capped at 1200pt";
+"settings.panel.height" = "Panel Height";
+"settings.panel.height.detail" = "Defaults to 56% of the usable screen height";
+"settings.panel.grid.columns" = "Columns";
+"settings.panel.grid.rows" = "Rows";
+"settings.panel.grid.iconSize" = "Icon Size";
+"settings.panel.grid.detail" = "Half screen defaults to 7 × 3 at 80pt and adapts when adjusted";

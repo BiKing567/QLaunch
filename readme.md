@@ -147,7 +147,7 @@ QLaunch 追求设计师级别的最高画质图标显示效果和流畅的操作
 
 ## 构建与开发
 
-需要 Xcode、macOS 14+ SDK 与 Bun / Deno：
+需要 Xcode、macOS 26+ SDK 与 Bun / Deno：
 
 ```sh
 bun install

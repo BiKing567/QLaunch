@@ -5,7 +5,7 @@ let package = Package(
     name: "QLaunchpad",
     defaultLocalization: "zh-Hans",
     platforms: [
-        .macOS(.v14)
+        .macOS("26.0")
     ],
     products: [
         .executable(name: "QLaunchpad", targets: ["QLaunchpad"])

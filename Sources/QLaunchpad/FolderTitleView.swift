@@ -59,6 +59,15 @@ final class FolderTitleView: NSView, NSTextFieldDelegate {
     private var isFullyOpen = false
     private var isEditing = false
 
+    func updateInk(_ black: Bool) {
+        let color: NSColor = black ? .black : .white
+        textField.textColor = color.withAlphaComponent(0.94)
+        if let editor = textField.currentEditor() as? NSTextView {
+            editor.insertionPointColor = color
+            editor.textColor = color
+        }
+    }
+
     var hasActiveEditor: Bool {
         guard let editor = textField.currentEditor(), let window else { return false }
         return window.firstResponder === editor
@@ -187,9 +196,11 @@ final class FolderTitleView: NSView, NSTextFieldDelegate {
             }
         }
 
-        let isVisible = state.alpha > 0.005
-        titleBox.isHidden = !isVisible
-        isHidden = !isVisible
+        // Keep the native title in the hierarchy for the whole transition.
+        // Toggling isHidden at the crossfade threshold made AppKit unhide the
+        // text field a frame late, which read as the folder title flashing.
+        titleBox.isHidden = false
+        isHidden = false
         CATransaction.commit()
     }
 
@@ -199,7 +210,7 @@ final class FolderTitleView: NSView, NSTextFieldDelegate {
         isEditing = true
         focusBackgroundView.isHidden = false
         if let textView = textField.currentEditor() as? NSTextView {
-            textView.insertionPointColor = .white
+            textView.insertionPointColor = store?.usesBlackText == true ? .black : .white
         }
     }
 

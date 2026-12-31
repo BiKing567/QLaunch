@@ -3,11 +3,45 @@ import Metal
 import MetalPerformanceShaders
 import QuartzCore
 
+struct UnifiedBackdropBlur: Sendable {
+    let startY: CGFloat
+    let endY: CGFloat
+    let rootIntensity: CGFloat
+    let maximumRadius: CGFloat
+
+    func intensityRange(progress: CGFloat) -> (top: CGFloat, bottom: CGFloat) {
+        let p = min(max(progress, 0), 1)
+        return (p + (1 - p) * min(max(rootIntensity, 0), 1), p)
+    }
+}
+
+/// The depth surface is baked off-main and must not become visible until the
+/// owning transition has a frame ready to present with it. `updateProgress`
+/// marks the surface revealed; hide/dismiss clear that state so a later bake
+/// cannot expose a stale drawable.
+struct FolderDepthRevealPolicy: Equatable {
+    private(set) var isRevealed = false
+
+    mutating func reveal() {
+        isRevealed = true
+    }
+
+    mutating func hide() {
+        isRevealed = false
+    }
+
+    func contentOpacity(isReady: Bool, isHidden: Bool) -> Float {
+        guard isReady, !isHidden, isRevealed else { return 0 }
+        return 1
+    }
+}
+
 /// Dedicated worker that executes Gaussian blur and CAMetalLayer presentation
 /// on a private serial queue so drawable waits never block the main thread.
 private final class BackdropBlurWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.biking567.qlaunch.backdrop-blur", qos: .userInteractive)
     private var isBlurInFlight = false
+    private var inFlightProgress: Float?
     private var pendingProgress: Float?
     private var blurKernels: [Int: MPSImageGaussianBlur] = [:]
     private var activeGeneration: UInt64 = 0
@@ -23,6 +57,7 @@ private final class BackdropBlurWorker: @unchecked Sendable {
         queue.async {
             self.activeGeneration = generation
             self.pendingProgress = nil
+            self.inFlightProgress = nil
             self.isBlurInFlight = false
         }
     }
@@ -102,11 +137,20 @@ private final class BackdropBlurWorker: @unchecked Sendable {
                 return
             }
             if self.isBlurInFlight {
+                if let inFlight = self.inFlightProgress, abs(inFlight - progress) <= 0.0001 {
+                    onSubmission?(generation, false)
+                    return
+                }
+                if let pending = self.pendingProgress, abs(pending - progress) <= 0.0001 {
+                    onSubmission?(generation, false)
+                    return
+                }
                 self.pendingProgress = progress
                 onSubmission?(generation, false)
                 return
             }
             self.isBlurInFlight = true
+            self.inFlightProgress = progress
             self.executeBlur(
                 progress: progress,
                 generation: generation,
@@ -138,6 +182,7 @@ private final class BackdropBlurWorker: @unchecked Sendable {
         guard let drawable = metalLayer.nextDrawable(),
               let commandBuffer = commandQueue.makeCommandBuffer() else {
             isBlurInFlight = false
+            inFlightProgress = nil
             pendingProgress = nil
             onSubmission?(generation, false)
             return
@@ -173,9 +218,11 @@ private final class BackdropBlurWorker: @unchecked Sendable {
             self.queue.async {
                 guard generation == self.activeGeneration else { return }
                 self.isBlurInFlight = false
+                self.inFlightProgress = nil
                 if let nextProgress = self.pendingProgress {
                     self.pendingProgress = nil
                     self.isBlurInFlight = true
+                    self.inFlightProgress = nextProgress
                     self.executeBlur(
                         progress: nextProgress,
                         generation: generation,
@@ -211,6 +258,17 @@ final class FolderDepthBackdropView: NSView {
     private var commandQueue: MTLCommandQueue?
     private var cachedPixelSize: CGSize = .zero
     private var currentScale: CGFloat = 2.0
+    private var verticalOverscan: CGFloat = 0
+    private var depthHandledByParent = false
+    private var revealPolicy = FolderDepthRevealPolicy()
+
+    /// The receding root is scaled to 85% and translated 22pt. Allocate
+    /// enough source content to cover that exposed region plus the 3σ
+    /// Gaussian support, so the old viewport edge never enters the panel.
+    static func requiredVerticalOverscan(viewportHeight: CGFloat) -> CGFloat {
+        guard viewportHeight.isFinite, viewportHeight > 0 else { return 0 }
+        return ceil(((1 - 0.85) * viewportHeight / 2 + 22) / 0.85 + 3 * 16)
+    }
 
     var onReadyChange: (@MainActor (Bool) -> Void)?
     private(set) var isReady = false
@@ -219,6 +277,7 @@ final class FolderDepthBackdropView: NSView {
 
     private let worker = BackdropBlurWorker()
     private var generation: UInt64 = 0
+    private var lastScheduledWorkerProgress: Float?
 
     private struct BackdropPrewarmKey: Equatable {
         let deviceID: ObjectIdentifier
@@ -258,7 +317,10 @@ final class FolderDepthBackdropView: NSView {
         let center = CGPoint(x: rect.midX, y: rect.midY)
         containerLayer.bounds = rect
         containerLayer.position = center
-        metalLayer.bounds = rect
+        metalLayer.bounds = CGRect(x: 0, y: 0, width: rect.width,
+                                   height: rect.height + 2 * verticalOverscan)
+        // The enlarged source is centered on the same logical viewport.
+        // Its top is -overscan and the sink pivot does not move.
         metalLayer.position = center
     }
 
@@ -270,8 +332,13 @@ final class FolderDepthBackdropView: NSView {
     }
 
     private func failBake() {
-        isReady = false
-        isHidden = true
+        revealPolicy.hide()
+        lastScheduledWorkerProgress = nil
+        withoutImplicitAnimations {
+            isReady = false
+            isHidden = true
+            containerLayer.opacity = 0
+        }
         isBaking = false
         bakeFailed = true
         onReadyChange?(false)
@@ -320,8 +387,10 @@ final class FolderDepthBackdropView: NSView {
             layoutLayers(in: bounds)
             let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             currentScale = scale
-            if !isHidden && (isReady || isBaking) {
-                metalLayer.drawableSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+            if !isHidden && (isReady || isBaking), let rawTexture {
+                // Keep the MPS source and destination dimensions matched even
+                // if the window is resizing before its new backdrop is baked.
+                metalLayer.drawableSize = CGSize(width: rawTexture.width, height: rawTexture.height)
             }
             containerLayer.transform = savedTransform
         }
@@ -392,17 +461,23 @@ final class FolderDepthBackdropView: NSView {
         boundsSize: CGSize,
         scale: CGFloat,
         initialProgress: CGFloat = 0.0,
+        verticalOverscan: CGFloat = 0,
+        depthHandledByParent: Bool = false,
         renderPass: (MTLCommandBuffer, MTLTexture) -> Void
     ) {
         self.device = device
         self.commandQueue = commandQueue
         self.currentScale = scale
+        self.verticalOverscan = max(0, verticalOverscan)
+        self.depthHandledByParent = depthHandledByParent
         applyLayerConfiguration()
         generation &+= 1
         let currentGen = generation
+        lastScheduledWorkerProgress = nil
         worker.reset(generation: currentGen)
 
-        let (pixelWidth, pixelHeight) = pixelDimensions(for: boundsSize, scale: scale)
+        let paddedSize = CGSize(width: boundsSize.width, height: boundsSize.height + 2 * self.verticalOverscan)
+        let (pixelWidth, pixelHeight) = pixelDimensions(for: paddedSize, scale: scale)
 
         guard let rawTex = ensureTexture(
             device: device,
@@ -425,18 +500,42 @@ final class FolderDepthBackdropView: NSView {
         metalLayer.device = device
         metalLayer.drawableSize = CGSize(width: pixelWidth, height: pixelHeight)
 
+        // A rebake while the folder is already open keeps the previous depth
+        // surface visible until the replacement is ready. A fresh bake stays
+        // hidden until updateProgress reveals it in the presenting transaction.
+        let keepVisible = isReady && !isHidden && revealPolicy.isRevealed
         let targetBounds = CGRect(origin: .zero, size: boundsSize)
         withoutImplicitAnimations {
-            containerLayer.transform = CATransform3DIdentity
+            let savedTransform = containerLayer.transform
+            if !keepVisible {
+                containerLayer.transform = CATransform3DIdentity
+            }
             layoutLayers(in: targetBounds)
+            if keepVisible {
+                containerLayer.transform = savedTransform
+            } else {
+                isHidden = true
+                containerLayer.opacity = 0
+            }
         }
 
-        isReady = false
-        isHidden = true
+        if !keepVisible {
+            revealPolicy.hide()
+            isReady = false
+        }
+        // Already-open / non-animated backgrounds are baked at their final
+        // progress and must become visible as soon as the bake completes even
+        // if no transition tick calls updateProgress.
+        if initialProgress >= 1 {
+            revealPolicy.reveal()
+        }
         isBaking = true
         bakeFailed = false
 
-        let clampedInitProgress = Float(min(max(initialProgress, 0), 1))
+        let clampedInitProgress = depthHandledByParent
+            ? 0
+            : Float(min(max(initialProgress, 0), 1))
+        lastScheduledWorkerProgress = clampedInitProgress
         worker.schedule(
             progress: clampedInitProgress,
             generation: currentGen,
@@ -452,9 +551,21 @@ final class FolderDepthBackdropView: NSView {
                     if success {
                         self.isBaking = false
                         self.isReady = true
-                        self.isHidden = false
                         self.bakeFailed = false
+                        self.withoutImplicitAnimations {
+                            self.isHidden = false
+                            self.containerLayer.opacity = self.revealPolicy.contentOpacity(
+                                isReady: true,
+                                isHidden: false
+                            )
+                        }
                         self.onReadyChange?(true)
+                    } else if keepVisible {
+                        // Keep the previous presented depth surface rather than
+                        // blanking the open folder background on a failed rebake.
+                        self.isBaking = false
+                        self.bakeFailed = true
+                        self.onReadyChange?(false)
                     } else {
                         self.failBake()
                     }
@@ -480,11 +591,16 @@ final class FolderDepthBackdropView: NSView {
     func updateProgress(_ progress: CGFloat) {
         guard isReady || isBaking else { return }
 
+        revealPolicy.reveal()
         let local = min(max(progress, 0), 1)
 
-        if let rawTex = rawTexture, let device, let commandQueue {
+        let targetProgress = Float(local)
+        if !depthHandledByParent,
+           let rawTex = rawTexture, let device, let commandQueue,
+           lastScheduledWorkerProgress.map({ abs($0 - targetProgress) > 0.0001 }) ?? true {
+            lastScheduledWorkerProgress = targetProgress
             worker.schedule(
-                progress: Float(local),
+                progress: targetProgress,
                 generation: generation,
                 scale: currentScale,
                 rawTex: rawTex,
@@ -503,16 +619,20 @@ final class FolderDepthBackdropView: NSView {
 
     /// Synchronously hides the backdrop layers in the current transaction.
     func hideVisuals() {
+        revealPolicy.hide()
         withoutImplicitAnimations {
             isHidden = true
             containerLayer.transform = CATransform3DIdentity
-            containerLayer.opacity = 1.0
+            containerLayer.opacity = 0
         }
     }
 
     private func releaseSurfaces() {
         cachedPixelSize = .zero
         rawTexture = nil
+        lastScheduledWorkerProgress = nil
+        depthHandledByParent = false
+        verticalOverscan = 0
         withoutImplicitAnimations {
             metalLayer.drawableSize = CGSize(width: 1, height: 1)
         }
@@ -536,6 +656,7 @@ final class FolderDepthBackdropView: NSView {
         worker.reset(generation: generation)
         worker.purgeKernels()
         lastPrewarmKey = nil
+        hideVisuals()
         releaseSurfaces()
         isReady = false
         isBaking = false

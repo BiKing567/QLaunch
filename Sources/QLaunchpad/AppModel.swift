@@ -537,22 +537,30 @@ enum GridNavigationDirection {
 
 @MainActor
 final class AppStore: ObservableObject {
+    @Published var halfScreenLightGlass = false
+    var usesBlackText: Bool { isHalfScreenMode && halfScreenLightGlass }
     @Published private(set) var apps: [AppInfo] = []
     /// Stable-ID lookup used heavily by folder previews and texture planning.
     /// `apps` is only replaced by catalog scans; reordering does not invalidate
     /// the values stored here.
-    private var appsByID: [String: AppInfo] = [:]
+    private var appsByID: [String: AppInfo] = [:] {
+        didSet { openFolderItems = nil }
+    }
+    private var openFolderItems: [LaunchpadItem]?
     @Published private(set) var filteredApps: [AppInfo] = []
     @Published private(set) var launchpadItems: [LaunchpadItem] = []
     @Published private(set) var folders: [AppFolder] = [] {
         didSet {
+            openFolderItems = nil
             (foldersByID, folderIDByAppID) = Self.buildFolderIndexes(for: folders)
         }
     }
     /// O(1) lookup tables kept in sync with `folders`.
     private var foldersByID: [String: AppFolder] = [:]
     private var folderIDByAppID: [String: String] = [:]
-    @Published private(set) var openedFolderID: String?
+    @Published private(set) var openedFolderID: String? {
+        didSet { openFolderItems = nil }
+    }
     private(set) var lastClosedFolderPageOffset: Double?
     @Published private(set) var isDraggingFolderApp = false
     @Published private(set) var isFolderRemovalTargeted = false
@@ -568,6 +576,11 @@ final class AppStore: ObservableObject {
     @Published private(set) var activeLayoutProfileID: String
     @Published private(set) var paginationType: LaunchpadLayoutPaginationType = .continuous
     @Published private(set) var customPages: [LaunchpadCustomPage] = []
+    @Published private(set) var panelMode: LaunchpadPanelMode
+    @Published private(set) var halfScreenPages: [LaunchpadCustomPage] = []
+    @Published private(set) var halfScreenWidthFraction: CGFloat
+    @Published private(set) var halfScreenHeightFraction: CGFloat
+    @Published private(set) var halfScreenGridConfiguration: HalfScreenGridConfiguration
     @Published private(set) var layoutMode: LaunchpadLayoutMode
     @Published var showHiddenAppsInSearch: Bool {
         didSet {
@@ -591,8 +604,21 @@ final class AppStore: ObservableObject {
     /// Integer page chrome observes `targetPage` / explicit `objectWillChange`.
     var pageOffset: Double = 0
 
-    /// Target page used for snapping after a gesture ends.
-    @Published private(set) var targetPage: Double = 0
+    /// Half-screen scrolling updates the viewport without invalidating every
+    /// observer of the app catalog, search field and folder controls.
+    final class PageTarget: ObservableObject {
+        @Published fileprivate(set) var value: Double = 0
+    }
+    let pageTarget = PageTarget()
+
+    /// Ordinary page changes also update page indicators and hit regions.
+    private(set) var targetPage: Double {
+        get { pageTarget.value }
+        set {
+            objectWillChange.send()
+            pageTarget.value = newValue
+        }
+    }
 
     /// 0…1 presentation progress for window fade / content scale-in.
     ///
@@ -685,7 +711,7 @@ final class AppStore: ObservableObject {
 
     private struct DragLayoutSnapshot {
         let itemOrderIDs: [String]
-        let customPages: [LaunchpadCustomPage]
+        let activePages: [LaunchpadCustomPage]
         let folders: [AppFolder]
     }
 
@@ -708,7 +734,7 @@ final class AppStore: ObservableObject {
         return LaunchpadPreferenceStore.releaseDomain
     }
 
-    init() {
+    init(cachedEntries: [CachedAppEntry]? = nil) {
         let layout = LaunchpadPreferenceStore.readLayout(domain: Self.preferenceDomain)
         LaunchpadPreferenceStore.writeThroughToStandardDefaults(layout)
         hiddenAppIDs = Set(layout.hiddenIDs)
@@ -736,15 +762,23 @@ final class AppStore: ObservableObject {
             recentLaunchDates = [:]
         }
 
+        panelMode = LaunchpadPanelMode.current
+        halfScreenWidthFraction = HalfScreenPreferences.widthFraction()
+        halfScreenHeightFraction = HalfScreenPreferences.heightFraction()
+        halfScreenGridConfiguration = HalfScreenPreferences.gridConfiguration()
         customPages = decodeCustomPages(
             from: layout.pagesData,
             paginationType: paginationType,
             order: itemOrderIDs
         )
+        if let halfScreenData = defaults.data(forKey: HalfScreenPagination.pagesKey),
+           let savedHalfScreenPages = try? HalfScreenPagination.decode(halfScreenData) {
+            halfScreenPages = savedHalfScreenPages
+        }
 
         // Restore cached catalog snapshot before building items so initial
         // presentation does not see an empty catalog with only folders.
-        let cachedEntries = AppCatalogCacheStore.loadEntries(domain: Self.preferenceDomain)
+        let cachedEntries = cachedEntries ?? AppCatalogCacheStore.loadEntries(domain: Self.preferenceDomain)
         if !cachedEntries.isEmpty {
             let validApps: [AppInfo] = cachedEntries.compactMap { entry in
                 guard FileManager.default.fileExists(atPath: entry.path) else { return nil }
@@ -768,6 +802,9 @@ final class AppStore: ObservableObject {
         }
 
         rebuildLaunchpadItems()
+        if panelMode.isHalfScreen {
+            ensureHalfScreenPages()
+        }
     }
 
     deinit {
@@ -776,20 +813,64 @@ final class AppStore: ObservableObject {
         autoLayoutTasks.values.forEach { $0.cancel() }
     }
 
+    var isHalfScreenMode: Bool { panelMode.isHalfScreen }
+
+    /// Root pages for the active panel mode. Fullscreen keeps its own custom
+    /// pages; half-screen keeps a separately persisted page list.
+    var activeRootPages: [LaunchpadCustomPage] {
+        get { isHalfScreenMode ? halfScreenPages : customPages }
+        set {
+            if isHalfScreenMode {
+                halfScreenPages = newValue
+            } else {
+                customPages = newValue
+            }
+        }
+    }
+
+    var halfScreenPageCapacity: Int { halfScreenGridConfiguration.pageCapacity }
+
     var isRootCustomPaging: Bool {
-        !GridLayoutPreset.current.isInfiniteCanvas && layoutMode.isUser && paginationType == .customPages
+        !GridLayoutPreset.current.isInfiniteCanvas
+            && layoutMode.isUser
+            && (isHalfScreenMode || paginationType == .customPages)
     }
 
     var isCustomPagingActive: Bool {
         openedFolderID == nil && !isSearching && isRootCustomPaging
     }
 
+    var usesVerticalGrid: Bool {
+        isHalfScreenMode && openedFolderID == nil && !GridLayoutPreset.current.isInfiniteCanvas
+    }
+
+    var verticalLimit: Double {
+        let count = isSearching ? filteredApps.count : displayItems.count
+        return HalfScreenGridMetrics.limit(count: count, columns: halfScreenGridConfiguration.columns,
+                                           rows: halfScreenGridConfiguration.rows)
+    }
+
+    func scrollVertically(by distance: Double) {
+        guard usesVerticalGrid, distance.isFinite else { return }
+        if isKeyboardNavigationActive { isKeyboardNavigationActive = false }
+        setVerticalOffset(pageOffset + distance)
+    }
+
+    private func setVerticalOffset(_ value: Double) {
+        let offset = min(verticalLimit, max(0, value))
+        pageOffset = offset
+        if targetPage != offset { pageTarget.value = offset }
+    }
+
     var rootPageCount: Int {
+        if usesVerticalGrid && !isCustomPagingActive {
+            return max(1, Int(ceil(verticalLimit)) + 1)
+        }
         if GridLayoutPreset.current.isInfiniteCanvas {
             return 1
         }
         if isRootCustomPaging {
-            return max(1, customPages.count)
+            return max(1, activeRootPages.count)
         }
         return max(1, Int(ceil(Double(max(launchpadItems.count, 1)) / Double(rootPageCapacity))))
     }
@@ -872,7 +953,10 @@ final class AppStore: ObservableObject {
               let folder = folder(withID: openedFolderID) else {
             return displayItems
         }
-        return folder.appIDs.compactMap { app(withID: $0).map(LaunchpadItem.app) }
+        if let openFolderItems { return openFolderItems }
+        let items = folder.appIDs.compactMap { app(withID: $0).map(LaunchpadItem.app) }
+        openFolderItems = items
+        return items
     }
 
     /// Folder order as it appears in the root grid, used by context-menu
@@ -1118,7 +1202,7 @@ final class AppStore: ObservableObject {
     }
 
     func exportLayout(includeCatalog: Bool = true, includePaths: Bool = true) -> LaunchpadLayoutDocument {
-        let preset = GridLayoutPreset.current
+        let preset = GridLayoutPreset.fullscreenCurrent
         let known = knownApps()
         let knownIDs = Set(known.map(\.id))
         let reconciled = LaunchpadLayoutReconciler.reconcile(
@@ -1130,7 +1214,7 @@ final class AppStore: ObservableObject {
         let cleanHidden = hiddenAppIDs.filter { knownIDs.contains($0) }
         let exportPages: [LaunchpadCustomPage]
         if paginationType == .customPages {
-            let capacity = rootPageCapacity(itemCount: reconciled.order.count)
+            let capacity = fullscreenRootPageCapacity(itemCount: reconciled.order.count)
             exportPages = customPages.isEmpty
                 ? LaunchpadCustomPageReconciler.chunkItems(reconciled.order, capacity: capacity)
                 : LaunchpadCustomPageReconciler.reconcile(
@@ -1190,13 +1274,13 @@ final class AppStore: ObservableObject {
                 pages: importedPages,
                 rootItemIDs: applied.order,
                 appendedLeftover: report.appendedLeftover,
-                capacity: rootPageCapacity(itemCount: applied.order.count)
+                capacity: fullscreenRootPageCapacity(itemCount: applied.order.count)
             )
             itemOrderIDs = customPages.flatMap(\.itemIDs)
         } else if paginationType == .customPages {
             customPages = LaunchpadCustomPageReconciler.chunkItems(
                 applied.order,
-                capacity: rootPageCapacity(itemCount: applied.order.count)
+                capacity: fullscreenRootPageCapacity(itemCount: applied.order.count)
             )
             itemOrderIDs = customPages.flatMap(\.itemIDs)
         } else {
@@ -1225,6 +1309,10 @@ final class AppStore: ObservableObject {
         }
         persistLayoutMode()
         rebuildLaunchpadItems()
+        if isHalfScreenMode || !halfScreenPages.isEmpty {
+            reconcileHalfScreenPages(with: itemOrderIDs)
+            persistHalfScreenPages()
+        }
         layoutGeneration += 1
         if let openedFolderID, folder(withID: openedFolderID) == nil {
             exitFolder()
@@ -1350,7 +1438,7 @@ final class AppStore: ObservableObject {
         if paginationType == .customPages && customPages.isEmpty {
             customPages = LaunchpadCustomPageReconciler.chunkItems(
                 itemOrderIDs,
-                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
+                capacity: fullscreenRootPageCapacity(itemCount: itemOrderIDs.count)
             )
         } else if paginationType == .continuous {
             customPages = []
@@ -1377,7 +1465,7 @@ final class AppStore: ObservableObject {
         if newType == .customPages {
             customPages = LaunchpadCustomPageReconciler.chunkItems(
                 itemOrderIDs,
-                capacity: rootPageCapacity(itemCount: itemOrderIDs.count)
+                capacity: fullscreenRootPageCapacity(itemCount: itemOrderIDs.count)
             )
         } else {
             itemOrderIDs = customPages.flatMap(\.itemIDs)
@@ -1390,6 +1478,133 @@ final class AppStore: ObservableObject {
         persistLayout()
         rebuildLaunchpadItems()
         NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    // MARK: Half-screen mode
+
+    func setPanelMode(_ mode: LaunchpadPanelMode) {
+        guard panelMode != mode else { return }
+        cancelActiveDrag()
+        let previousMode = panelMode
+        NotificationCenter.default.post(
+            name: .qlaunchpadPanelModeWillChange,
+            object: nil,
+            userInfo: ["from": previousMode.rawValue]
+        )
+        panelMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: LaunchpadPanelMode.defaultsKey)
+        if mode.isHalfScreen {
+            ensureHalfScreenPages()
+        }
+        pageOffset = 0
+        targetPage = 0
+        pageVelocity = 0
+        resetPageScrollGesture()
+        keyboardFocusID = nil
+        isKeyboardNavigationActive = false
+        NotificationCenter.default.post(name: .qlaunchpadPanelModeChanged, object: nil)
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func setHalfScreenWidthFraction(_ value: CGFloat) {
+        let clamped = HalfScreenPanelMetrics.clampedWidthFraction(value)
+        guard halfScreenWidthFraction != clamped else { return }
+        halfScreenWidthFraction = clamped
+        HalfScreenPreferences.setWidthFraction(clamped)
+        NotificationCenter.default.post(name: .qlaunchpadHalfScreenGeometryChanged, object: nil)
+    }
+
+    func setHalfScreenHeightFraction(_ value: CGFloat) {
+        let clamped = HalfScreenPanelMetrics.clampedHeightFraction(value)
+        guard halfScreenHeightFraction != clamped else { return }
+        halfScreenHeightFraction = clamped
+        HalfScreenPreferences.setHeightFraction(clamped)
+        NotificationCenter.default.post(name: .qlaunchpadHalfScreenGeometryChanged, object: nil)
+    }
+
+    func setHalfScreenGridConfiguration(_ configuration: HalfScreenGridConfiguration) {
+        guard halfScreenGridConfiguration != configuration else { return }
+        halfScreenGridConfiguration = configuration
+        HalfScreenPreferences.setGridConfiguration(configuration)
+        if isHalfScreenMode {
+            reconcileHalfScreenPages(with: fullscreenDisplayOrder())
+            persistHalfScreenPages()
+        }
+        NotificationCenter.default.post(name: .qlaunchpadGridLayoutChanged, object: nil)
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func setHalfScreenGridColumns(_ columns: Int) {
+        var configuration = halfScreenGridConfiguration
+        configuration.columns = columns
+        setHalfScreenGridConfiguration(HalfScreenGridConfiguration(
+            columns: configuration.columns,
+            rows: configuration.rows,
+            iconPointSize: configuration.iconPointSize
+        ))
+    }
+
+    func setHalfScreenGridRows(_ rows: Int) {
+        var configuration = halfScreenGridConfiguration
+        configuration.rows = rows
+        setHalfScreenGridConfiguration(HalfScreenGridConfiguration(
+            columns: configuration.columns,
+            rows: configuration.rows,
+            iconPointSize: configuration.iconPointSize
+        ))
+    }
+
+    func setHalfScreenGridIconPointSize(_ pointSize: CGFloat) {
+        var configuration = halfScreenGridConfiguration
+        configuration.iconPointSize = pointSize
+        setHalfScreenGridConfiguration(HalfScreenGridConfiguration(
+            columns: configuration.columns,
+            rows: configuration.rows,
+            iconPointSize: configuration.iconPointSize
+        ))
+    }
+
+    /// Generate half-screen pages from the fullscreen order on first use, then
+    /// keep them reconciled with the shared catalog.
+    func ensureHalfScreenPages() {
+        guard isHalfScreenMode else { return }
+        reconcileHalfScreenPages(with: fullscreenDisplayOrder())
+        persistHalfScreenPages()
+    }
+
+    private func fullscreenDisplayOrder() -> [String] {
+        if paginationType == .customPages, !customPages.isEmpty {
+            return customPages.flatMap(\.itemIDs)
+        }
+        return itemOrderIDs
+    }
+
+    private func reconcileHalfScreenPages(with rootOrder: [String]) {
+        guard !apps.isEmpty else { return }
+        let capacity = halfScreenPageCapacity
+        if halfScreenPages.isEmpty {
+            halfScreenPages = HalfScreenPagination.initialPages(
+                fullscreenOrder: rootOrder,
+                capacity: capacity
+            )
+        } else {
+            halfScreenPages = HalfScreenPagination.reconcile(
+                pages: halfScreenPages,
+                fullscreenOrder: rootOrder,
+                capacity: capacity
+            )
+        }
+    }
+
+    private func persistHalfScreenPages() {
+        guard !apps.isEmpty else { return }
+        guard let data = try? HalfScreenPagination.encode(halfScreenPages) else { return }
+        UserDefaults.standard.set(data, forKey: HalfScreenPagination.pagesKey)
+    }
+
+    private func fullscreenRootPageCapacity(itemCount: Int) -> Int {
+        let preset = GridLayoutPreset.fullscreenCurrent
+        return preset.columns * preset.exportedRows(itemCount: itemCount)
     }
 
     func deleteLayoutProfile(_ id: String) throws {
@@ -1420,6 +1635,9 @@ final class AppStore: ObservableObject {
         } else {
             reconcileLaunchpadItems(persist: false)
         }
+        if isHalfScreenMode {
+            ensureHalfScreenPages()
+        }
         if let openedFolderID, folder(withID: openedFolderID) == nil {
             exitFolder()
         }
@@ -1436,7 +1654,7 @@ final class AppStore: ObservableObject {
         // Capture before `searchText` changes — `currentPage` is then clamped
         // to the result list, which starts at page 0.
         if !isSearching && willSearch {
-            pageBeforeSearch = Double(currentPage)
+            pageBeforeSearch = usesVerticalGrid ? pageOffset : Double(currentPage)
         }
         searchText = text
         isKeyboardNavigationActive = false
@@ -1454,7 +1672,7 @@ final class AppStore: ObservableObject {
         pageVelocity = 0
         resetPageScrollGesture()
         let lastPage = Double(max(pageCount - 1, 0))
-        let page = min(max(saved ?? 0, 0), lastPage)
+        let page = min(max(saved ?? 0, 0), usesVerticalGrid ? verticalLimit : lastPage)
         pageOffset = page
         targetPage = page
         ensureKeyboardFocus(onPage: currentPage)
@@ -1465,7 +1683,7 @@ final class AppStore: ObservableObject {
         // Capture before `openedFolderID` changes — `currentPage` is clamped
         // to the folder's page count once the folder is open.
         if openedFolderID == nil {
-            pageBeforeFolder = Double(currentPage)
+            pageBeforeFolder = usesVerticalGrid ? pageOffset : Double(currentPage)
         }
         lastClosedFolderPageOffset = nil
         if !isSearching, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -1534,14 +1752,17 @@ final class AppStore: ObservableObject {
         pageBeforeFolder = nil
         pageVelocity = 0
         let lastPage = Double(max(pageCount - 1, 0))
-        let page = min(max(saved ?? 0, 0), lastPage)
+        let page = min(max(saved ?? 0, 0), usesVerticalGrid ? verticalLimit : lastPage)
         pageOffset = page
         targetPage = page
     }
 
     func applyGridLayoutChange() {
         cancelActiveDrag()
-        if paginationType == .customPages {
+        if isHalfScreenMode {
+            reconcileHalfScreenPages(with: fullscreenDisplayOrder())
+            persistHalfScreenPages()
+        } else if paginationType == .customPages {
             reconcileCustomPages(with: itemOrderIDs)
             persistLayout()
         }
@@ -1623,6 +1844,29 @@ final class AppStore: ObservableObject {
     }
 
     func moveKeyboardFocus(_ direction: GridNavigationDirection) {
+        if usesVerticalGrid {
+            let ids = isCustomPagingActive ? halfScreenPages.flatMap(\.itemIDs) : displayItems.map(\.id)
+            guard !ids.isEmpty else { return }
+            let columns = halfScreenGridConfiguration.columns
+            let rows = halfScreenGridConfiguration.rows
+            var index = min(ids.count - 1, Int(ceil(pageOffset * Double(rows))) * columns)
+            if isKeyboardNavigationActive, let id = keyboardFocusID, let previous = ids.firstIndex(of: id) {
+                index = previous
+                switch direction {
+                case .up: if index >= columns { index -= columns }
+                case .down: if index + columns < ids.count { index += columns }
+                case .left: index = max(0, index - 1)
+                case .right: index = min(ids.count - 1, index + 1)
+                }
+            }
+            keyboardFocusID = ids[index]
+            isKeyboardNavigationActive = true
+            let row = Double(index / columns)
+            let top = pageOffset * Double(rows)
+            setVerticalOffset(min(row, max(top, row + 1 - Double(rows))) / Double(rows))
+            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+            return
+        }
         let isCustom = isCustomPagingActive
         let allItems = isCustom ? [] : activeDisplayItems
         let pageItems: [LaunchpadItem]
@@ -1738,6 +1982,10 @@ final class AppStore: ObservableObject {
     /// Discrete page step (keyboard / indicator).
     /// Logical offset updates immediately; Metal springs the visual position.
     func goToPage(_ page: Int, animated: Bool = true) {
+        if usesVerticalGrid {
+            setVerticalOffset(Double(page))
+            return
+        }
         let clamped = min(max(page, 0), pageCount - 1)
         targetPage = Double(clamped)
         pageVelocity = 0
@@ -1780,6 +2028,10 @@ final class AppStore: ObservableObject {
     }
 
     func movePage(byPages delta: Int) {
+        if usesVerticalGrid {
+            scrollVertically(by: Double(delta))
+            return
+        }
         let proposed = currentPage + delta
         if loopPages && pageCount > 1 {
             let wrapped = ((proposed % pageCount) + pageCount) % pageCount
@@ -1820,6 +2072,10 @@ final class AppStore: ObservableObject {
         let now = CACurrentMediaTime()
         let dt = now - lastScrollTime
         let proposed = pagePanOrigin + translationPages
+        if usesVerticalGrid {
+            setVerticalOffset(proposed)
+            return
+        }
         let previousPage = currentPage
         let newOffset = clampedPageOffset(proposed)
         let moved = newOffset - pageOffset
@@ -1843,6 +2099,7 @@ final class AppStore: ObservableObject {
     /// End pan and snap to a page (velocity-biased, mouse-drag thresholds).
     func endPagePan() {
         isPageGestureActive = false
+        if usesVerticalGrid { return }
         settleMousePagePan(withVelocity: pageVelocity)
     }
 
@@ -2089,8 +2346,9 @@ final class AppStore: ObservableObject {
 
     func rootItems(onPage page: Int) -> [LaunchpadItem] {
         if isRootCustomPaging {
-            guard customPages.indices.contains(page) else { return [] }
-            return customPages[page].itemIDs.compactMap { item(withID: $0) }
+            let pages = activeRootPages
+            guard pages.indices.contains(page) else { return [] }
+            return pages[page].itemIDs.compactMap { item(withID: $0) }
         }
         let items = launchpadItems
         let start = page * rootPageCapacity
@@ -2113,7 +2371,7 @@ final class AppStore: ObservableObject {
     /// Root custom pages layout query: returns (page, slot) in the root custom pages layout.
     func rootGridPosition(for itemID: String) -> (page: Int, slot: Int)? {
         if isRootCustomPaging {
-            for (pageIndex, page) in customPages.enumerated() {
+            for (pageIndex, page) in activeRootPages.enumerated() {
                 if let slot = page.itemIDs.firstIndex(of: itemID) {
                     return (page: pageIndex, slot: slot)
                 }
@@ -2168,10 +2426,11 @@ final class AppStore: ObservableObject {
         }
         guard slot >= 0 && slot < rootPageCapacity else { return nil }
         if isRootCustomPaging {
-            guard customPages.indices.contains(page) else { return nil }
-            let page = customPages[page]
-            guard slot < page.itemIDs.count else { return nil }
-            return item(withID: page.itemIDs[slot])
+            let pages = activeRootPages
+            guard pages.indices.contains(page) else { return nil }
+            let customPage = pages[page]
+            guard slot < customPage.itemIDs.count else { return nil }
+            return item(withID: customPage.itemIDs[slot])
         }
         let index = page * rootPageCapacity + slot
         let items = launchpadItems
@@ -2185,7 +2444,7 @@ final class AppStore: ObservableObject {
         guard dragLayoutSnapshot == nil else { return }
         dragLayoutSnapshot = DragLayoutSnapshot(
             itemOrderIDs: itemOrderIDs,
-            customPages: customPages,
+            activePages: activeRootPages,
             folders: folders
         )
         isDragSessionActive = true
@@ -2197,52 +2456,61 @@ final class AppStore: ObservableObject {
         guard tentativePageID == nil else { return }
         let newPage = LaunchpadCustomPage()
         tentativePageID = newPage.id
-        customPages.append(newPage)
+        var pages = activeRootPages
+        pages.append(newPage)
+        activeRootPages = pages
         NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
     }
 
     func previewMoveItem(id: String, toPage targetPage: Int, targetSlot: Int) {
-        guard isCustomPagingActive,
-              customPages.indices.contains(targetPage) else { return }
+        guard isCustomPagingActive else { return }
+        var pages = activeRootPages
+        guard pages.indices.contains(targetPage) else { return }
         guard let sourcePos = rootGridPosition(for: id) else { return }
         let sourcePage = sourcePos.page
         let sourceSlot = sourcePos.slot
 
-        let clampedTargetSlot = min(max(0, targetSlot), customPages[targetPage].itemIDs.count)
+        let clampedTargetSlot = min(max(0, targetSlot), pages[targetPage].itemIDs.count)
         if sourcePage == targetPage && sourceSlot == clampedTargetSlot { return }
 
-        customPages[sourcePage].itemIDs.remove(at: sourceSlot)
-        let insertionIndex = min(clampedTargetSlot, customPages[targetPage].itemIDs.count)
-        customPages[targetPage].itemIDs.insert(id, at: insertionIndex)
+        pages[sourcePage].itemIDs.remove(at: sourceSlot)
+        let insertionIndex = min(clampedTargetSlot, pages[targetPage].itemIDs.count)
+        pages[targetPage].itemIDs.insert(id, at: insertionIndex)
+        activeRootPages = pages
         cascadeCustomPageOverflow(startingAt: targetPage)
     }
 
     func previewMoveItems(_ selectedIDs: [String], toPage targetPage: Int, targetSlot: Int) {
-        guard isCustomPagingActive,
-              customPages.indices.contains(targetPage),
-              !selectedIDs.isEmpty else { return }
+        guard isCustomPagingActive, !selectedIDs.isEmpty else { return }
+        var pages = activeRootPages
+        guard pages.indices.contains(targetPage) else { return }
 
         let set = Set(selectedIDs)
         var orderedSelected: [String] = []
-        for p in 0..<customPages.count {
-            let extracted = customPages[p].itemIDs.filter { set.contains($0) }
+        for p in 0..<pages.count {
+            let extracted = pages[p].itemIDs.filter { set.contains($0) }
             orderedSelected.append(contentsOf: extracted)
-            customPages[p].itemIDs.removeAll { set.contains($0) }
+            pages[p].itemIDs.removeAll { set.contains($0) }
         }
         guard !orderedSelected.isEmpty else { return }
 
-        let insertionIndex = min(max(0, targetSlot), customPages[targetPage].itemIDs.count)
-        customPages[targetPage].itemIDs.insert(contentsOf: orderedSelected, at: insertionIndex)
+        let insertionIndex = min(max(0, targetSlot), pages[targetPage].itemIDs.count)
+        pages[targetPage].itemIDs.insert(contentsOf: orderedSelected, at: insertionIndex)
+        activeRootPages = pages
         cascadeCustomPageOverflow(startingAt: targetPage)
     }
 
     private func cascadeCustomPageOverflow(startingAt page: Int) {
+        var pages = activeRootPages
         LaunchpadCustomPageReconciler.cascadeOverflow(
-            pages: &customPages,
+            pages: &pages,
             startingAt: page,
             capacity: rootPageCapacity
         )
-        itemOrderIDs = customPages.flatMap(\.itemIDs)
+        activeRootPages = pages
+        if !isHalfScreenMode {
+            itemOrderIDs = pages.flatMap(\.itemIDs)
+        }
         rebuildLaunchpadItems()
         NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
     }
@@ -2251,7 +2519,7 @@ final class AppStore: ObservableObject {
         customPages = LaunchpadCustomPageReconciler.reconcile(
             pages: customPages,
             rootItemIDs: rootOrder,
-            capacity: rootPageCapacity(itemCount: rootOrder.count)
+            capacity: fullscreenRootPageCapacity(itemCount: rootOrder.count)
         )
         itemOrderIDs = customPages.flatMap(\.itemIDs)
     }
@@ -2268,7 +2536,7 @@ final class AppStore: ObservableObject {
 
         if !committed {
             itemOrderIDs = snapshot.itemOrderIDs
-            customPages = snapshot.customPages
+            activeRootPages = snapshot.activePages
             folders = snapshot.folders
             rebuildLaunchpadItems()
             clampPageOffsetToCatalogBounds()
@@ -2278,18 +2546,26 @@ final class AppStore: ObservableObject {
 
         var result: DragSessionCommitResult?
         if isCustomPagingActive {
-            let activeID = customPages.indices.contains(currentPage) ? customPages[currentPage].id : nil
-            let oldPages = customPages
+            let pages = activeRootPages
+            let activeID = pages.indices.contains(currentPage) ? pages[currentPage].id : nil
+            let oldPages = pages
             let oldIndex = currentPage
             let (pruned, newIndex) = LaunchpadCustomPageReconciler.pruneEmptyPages(
-                pages: customPages,
+                pages: pages,
                 activePageID: activeID,
                 fallbackIndex: currentPage
             )
-            customPages = pruned
-            itemOrderIDs = customPages.flatMap(\.itemIDs)
-            targetPage = Double(newIndex)
-            pageOffset = Double(newIndex)
+            activeRootPages = pruned
+            if !isHalfScreenMode {
+                itemOrderIDs = pruned.flatMap(\.itemIDs)
+            }
+            if usesVerticalGrid {
+                halfScreenPages = HalfScreenPagination.packed(pruned, capacity: halfScreenPageCapacity)
+                setVerticalOffset(pageOffset)
+            } else {
+                targetPage = Double(newIndex)
+                pageOffset = Double(newIndex)
+            }
 
             if pruned.count != oldPages.count {
                 var shifts: [String: Int] = [:]
@@ -2386,6 +2662,16 @@ final class AppStore: ObservableObject {
         commitFolderAndOrderChange()
     }
 
+    private func placeHalfScreenFolder(_ folder: AppFolder, replacing targets: Set<String>) {
+        guard isCustomPagingActive, isHalfScreenMode else { return }
+        for index in halfScreenPages.indices {
+            if let slot = halfScreenPages[index].itemIDs.firstIndex(where: targets.contains) {
+                halfScreenPages[index].itemIDs[slot] = folder.id
+                return
+            }
+        }
+    }
+
     @discardableResult
     func createFolder(with selectedAppIDs: [String]) -> AppFolder? {
         guard allowsUserLayoutEditing, !isSearching, openedFolderID == nil,
@@ -2401,6 +2687,7 @@ final class AppStore: ObservableObject {
         folders.append(folder)
         itemOrderIDs = launchpadItems.map(\.id).filter { !selected.contains($0) }
         itemOrderIDs.insert(folder.id, at: min(firstIndex, itemOrderIDs.count))
+        placeHalfScreenFolder(folder, replacing: selected)
         commitFolderAndOrderChange()
         return folder
     }
@@ -2542,6 +2829,7 @@ final class AppStore: ObservableObject {
         let insertionIndex = targetIndex - ((draggedIndex ?? targetIndex) < targetIndex ? 1 : 0)
         itemOrderIDs.removeAll { $0 == draggedAppID || $0 == targetAppID }
         itemOrderIDs.insert(folder.id, at: min(max(insertionIndex, 0), itemOrderIDs.endIndex))
+        placeHalfScreenFolder(folder, replacing: [targetAppID])
         commitFolderAndOrderChange()
         return folder
     }
@@ -2686,6 +2974,10 @@ final class AppStore: ObservableObject {
             paginationType: paginationType,
             order: itemOrderIDs
         )
+        if let halfScreenData = UserDefaults.standard.data(forKey: HalfScreenPagination.pagesKey),
+           let savedHalfScreenPages = try? HalfScreenPagination.decode(halfScreenData) {
+            halfScreenPages = savedHalfScreenPages
+        }
     }
 
     private func decodeCustomPages(
@@ -2700,7 +2992,7 @@ final class AppStore: ObservableObject {
         guard paginationType == .customPages else { return [] }
         return LaunchpadCustomPageReconciler.chunkItems(
             order,
-            capacity: rootPageCapacity(itemCount: order.count)
+            capacity: fullscreenRootPageCapacity(itemCount: order.count)
         )
     }
 
@@ -2733,6 +3025,9 @@ final class AppStore: ObservableObject {
             hidden: hiddenAppIDs
         )
         folders = result.folders
+        if isHalfScreenMode {
+            reconcileHalfScreenPages(with: result.order)
+        }
         if paginationType == .customPages {
             reconcileCustomPages(with: result.order)
         } else {
@@ -2745,6 +3040,10 @@ final class AppStore: ObservableObject {
     }
 
     private func clampPageOffsetToCatalogBounds() {
+        if usesVerticalGrid {
+            setVerticalOffset(pageOffset)
+            return
+        }
         let lastPage = Double(max(pageCount - 1, 0))
         if pageOffset > lastPage || targetPage > lastPage {
             pageOffset = min(max(pageOffset, 0), lastPage)
@@ -2755,12 +3054,7 @@ final class AppStore: ObservableObject {
     }
 
     private func rebuildLaunchpadItems() {
-        let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
-        launchpadItems = itemOrderIDs.compactMap { id in
-            if let folder = folderByID[id] { return .folder(folder) }
-            guard let app = apps.first(where: { $0.id == id }) else { return nil }
-            return .app(app)
-        }
+        launchpadItems = itemOrderIDs.compactMap { item(withID: $0) }
         clampPageOffsetToCatalogBounds()
     }
 
@@ -2782,6 +3076,9 @@ final class AppStore: ObservableObject {
                 pagesData: pagesData
             )
         )
+        if !halfScreenPages.isEmpty {
+            persistHalfScreenPages()
+        }
     }
 
     private func persistFolders() {

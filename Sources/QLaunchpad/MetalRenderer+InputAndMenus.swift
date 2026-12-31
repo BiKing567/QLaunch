@@ -3,6 +3,15 @@ import QuartzCore
 import QLaunchpadCore
 import UniformTypeIdentifiers
 
+/// Empty-area clicks dismiss the fullscreen Launchpad, but in half-screen mode
+/// the panel itself is the dismissal boundary: clicks inside the panel must
+/// not close it. The transparent host margin still dismisses outside the panel.
+enum LaunchpadEmptyAreaClickPolicy {
+    static func dismissesLaunchpad(isHalfScreen: Bool, didDrag: Bool) -> Bool {
+        !isHalfScreen && !didDrag
+    }
+}
+
 extension LaunchpadMetalView {
     func setDragHoverTarget(_ id: String?) {
         dragHoverTargetID = id
@@ -102,7 +111,7 @@ extension LaunchpadMetalView {
             currentPageOffset = max(0, min(Double(newMax), adjustedOffset))
             frozenPageOffset = currentPageOffset
             let cap = store.rootPageCapacity
-            for page in store.customPages {
+            for page in store.activeRootPages {
                 guard let shift = commitResult.pageShiftByPageID[page.id], shift != 0 else { continue }
                 for itemID in page.itemIDs {
                     if let slot = reorderVisualSlots[itemID] {
@@ -201,7 +210,13 @@ extension LaunchpadMetalView {
             needsDisplay = true
             return
         }
-        let translationPages = Double(panStartPoint.x - point.x) / Double(max(bounds.width, 1))
+        let translationPages: Double
+        if store.usesVerticalGrid {
+            let grid = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
+            translationPages = Double((point.y - panStartPoint.y) / max(1, grid.gridHeight))
+        } else {
+            translationPages = Double(panStartPoint.x - point.x) / Double(max(bounds.width, 1))
+        }
         store.updatePagePan(translationPages: translationPages)
         startDisplayLink()
         needsDisplay = true
@@ -253,7 +268,9 @@ extension LaunchpadMetalView {
         }
 
         let direction: Int
-        if point.x <= safeLeft {
+        if store.usesVerticalGrid {
+            direction = point.y > bounds.height - 86 ? -1 : (point.y < 42 ? 1 : 0)
+        } else if point.x <= safeLeft {
             direction = -1
         } else if point.x >= safeRightThreshold {
             direction = 1
@@ -271,6 +288,15 @@ extension LaunchpadMetalView {
     }
 
     func tickEdgePageTurn(now: CFTimeInterval) {
+        if store.usesVerticalGrid {
+            guard edgePageDirection != 0, didDrag, draggedAppID != nil, !isPanningPage,
+                  !isFolderTransitionActive, contentTransitionPhase == .idle else { return }
+            let elapsed = now - lastEdgePageTurnTime
+            guard elapsed >= 1.0 / 120 else { return }
+            lastEdgePageTurnTime = now
+            store.scrollVertically(by: Double(edgePageDirection) * min(0.05, elapsed) * 0.85)
+            return
+        }
         guard !GridLayoutPreset.current.isInfiniteCanvas || store.openedFolderID != nil,
               edgePageDirection != 0,
               didDrag,
@@ -907,7 +933,7 @@ extension LaunchpadMetalView {
             safeInsets: store.safeInsets,
             itemCount: displayedItems.count
         ) : nil
-        if LaunchpadPageIndicatorHitArea.isEnabled(
+        if !store.usesVerticalGrid, LaunchpadPageIndicatorHitArea.isEnabled(
             pageCount: store.pageCount,
             isSearching: store.isSearching
         ), LaunchpadPageIndicatorHitArea.rect(
@@ -1100,7 +1126,7 @@ extension LaunchpadMetalView {
             safeInsets: store.safeInsets,
             itemCount: displayedItems.count
         ) : nil
-        if LaunchpadPageIndicatorHitArea.isEnabled(
+        if !store.usesVerticalGrid, LaunchpadPageIndicatorHitArea.isEnabled(
             pageCount: store.pageCount,
             isSearching: store.isSearching
         ), LaunchpadPageIndicatorHitArea.rect(
@@ -1951,10 +1977,15 @@ extension LaunchpadMetalView {
                 }
                 return
             }
-            // An empty-area click is a dismissal gesture. Once the pointer
-            // moves past the drag threshold, the same gesture remains a page
-            // pan and must not dismiss the Launchpad on mouse-up.
-            if !didDrag {
+            // An empty-area click is a dismissal gesture in fullscreen. In
+            // half-screen mode blank clicks inside the panel stay inside the
+            // panel; only the transparent host margin outside it dismisses.
+            // Once the pointer moves past the drag threshold, the same gesture
+            // remains a page pan and must not dismiss the Launchpad on mouse-up.
+            if LaunchpadEmptyAreaClickPolicy.dismissesLaunchpad(
+                isHalfScreen: store.isHalfScreenMode,
+                didDrag: didDrag
+            ) {
                 postDismissNotification()
             } else if shouldHintAutoLayoutReorder {
                 presentAutoLayoutReorderHintIfNeeded()
@@ -2112,7 +2143,7 @@ extension LaunchpadMetalView {
     }
 
     override func wantsForwardedScrollEvents(for axis: NSEvent.GestureAxis) -> Bool {
-        axis == .horizontal
+        store.usesVerticalGrid ? axis == .vertical : axis == .horizontal
     }
 
 
@@ -2235,6 +2266,15 @@ extension LaunchpadMetalView {
             }
             return
         }
+        if store.usesVerticalGrid {
+            guard !isFolderTransitionActive, event.scrollingDeltaY != 0 else { return }
+            let grid = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
+            let points = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 38)
+            store.scrollVertically(by: -Double(points / max(grid.gridHeight, 1)))
+            startDisplayLink()
+            needsDisplay = true
+            return
+        }
         store.handleScroll(
             deltaX: event.scrollingDeltaX,
             deltaY: event.scrollingDeltaY,
@@ -2350,6 +2390,11 @@ extension LaunchpadMetalView {
     }
 
     func updateSpaceCursor() {
+        if store.isHalfScreenMode,
+           let host = window?.contentView as? LaunchpadHostView,
+           host.isShowingResizeCursor {
+            return
+        }
         if isSpacePanActive || (isSpacePanning && isMouseDown) {
             let cursor = (isSpacePanning && isMouseDown) ? NSCursor.closedHand : NSCursor.openHand
             cursor.set()

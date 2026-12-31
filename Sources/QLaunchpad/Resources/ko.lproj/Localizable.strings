@@ -321,3 +321,17 @@
 "appUninstall.error.failed" = "제거 실패: %@";
 "appUninstall.error.recycleFailed" = "휴지통으로 이동할 수 없습니다: %@";
 "appUninstall.error.stillExists" = "제거 후에도 앱이 남아 있습니다.";
+"settings.section.panel" = "패널 모드";
+"settings.panel.mode" = "표시 모드";
+"settings.panel.mode.detail" = "전체 화면은 시스템 Launchpad 환경을 유지하고, 중앙 하프 스크린은 마우스가 있는 화면 중앙에 표시됩니다";
+"panel.mode.fullscreen" = "전체 화면";
+"panel.mode.half-screen" = "중앙 하프 스크린";
+"settings.panel.automatic" = "패널 크기 자동 조절";
+"settings.panel.width" = "패널 너비";
+"settings.panel.width.detail" = "사용 가능한 화면 너비의 68%가 기본값이며 최대 1200pt입니다";
+"settings.panel.height" = "패널 높이";
+"settings.panel.height.detail" = "사용 가능한 화면 높이의 56%가 기본값입니다";
+"settings.panel.grid.columns" = "열 수";
+"settings.panel.grid.rows" = "행 수";
+"settings.panel.grid.iconSize" = "아이콘 크기";
+"settings.panel.grid.detail" = "하프 스크린은 기본 7 × 3, 80pt이며 조정에 따라 자동으로 적응합니다";

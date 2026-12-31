@@ -73,9 +73,11 @@ extension LaunchpadMetalView {
             let initialScale = usesAdaptiveLayout
                 ? metrics.fittedScale
                 : metrics.viewportFillingScale
-            canvasScale = max(initialScale, 0.12)
-            canvasPan = .zero
-            canvasPanStart = .zero
+            let restored = usesAdaptiveLayout ? nil : pendingCanvasRestore
+            if !usesAdaptiveLayout { pendingCanvasRestore = nil }
+            canvasScale = restored?.scale ?? max(initialScale, 0.12)
+            canvasPan = restored?.pan ?? .zero
+            canvasPanStart = canvasPan
             resetCanvasMotion()
             canvasZoomAnchor = metrics.viewportCenter
             canvasRippleCenter = metrics.viewportCenter
@@ -702,6 +704,12 @@ extension LaunchpadMetalView {
         let metrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
         let pageOffset = interactionPageOffset
         let cap = store.pageCapacity
+        if store.usesVerticalGrid {
+            guard let hit = metrics.cellSlot(topPoint: topPoint, pageOffset: pageOffset) else { return nil }
+            if store.isCustomPagingActive { return store.item(atPage: hit.page, slot: hit.localIndex) }
+            let index = hit.page * cap + hit.localIndex
+            return items.indices.contains(index) ? items[index] : nil
+        }
         let centerPage = max(0, Int(pageOffset.rounded()))
         let useCustomPaging = store.isCustomPagingActive && store.openedFolderID == nil
         let pageItems = gridPageItemsSlice(

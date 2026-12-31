@@ -146,7 +146,7 @@ QLaunch strives for designer-grade icon quality and instantaneous responsiveness
 
 ## Building & Development
 
-Requires Xcode, macOS 14+ SDK, and Bun / Deno:
+Requires Xcode, macOS 26+ SDK, and Bun / Deno:
 
 ```sh
 bun install

@@ -37,7 +37,7 @@ extension LaunchpadMetalView {
             isInfiniteCanvas: isInfiniteCanvas,
             isRootCustomPaging: isRootCustomPaging,
             rootPageCapacity: isRootCustomPaging ? store.rootPageCapacity : 0,
-            customPages: isRootCustomPaging ? store.customPages : []
+            customPages: isRootCustomPaging ? store.activeRootPages : []
         )
     }
 
@@ -477,6 +477,7 @@ extension LaunchpadMetalView {
             canvasAdaptive: rootCanvasAdaptive,
             source: source
         )
+        folderCoordinator?.updateFolderTitleTransition(nil)
         prepareFolderTransitionResources(folderID: folderID, folderItems: target, prewarmItems: target)
         if let surface = layer as? CAMetalLayer {
             folderDrawableProvider.prefetch(from: surface)
@@ -505,12 +506,21 @@ extension LaunchpadMetalView {
                     pendingSnapshot: pending
                 ) {
                     finishFolderTransition()
+                    folderCoordinator?.updateFolderTitleTransition(nil)
+                    if isReady {
+                        folderCoordinator?.updateFolderTransitionProgress(1.0)
+                    }
                 }
             } else {
                 currentPageOffset = pending.rootPageOffset
                 frozenPageOffset = pending.rootPageOffset
                 if store.openedFolderID == nil {
                     lastFolderSource = nil
+                }
+                // The folder closed (or changed) while its depth bake was in
+                // flight. Do not leave the completed depth surface behind.
+                if isReady {
+                    folderCoordinator?.dismissFolderDepthBackdrop()
                 }
             }
         }
@@ -547,6 +557,7 @@ extension LaunchpadMetalView {
             useVisualSlots: true
         )
         guard let source else { return false }
+        folderCoordinator?.updateFolderTitleTransition(nil)
 
         lastFolderSource = FolderSourceSnapshot(
             folderID: folderID,
@@ -751,7 +762,10 @@ extension LaunchpadMetalView {
         let eased = folderOpenEase(clamped)
         transition.progress = transition.startProgress + (transition.targetProgress - transition.startProgress) * eased
 
-        if IconRenderQuality.current == .quality {
+        if IconRenderQuality.current == .quality,
+           !(store.isHalfScreenMode && !hasDrawnFolderFrame) {
+            // Half-screen reveals the depth surface in the same transaction as
+            // the first morph drawable (see renderFrame), not on this tick.
             folderCoordinator?.updateFolderTransitionProgress(transition.progress)
         }
         if raw >= 1 {
@@ -799,6 +813,10 @@ extension LaunchpadMetalView {
     }
 
     func finishFolderTransition() {
+        // Drop any stale native title state. The same render pass (or the
+        // next one) rebuilds the destination title from buildGrid; callers
+        // that abandon a transition outside a draw clear the view explicitly.
+        currentFolderTitleState = nil
         let open = store.openedFolderID != nil && !store.isSearching
         if !open, let transition = folderTransition, transition.direction == .closing {
             var seeds = transition.retainedPreviewImagesByAppID
@@ -877,7 +895,9 @@ extension LaunchpadMetalView {
                 isWindowVisible: self.window?.isVisible == true
             )
         }, redraw: { [weak self] in
-            self?.needsDisplay = true
+            guard let self else { return }
+            self.needsDisplay = true
+            self.startDisplayLink()
         })
     }
 
@@ -893,7 +913,7 @@ extension LaunchpadMetalView {
             return
         }
         let rootItems = store.displayItems
-        let rootPageOffset = lastFolderSource?.rootPageOffset ?? Double(store.currentPage)
+        let rootPageOffset = lastFolderSource?.rootPageOffset ?? (store.usesVerticalGrid ? store.pageOffset : Double(store.currentPage))
         let scale = lastFolderSource?.canvasScale ?? canvasScale
         let pan = lastFolderSource?.canvasPan ?? canvasPan
         let adaptive = lastFolderSource?.canvasAdaptive ?? canvasStateUsesAdaptiveLayout
@@ -958,6 +978,23 @@ extension LaunchpadMetalView {
         let x = min(max(t, 0), 1)
         let inv = 1 - x
         return 1 - inv * inv * inv
+    }
+
+    /// Horizontal page-edge fading is a full-screen paging affordance. The
+    /// half-screen vertical grid keeps the folder card and title at full alpha
+    /// at both ends of the morph so they do not dim and pop against the root.
+    static func folderTransitionSourcePageFade(
+        isInfiniteCanvas: Bool,
+        isHalfScreen: Bool,
+        sourceCenterX: CGFloat,
+        midX: CGFloat,
+        boundsWidth: CGFloat
+    ) -> Float {
+        if isInfiniteCanvas || isHalfScreen { return 1.0 }
+        return Float(max(
+            0,
+            min(1, 1.15 - abs(sourceCenterX - midX) / max(boundsWidth, 1))
+        ))
     }
 
     func folderMix(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
@@ -1116,13 +1153,19 @@ extension LaunchpadMetalView {
         activeFolderCardMetricsForScissor = nil
         guard let transition = folderTransition else { return }
         let local = min(max(transition.progress, 0), 1)
-        let hasBackdrop = (IconRenderQuality.current == .quality) && (folderCoordinator?.isDepthBackdropActive ?? false)
-        if !hasBackdrop {
+        let quality = IconRenderQuality.current
+        let layoutPreset = GridLayoutPreset.current
+        let iconPixelSize = metrics.verticalGrid.map { Int($0.configuration.iconPointSize * quality.rasterScale) }
+            ?? layoutPreset.iconPixelSize(for: quality)
+        let snapScale = windowScale
+        let iconRevisions = CustomIconStore.shared.revisionSnapshot()
+        let hasBackdrop = (quality == .quality) && (folderCoordinator?.isDepthBackdropActive ?? false)
+        if !hasBackdrop && local < 0.22 {
             let recede = 1 - 0.09 * local
             // Drop the root grid quickly so it does not sit under the flying icons.
             let rootAlpha = Float(max(0, 1 - local / 0.22))
-            let preset = GridLayoutPreset.current
-            let rootCapacity = preset.columns * preset.exportedRows(itemCount: transition.rootItems.count)
+            let rootCapacity = metrics.verticalGrid?.pageCapacity
+                ?? (layoutPreset.columns * layoutPreset.exportedRows(itemCount: transition.rootItems.count))
             var rootStyle = GridDrawStyle(
                 recedeTowardCenter: recede,
                 extraAlpha: rootAlpha,
@@ -1132,13 +1175,13 @@ extension LaunchpadMetalView {
                 hideLabels: false,
                 overridePageCapacity: rootCapacity
             )
-            if GridLayoutPreset.current.isInfiniteCanvas {
+            if layoutPreset.isInfiniteCanvas {
                 rootStyle.restCanvas = (
                     InfiniteCanvasMetrics(
                         size: bounds.size,
                         itemCount: transition.rootItems.count,
                         adaptsToItemCount: transition.rootCanvasAdaptive,
-                        maximumScale: GridLayoutPreset.current.infiniteCanvasMaximumScale,
+                        maximumScale: layoutPreset.infiniteCanvasMaximumScale,
                         safeInsets: store.safeInsets
                     ),
                     transition.rootCanvasScale,
@@ -1182,15 +1225,13 @@ extension LaunchpadMetalView {
         let currentCardRect = cardGeometry.rect
         let currentCornerRadius = cardGeometry.cornerRadius
 
-        let sourcePageFade: Float
-        if GridLayoutPreset.current.isInfiniteCanvas {
-            sourcePageFade = 1.0
-        } else {
-            sourcePageFade = Float(max(
-                0,
-                min(1, 1.15 - abs(transition.sourceCenter.x - midX) / max(bounds.width, 1))
-            ))
-        }
+        let sourcePageFade = LaunchpadMetalView.folderTransitionSourcePageFade(
+            isInfiniteCanvas: layoutPreset.isInfiniteCanvas,
+            isHalfScreen: store.isHalfScreenMode,
+            sourceCenterX: transition.sourceCenter.x,
+            midX: midX,
+            boundsWidth: bounds.width
+        )
         let currentFolderFade = Float(1.0 - local) * sourcePageFade + Float(local) * 1.0
 
         let isAtSourceRest = (local < 0.001)
@@ -1216,7 +1257,7 @@ extension LaunchpadMetalView {
 
         let showLabels = UserDefaults.standard.object(forKey: "showLabels") as? Bool ?? true
         let itemScale = transition.sourceSize / max(metrics.iconSize, 1)
-        let startScale = GridLayoutPreset.current.isInfiniteCanvas
+        let startScale = layoutPreset.isInfiniteCanvas
             ? min(itemScale, 1)
             : itemScale
         let targetScale: CGFloat = 1.57
@@ -1243,7 +1284,8 @@ extension LaunchpadMetalView {
             : alphaScale * Float(local) * 0.95) * currentFolderFade
 
         let titleCenterX = transition.sourceCenter.x
-        let labelHeight = textAtlas.layouts[transition.folderID].map {
+        let folderTitleLabel = textAtlas.layouts[transition.folderID]
+        let labelHeight = folderTitleLabel.map {
             labelsBySheet.indices.contains($0.sheet) ? $0.heightPoints * 0.5 * startScale : 11 * startScale
         } ?? (11 * startScale)
         let sourceLabelCenter = CGPoint(
@@ -1252,7 +1294,7 @@ extension LaunchpadMetalView {
         )
         let currentCenter = folderMix(sourceLabelCenter, targetTitleCenter, local)
 
-        if let label = textAtlas.layouts[transition.folderID],
+        if let label = folderTitleLabel,
            labelsBySheet.indices.contains(label.sheet) {
             let snapToPixels = local == 0 && abs(currentScale - 1) < 0.001
             let size = snapToPixels
@@ -1318,7 +1360,7 @@ extension LaunchpadMetalView {
                     miniSize: miniSize,
                     midX: midX,
                     midY: midY,
-                    snapScale: windowScale
+                    snapScale: snapScale
                 ) else {
                     continue
                 }
@@ -1327,7 +1369,15 @@ extension LaunchpadMetalView {
                     : min(1.0, (local - 0.20) / 0.80)
                 let center = pose.center
                 let size = pose.size
-                let iconSlice = iconTextures.cachedTexture(for: app)
+                let iconSlice = iconTextures.cachedTexture(
+                    for: app,
+                    quality: quality,
+                    pixelSize: iconPixelSize,
+                    iconRevision: iconRevisions.revision(
+                        for: app.id,
+                        bundleIdentifier: app.bundleIdentifier
+                    )
+                )
                 let iconAlphaScale: Float = isPreviewIcon ? currentFolderFade : 1.0
                 let drawnAlpha = alphaScale * Float(iconAlpha) * iconAlphaScale
                 if let iconSlice, drawnAlpha > 0.01 {
@@ -1382,10 +1432,19 @@ extension LaunchpadMetalView {
                         index: index,
                         transition: transition,
                         miniSize: miniSize,
-                        snapScale: windowScale
+                        snapScale: snapScale
                     )
                     let drawnAlpha = alphaScale * previewProgress * currentFolderFade
-                    if let iconSlice = iconTextures.cachedTexture(for: app), drawnAlpha > 0.002 {
+                    let iconSlice = iconTextures.cachedTexture(
+                        for: app,
+                        quality: quality,
+                        pixelSize: iconPixelSize,
+                        iconRevision: iconRevisions.revision(
+                            for: app.id,
+                            bundleIdentifier: app.bundleIdentifier
+                        )
+                    )
+                    if let iconSlice, drawnAlpha > 0.002 {
                         iconDrawTextures.append(iconSlice.texture)
                         iconDrawNextTextures.append(iconSlice.texture)
                         iconSprites.append(

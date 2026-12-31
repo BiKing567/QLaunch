@@ -14,6 +14,9 @@ enum GridLayoutPreset: String, CaseIterable, Identifiable {
     case infiniteCanvas256 = "infinite-canvas-256"
     case sevenByFiveCompact = "7x5-64"
     case eightBySevenCompact = "8x7-64"
+    /// Centered half-screen grid. Its columns, rows and icon size come from
+    /// `HalfScreenGridConfiguration` (default 7 × 3, 80pt) and are adjustable.
+    case halfScreen = "half-screen"
 
     static let defaultsKey = LaunchpadPersistence.gridLayoutPresetKey
     static let defaultPreset: Self = .sixByFour
@@ -32,6 +35,7 @@ enum GridLayoutPreset: String, CaseIterable, Identifiable {
         case .sevenByFive, .sevenByFiveCompact: 7
         case .eightBySevenCompact: 8
         case .infiniteCanvas, .infiniteCanvas256: 16
+        case .halfScreen: HalfScreenPreferences.gridConfiguration().columns
         }
     }
 
@@ -42,6 +46,7 @@ enum GridLayoutPreset: String, CaseIterable, Identifiable {
         case .sevenByFive, .sevenByFiveCompact: 5
         case .eightBySevenCompact: 7
         case .infiniteCanvas, .infiniteCanvas256: 1
+        case .halfScreen: HalfScreenPreferences.gridConfiguration().rows
         }
     }
 
@@ -53,24 +58,52 @@ enum GridLayoutPreset: String, CaseIterable, Identifiable {
         case .sevenByFive, .sevenByFiveCompact: "7 × 5"
         case .eightBySevenCompact: "8 × 7"
         case .infiniteCanvas, .infiniteCanvas256: L10n.tr("grid.infiniteCanvas")
+        case .halfScreen: "\(columns) × \(rows)"
         }
     }
 
-    static var current: Self {
+    /// Stored fullscreen layout preset. Fullscreen layout export/import and
+    /// profile operations must keep using this even while half-screen is active.
+    static var fullscreenCurrent: Self {
         guard let rawValue = UserDefaults.standard.string(forKey: defaultsKey),
-              let preset = Self(rawValue: rawValue) else {
+              let preset = Self(rawValue: rawValue),
+              preset != .halfScreen else {
+            return defaultPreset
+        }
+        return preset
+    }
+
+    /// Active render preset for the current panel mode.
+    static var current: Self {
+        resolved(panelMode: LaunchpadPanelMode.current)
+    }
+
+    static func resolved(
+        panelMode: LaunchpadPanelMode,
+        defaults: UserDefaults = .standard
+    ) -> Self {
+        if panelMode.isHalfScreen {
+            return defaults.bool(forKey: HalfScreenPreferences.canvasKey) ? .infiniteCanvas : .halfScreen
+        }
+        guard let rawValue = defaults.string(forKey: defaultsKey),
+              let preset = Self(rawValue: rawValue),
+              preset != .halfScreen else {
             return defaultPreset
         }
         return preset
     }
 
     var iconPointSize: CGFloat {
-        IconSizeTier.current.pointSize
+        if self == .halfScreen {
+            return HalfScreenPreferences.gridConfiguration().iconPointSize
+        }
+        return IconSizeTier.current.pointSize
     }
 
     /// Compact layouts tighten the clear space between neighboring icons.
     var spacingScale: CGFloat {
-        IconSizeTier.current.spacingScale
+        if self == .halfScreen { return 0.85 }
+        return IconSizeTier.current.spacingScale
     }
 
     /// Texture edge length used to rasterize icons for this layout.
@@ -82,7 +115,7 @@ enum GridLayoutPreset: String, CaseIterable, Identifiable {
         switch self {
         case .infiniteCanvas, .infiniteCanvas256: true
         case .fourByTwo, .fiveByFour, .sixByFour, .sevenByFive,
-             .sevenByFiveCompact, .eightBySevenCompact: false
+             .sevenByFiveCompact, .eightBySevenCompact, .halfScreen: false
         }
     }
 
@@ -126,12 +159,38 @@ struct GridMetrics {
     let gridLeft: CGFloat
     let gridTop: CGFloat
     let iconSize: CGFloat
+    let layoutColumns: Int
+    let layoutRows: Int
+    let layoutCapacity: Int
+    private(set) var verticalGrid: HalfScreenGridMetrics?
 
     init(size: CGSize, safeInsets: LaunchpadSafeInsets = .zero) {
         self.size = size
         self.safeInsets = safeInsets
+        let preset = Self.current
 
-        let requestedIconSize = Self.iconPointSize
+        if preset == .halfScreen {
+            let grid = HalfScreenGridMetrics(
+                size: size, configuration: HalfScreenPreferences.gridConfiguration(), safeInsets: safeInsets
+            )
+            verticalGrid = grid
+            layoutColumns = grid.columns
+            layoutRows = grid.rows
+            layoutCapacity = grid.pageCapacity
+            iconSize = grid.iconSize
+            cellWidth = grid.cellWidth
+            cellHeight = grid.cellHeight
+            gridWidth = grid.gridWidth
+            gridHeight = grid.gridHeight
+            gridLeft = grid.gridLeft
+            gridTop = grid.gridTop
+            return
+        }
+        layoutColumns = preset.columns
+        layoutRows = preset.rows
+        layoutCapacity = layoutColumns * layoutRows
+        let requestedIconSize = preset.layoutIconPointSize
+        let spacingScale = preset.spacingScale
         let hInset: CGFloat = 80
         let usableWidth = max(size.width - safeInsets.left - safeInsets.right, 1)
         let availableWidth = max(usableWidth - hInset * 2, 1)
@@ -140,32 +199,33 @@ struct GridMetrics {
         let vertical = Self.verticalPlacement(
             screenHeight: size.height,
             iconSize: requestedIconSize,
+            rows: layoutRows,
             safeInsets: safeInsets
         )
         let usableHeight = max(size.height - safeInsets.top - safeInsets.bottom, 1)
         let availableHeight = max(usableHeight - vertical.insetTop - vertical.insetBottom, 1)
 
         // Safety clamp: Ensure icon size fits within usable screen bounds for the selected columns and rows.
-        let maxFittingWidth = max(48, (availableWidth - minGap * CGFloat(Self.columns)) / CGFloat(Self.columns))
-        let maxFittingHeight = max(48, (availableHeight - vertical.minCellExtra * CGFloat(Self.rows)) / CGFloat(Self.rows))
+        let maxFittingWidth = max(48, (availableWidth - minGap * CGFloat(layoutColumns)) / CGFloat(layoutColumns))
+        let maxFittingHeight = max(48, (availableHeight - vertical.minCellExtra * CGFloat(layoutRows)) / CGFloat(layoutRows))
         iconSize = min(requestedIconSize, min(maxFittingWidth, maxFittingHeight))
 
-        let idealCell = availableWidth / CGFloat(Self.columns)
+        let idealCell = availableWidth / CGFloat(layoutColumns)
         let maxCellWidth = max(240, iconSize + minGap)
         let unscaledCellWidth = min(max(idealCell, iconSize + minGap), maxCellWidth)
         cellWidth = iconSize
-            + (unscaledCellWidth - iconSize) * Self.current.spacingScale
+            + (unscaledCellWidth - iconSize) * spacingScale
 
-        let idealRow = availableHeight / CGFloat(Self.rows)
+        let idealRow = availableHeight / CGFloat(layoutRows)
         let unscaledCellHeight = min(
             max(idealRow, iconSize + vertical.minCellExtra),
             vertical.maxCell
         )
         cellHeight = iconSize
-            + (unscaledCellHeight - iconSize) * Self.current.spacingScale
+            + (unscaledCellHeight - iconSize) * spacingScale
 
-        gridWidth = cellWidth * CGFloat(Self.columns)
-        gridHeight = cellHeight * CGFloat(Self.rows)
+        gridWidth = cellWidth * CGFloat(layoutColumns)
+        gridHeight = cellHeight * CGFloat(layoutRows)
         gridLeft = safeInsets.left + (usableWidth - gridWidth) / 2
         if vertical.centerInChromeBand {
             gridTop = Self.centeredGridTop(
@@ -198,6 +258,7 @@ struct GridMetrics {
     private static func verticalPlacement(
         screenHeight: CGFloat,
         iconSize: CGFloat,
+        rows: Int,
         safeInsets: LaunchpadSafeInsets
     ) -> VerticalPlacement {
         let comfortable = VerticalPlacement(
@@ -256,7 +317,7 @@ struct GridMetrics {
 
     /// Icon center in **top-left** coordinates (y grows downward). Used by Metal.
     func iconCenter(localIndex: Int, page: Int, pageOffset: Double) -> CGPoint {
-        iconCenter(localIndex: Double(localIndex), page: page, pageOffset: pageOffset)
+        iconCenter(integerLocalIndex: max(0, localIndex), page: page, pageOffset: pageOffset)
     }
 
     /// Icon center for a fractional local index. Interpolating the cell center
@@ -264,7 +325,7 @@ struct GridMetrics {
     /// columns and rows.
     func iconCenter(localIndex: Double, page: Int, pageOffset: Double) -> CGPoint {
         let lowerIndex = max(0, Int(floor(localIndex)))
-        let upperIndex = min(Self.pageCapacity - 1, Int(ceil(localIndex)))
+        let upperIndex = min(layoutCapacity - 1, Int(ceil(localIndex)))
         let fraction = CGFloat(localIndex - floor(localIndex))
         let lower = iconCenter(integerLocalIndex: lowerIndex, page: page, pageOffset: pageOffset)
         let upper = iconCenter(integerLocalIndex: upperIndex, page: page, pageOffset: pageOffset)
@@ -281,13 +342,14 @@ struct GridMetrics {
         let upperIndex = max(lowerIndex, Int(ceil(globalIndex)))
         let fraction = CGFloat(globalIndex - floor(globalIndex))
         let lower = iconCenter(
-            localIndex: lowerIndex % Self.pageCapacity,
-            page: lowerIndex / Self.pageCapacity,
+            localIndex: lowerIndex % layoutCapacity,
+            page: lowerIndex / layoutCapacity,
             pageOffset: pageOffset
         )
+        guard fraction != 0 else { return lower }
         let upper = iconCenter(
-            localIndex: upperIndex % Self.pageCapacity,
-            page: upperIndex / Self.pageCapacity,
+            localIndex: upperIndex % layoutCapacity,
+            page: upperIndex / layoutCapacity,
             pageOffset: pageOffset
         )
         return CGPoint(
@@ -297,8 +359,11 @@ struct GridMetrics {
     }
 
     private func iconCenter(integerLocalIndex: Int, page: Int, pageOffset: Double) -> CGPoint {
-        let column = integerLocalIndex % Self.columns
-        let row = integerLocalIndex / Self.columns
+        if let verticalGrid {
+            return verticalGrid.iconCenter(localIndex: integerLocalIndex, page: page, pageOffset: pageOffset)
+        }
+        let column = integerLocalIndex % layoutColumns
+        let row = integerLocalIndex / layoutColumns
         let pageShift = CGFloat(Double(page) - pageOffset) * size.width
         return CGPoint(
             x: gridLeft + cellWidth * (CGFloat(column) + 0.5) + pageShift,
@@ -325,7 +390,7 @@ struct GridMetrics {
         let dy = cell.localY - cellHeight * (CGFloat(cell.row) + 0.5)
         let hitRadius = iconSize * hitRadiusScale
         guard (dx * dx + dy * dy) <= hitRadius * hitRadius else { return nil }
-        return (cell.page, cell.row * Self.columns + cell.column)
+        return (cell.page, cell.row * layoutColumns + cell.column)
     }
 
     /// Hit-test that returns the grid slot for the containing cell (including gaps and padding),
@@ -335,13 +400,16 @@ struct GridMetrics {
         pageOffset: Double
     ) -> (page: Int, localIndex: Int)? {
         guard let cell = gridCell(topPoint: topPoint, pageOffset: pageOffset) else { return nil }
-        return (cell.page, cell.row * Self.columns + cell.column)
+        return (cell.page, cell.row * layoutColumns + cell.column)
     }
 
     private func gridCell(
         topPoint: CGPoint,
         pageOffset: Double
     ) -> (page: Int, column: Int, row: Int, localX: CGFloat, localY: CGFloat)? {
+        if let verticalGrid {
+            return verticalGrid.cell(at: topPoint, offset: pageOffset)
+        }
         let relative = (topPoint.x - gridLeft) / max(size.width, 1) + pageOffset
         let page = Int(floor(relative + 1e-6))
         guard page >= 0 else { return nil }
@@ -351,7 +419,7 @@ struct GridMetrics {
         let localY = topPoint.y - gridTop
         let column = Int(floor(localX / cellWidth))
         let row = Int(floor(localY / cellHeight))
-        guard row >= 0, row < Self.rows, column >= 0, column < Self.columns else { return nil }
+        guard row >= 0, row < layoutRows, column >= 0, column < layoutColumns else { return nil }
         return (page, column, row, localX, localY)
     }
 }

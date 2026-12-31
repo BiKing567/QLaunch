@@ -12,7 +12,16 @@ extension LaunchpadMetalView {
         let offset = explicitPageOffset ?? (displayedItems.isEmpty ? store.pageOffset : currentPageOffset)
         let page = max(0, Int(offset.rounded()))
         let pageItems: [LaunchpadItem]
-        if store.isCustomPagingActive && store.openedFolderID == nil {
+        if store.usesVerticalGrid {
+            let first = max(0, Int(floor(offset)))
+            let last = max(first, Int(ceil(offset)))
+            if store.isCustomPagingActive {
+                pageItems = (first...last).flatMap { store.items(onPage: $0) }
+            } else {
+                let start = min(items.count, first * capacity)
+                pageItems = Array(items[start..<min(items.count, (last + 1) * capacity)])
+            }
+        } else if store.isCustomPagingActive && store.openedFolderID == nil {
             pageItems = store.items(onPage: page)
         } else {
             let start = min(items.count, page * capacity)
@@ -72,6 +81,9 @@ extension LaunchpadMetalView {
     /// Bake the visible first page icons and folder previews at user-initiated
     /// priority so presentation never starts with missing homepage visuals.
     func prepareFirstPageIcons() async {
+        if store.isHalfScreenMode {
+            iconTextures.configure(for: GridLayoutPreset.current)
+        }
         if displayedItems.isEmpty, !store.activeDisplayItems.isEmpty {
             displayedItems = store.activeDisplayItems
             displayedFolderID = store.isSearching ? nil : store.openedFolderID
@@ -129,30 +141,40 @@ extension LaunchpadMetalView {
         guard !catalog.isEmpty else { return }
         let quality = IconRenderQuality.current
         let preset = GridLayoutPreset.current
-
-        let signature = IconPrewarmSignature(
-            catalog: AppResourceSignature(apps: catalog),
-            folders: store.folders,
-            display: AppListSignature(apps: catalog),
-            page: -1,
-            quality: quality.rawValue,
-            layout: preset.rawValue,
-            pixelSize: preset.iconPixelSize(for: quality),
-            customIconGlobalRevision: CustomIconStore.shared.globalRevision
-        )
+        let folders = store.folders
+        let pixelSize = preset.iconPixelSize(for: quality)
+        let customIconGlobalRevision = CustomIconStore.shared.globalRevision
         // Unrestricted baking — always clear the allow-list first so a previous
         // low-memory session cannot block resident uploads.
         iconTextures.setAllowedAppIDs(nil)
 
         // Skip only while the same full-catalog job is already running or done.
-        if signature == resourcePrewarmSignature {
+        if let signature = resourcePrewarmSignature,
+           signature.catalog.matches(catalog),
+           signature.folders == folders,
+           signature.display.matches(catalog),
+           signature.page == -1,
+           signature.quality == quality.rawValue,
+           signature.layout == preset.rawValue,
+           signature.pixelSize == pixelSize,
+           signature.customIconGlobalRevision == customIconGlobalRevision {
             return
         }
 
+        let signature = IconPrewarmSignature(
+            catalog: AppResourceSignature(apps: catalog),
+            folders: folders,
+            display: AppListSignature(apps: catalog),
+            page: -1,
+            quality: quality.rawValue,
+            layout: preset.rawValue,
+            pixelSize: pixelSize,
+            customIconGlobalRevision: customIconGlobalRevision
+        )
         resourcePrewarmSignature = signature
         resourcePrewarmTask?.cancel()
         lastCatalogSignature = signature.catalog
-        lastResourceFolders = store.folders
+        lastResourceFolders = folders
         lastTextureWindowPage = -1
 
         if displayedItems.isEmpty {
@@ -167,7 +189,7 @@ extension LaunchpadMetalView {
         let firstPageFolderApps = self.firstPageFolderPreviewApps()
         let firstPageAppIDs = Set(firstPageApps.map(\.id))
         let remainingApps = catalog.filter { !firstPageAppIDs.contains($0.id) }
-        let allFolderApps = store.folders.flatMap { folder in
+        let allFolderApps = folders.flatMap { folder in
             folder.appIDs.prefix(FolderPreviewLayout.capacity).compactMap { store.app(withID: $0) }
         }
 
@@ -231,7 +253,7 @@ extension LaunchpadMetalView {
             catalog: AppResourceSignature(apps: catalog),
             folders: store.folders,
             display: displaySignature,
-            page: store.isSearching ? -2 : targetPage,
+            page: store.isSearching && !store.usesVerticalGrid ? -2 : targetPage,
             quality: quality.rawValue,
             layout: preset.rawValue,
             pixelSize: preset.iconPixelSize(for: quality),
@@ -241,7 +263,7 @@ extension LaunchpadMetalView {
         // Search: keep the whole result set (capped). Root/folder: page ± 1.
         let searchCap = max(store.pageCapacity * 6, 48)
         let window: IconCacheWindow
-        if store.isSearching {
+        if store.isSearching && !store.usesVerticalGrid {
             window = iconCacheWindow(covering: items, maxCount: searchCap)
         } else {
             window = iconCacheWindow(around: targetPage, items: items, radius: 1)
@@ -278,7 +300,7 @@ extension LaunchpadMetalView {
         let pageStart = min(items.count, targetPage * capacity)
         let pageEnd = min(items.count, pageStart + capacity)
         let pageItems: [LaunchpadItem]
-        if store.isSearching {
+        if store.isSearching && !store.usesVerticalGrid {
             // Prioritize the first screen of search hits, then the rest of the cap.
             pageItems = Array(items.prefix(capacity))
         } else {
@@ -491,11 +513,12 @@ extension LaunchpadMetalView {
 
     func attachFirstFrameCompletion(to commandBuffer: MTLCommandBuffer) {
         guard !firstFrameWaiters.isEmpty, !isFirstFrameCompletionScheduled else { return }
+        let generation = firstFrameGeneration
         isFirstFrameCompletionScheduled = true
         commandBuffer.addCompletedHandler { [weak self] buffer in
             let succeeded = buffer.status == .completed
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, generation == self.firstFrameGeneration else { return }
                 self.isFirstFrameCompletionScheduled = false
                 if succeeded {
                     self.isPrimingPresentationFrame = false

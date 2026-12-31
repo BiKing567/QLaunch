@@ -164,6 +164,7 @@ final class IconTextureStore: @unchecked Sendable {
     private var isHiddenForPurgeability = false
     private var chunksMarkedVolatile = false
     private var purgeGeneration: UInt64 = 0
+    private var contentRevisionCounter: UInt64 = 0
 
     init(device: MTLDevice, customIconStore: CustomIconStore = .shared) {
         self.device = device
@@ -234,6 +235,10 @@ final class IconTextureStore: @unchecked Sendable {
     }
 
     private func applyPixelSizeAndClearLocked(_ requestedPixelSize: Int, quality: IconRenderQuality) {
+        let contentChanged = pixelSize != requestedPixelSize
+            || cachedQualityRaw != quality.rawValue
+            || !cache.isEmpty
+            || !fallbackByAppID.isEmpty
         pixelSize = requestedPixelSize
         cachedQualityRaw = quality.rawValue
         cache.removeAll(keepingCapacity: true)
@@ -241,6 +246,9 @@ final class IconTextureStore: @unchecked Sendable {
         chunksMarkedVolatile = false
         fallbackByAppID.removeAll(keepingCapacity: true)
         inflightBakes.removeAll(keepingCapacity: true)
+        if contentChanged {
+            contentRevisionCounter &+= 1
+        }
         cacheLock.broadcast()
     }
 
@@ -300,6 +308,9 @@ final class IconTextureStore: @unchecked Sendable {
         }
         slicePool.removeChunks(withIDs: purgedChunkIDs)
         rebuildFallbackIndexLocked()
+        if !removedKeys.isEmpty {
+            contentRevisionCounter &+= 1
+        }
         return true
     }
 
@@ -311,6 +322,7 @@ final class IconTextureStore: @unchecked Sendable {
             return
         }
         inflightBakes.removeAll(keepingCapacity: true)
+        contentRevisionCounter &+= 1
         cacheLock.broadcast()
         cacheLock.unlock()
     }
@@ -328,6 +340,7 @@ final class IconTextureStore: @unchecked Sendable {
     func commitAppearanceChange(_ appearance: NSAppearance) {
         let name = appearance.name.rawValue
         cacheLock.lock()
+        let previousAppearanceName = appearanceState.currentAppearanceName
         appearanceState.commit(appearance)
 
         var readyAppIDs = Set<String>()
@@ -342,17 +355,24 @@ final class IconTextureStore: @unchecked Sendable {
         }
         rebuildFallbackIndexLocked()
         inflightBakes = inflightBakes.filter { $0.appearanceName == name }
+        if previousAppearanceName != name || !staleKeys.isEmpty {
+            contentRevisionCounter &+= 1
+        }
         cacheLock.broadcast()
         cacheLock.unlock()
     }
 
     func clear() {
         cacheLock.lock()
+        let contentChanged = !cache.isEmpty || !fallbackByAppID.isEmpty
         cache.removeAll(keepingCapacity: true)
         slicePool.removeAll()
         fallbackByAppID.removeAll(keepingCapacity: true)
         inflightBakes.removeAll(keepingCapacity: true)
         allowedAppIDs = nil
+        if contentChanged {
+            contentRevisionCounter &+= 1
+        }
         cacheLock.broadcast()
         cacheLock.unlock()
     }
@@ -372,6 +392,7 @@ final class IconTextureStore: @unchecked Sendable {
         }
         if !staleKeys.isEmpty {
             rebuildFallbackIndexLocked()
+            contentRevisionCounter &+= 1
         }
     }
 
@@ -404,6 +425,9 @@ final class IconTextureStore: @unchecked Sendable {
         }
         // Drop stale in-flight work for apps that left the window.
         inflightBakes = inflightBakes.filter { appIDs.contains($0.appID) }
+        if !staleKeys.isEmpty {
+            contentRevisionCounter &+= 1
+        }
         cacheLock.broadcast()
         cacheLock.unlock()
     }
@@ -412,6 +436,15 @@ final class IconTextureStore: @unchecked Sendable {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         return cache.count
+    }
+
+    var contentRevision: UInt64 {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if chunksMarkedVolatile {
+            _ = restoreNonVolatileChunksLocked()
+        }
+        return contentRevisionCounter
     }
 
     /// Cache-only lookup for the Metal draw loop. Resource prewarming owns all
@@ -870,6 +903,7 @@ final class IconTextureStore: @unchecked Sendable {
         }
         cache[key] = entry
         fallbackByAppID[app.id] = (key, entry)
+        contentRevisionCounter &+= 1
         return entry
     }
 
@@ -904,6 +938,7 @@ final class IconTextureStore: @unchecked Sendable {
                 fallbackByAppID[appID] = (key, entry)
                 if key.appearanceName == appearanceState.currentAppearanceName { break }
             }
+            contentRevisionCounter &+= 1
             cacheLock.broadcast()
         }
         cacheLock.unlock()

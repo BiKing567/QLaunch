@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreImage
 import QLaunchpadCore
 import SwiftUI
 
@@ -17,6 +18,9 @@ extension Notification.Name {
     static let qlaunchpadIconTexturesUpdated = Notification.Name("QLaunchpadIconTexturesUpdated")
     static let qlaunchpadShowSystemDockChanged = Notification.Name("QLaunchpadShowSystemDockChanged")
     static let qlaunchpadSettingsChanged = Notification.Name("QLaunchpadSettingsChanged")
+    static let qlaunchpadPanelModeWillChange = Notification.Name("QLaunchpadPanelModeWillChange")
+    static let qlaunchpadPanelModeChanged = Notification.Name("QLaunchpadPanelModeChanged")
+    static let qlaunchpadHalfScreenGeometryChanged = Notification.Name("QLaunchpadHalfScreenGeometryChanged")
 }
 
 extension LaunchpadSearchFieldSize {
@@ -34,13 +38,772 @@ private final class PassthroughFlippedView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// Non-interactive chrome layer used for the half-screen panel's thin border.
+private final class GlassAppearanceProbe: NSView {
+    var onChange: (() -> Void)?
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onChange?()
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Shared screen-space geometry for the Metal grid and native folder plates.
+enum ScrollEdgeBlur {
+    static let maximumRadius: CGFloat = 8.5
+    static func startY(header: CGFloat) -> CGFloat { header * 0.28 }
+    static func endY(header: CGFloat) -> CGFloat { header + 32 }
+
+    /// Flipped document point coordinates, shared by its ordinary bitmap and
+    /// native folder plates. The common scroll transform supplies the travel.
+    static func documentMaskBounds(header: CGFloat, travel: CGFloat) -> (start: CGFloat, end: CGFloat) {
+        (travel + startY(header: header), travel + endY(header: header))
+    }
+
+    /// Gradient endpoints in flipped document points. White (full radius) sits
+    /// at the viewport top; black (no blur) sits at the bottom of the band.
+    static func maskGradient(header: CGFloat, travel: CGFloat) -> (white: CGPoint, black: CGPoint) {
+        let range = documentMaskBounds(header: header, travel: travel)
+        return (CGPoint(x: 0, y: range.start), CGPoint(x: 0, y: range.end))
+    }
+
+    static func intensity(offset: Double, gridHeight: CGFloat) -> CGFloat {
+        min(1, max(0, CGFloat(offset) * gridHeight / 24))
+    }
+
+    static func rootTransitionWeight(progress: CGFloat) -> CGFloat {
+        let local = min(1, max(0, progress / 0.22))
+        return 1 - local * local * (3 - 2 * local)
+    }
+
+    static func radius(at y: CGFloat, header: CGFloat, intensity: CGFloat) -> CGFloat {
+        guard header > 0, intensity > 0 else { return 0 }
+        let start = startY(header: header)
+        let end = endY(header: header)
+        let progress = 1 - max(0, min(1, (y - start) / (end - start)))
+        return maximumRadius * progress * progress * (3 - 2 * progress) * intensity
+    }
+}
+
+/// Pixel-aligned split between the unfiltered clear bitmap below the blur band
+/// and the clipped top strip that carries sampling margin for the variable blur.
+struct SharedRootBlurLayout: Equatable {
+    let clearTop: CGFloat
+    let stripSourceTop: CGFloat
+    let stripSourceBottom: CGFloat
+    let stripClipBottom: CGFloat
+    let maskWhiteY: CGFloat
+    let maskBlackY: CGFloat
+}
+
+extension ScrollEdgeBlur {
+    static func sharedRootLayout(
+        header: CGFloat,
+        travel: CGFloat,
+        imageHeight: CGFloat,
+        scale: CGFloat,
+        intensity: CGFloat
+    ) -> SharedRootBlurLayout? {
+        guard intensity > 0, imageHeight > 0, scale > 0 else { return nil }
+        let pixel = 1 / scale
+        let gradient = maskGradient(header: header, travel: travel)
+        let clipBottom = min(imageHeight, ceil(gradient.black.y / pixel) * pixel)
+        let marginPixels = ceil(maximumRadius * intensity * 3 * scale) + 2
+        let margin = CGFloat(marginPixels) / scale
+        let sourceTop = max(0, floor((travel - margin) / pixel) * pixel)
+        let sourceBottom = min(imageHeight, ceil((clipBottom + margin) / pixel) * pixel)
+        guard clipBottom > sourceTop, sourceBottom > sourceTop else { return nil }
+        return SharedRootBlurLayout(
+            clearTop: clipBottom,
+            stripSourceTop: sourceTop,
+            stripSourceBottom: sourceBottom,
+            stripClipBottom: clipBottom,
+            maskWhiteY: gradient.white.y - sourceTop,
+            maskBlackY: gradient.black.y - sourceTop
+        )
+    }
+}
+
+/// Keeps the original bitmap pixel-exact below the progressive blur band.
+/// Only the clipped top strip is filtered; the clear region is a separate,
+/// unfiltered layer so Core Animation never resamples the whole document.
+@MainActor
+final class SharedRootBitmapView: NSView {
+    private let image: CGImage
+    private let scale: CGFloat
+    let imageSize: CGSize
+    private let clearClip = PassthroughFlippedView()
+    private let clearImage = PassthroughFlippedView()
+    private let stripClip = PassthroughFlippedView()
+    private let stripImage = PassthroughFlippedView()
+    private(set) var layout: SharedRootBlurLayout?
+    private struct UpdateInputs: Equatable {
+        let header: CGFloat
+        let travel: CGFloat
+        let intensity: CGFloat
+    }
+    private struct FilterInputs: Equatable {
+        let width: CGFloat
+        let height: CGFloat
+        let maskBlackY: CGFloat
+        let maskWhiteY: CGFloat
+        let radius: CGFloat
+    }
+    private var lastUpdateInputs: UpdateInputs?
+    private var activeFilterInputs: FilterInputs?
+
+    var clearClipView: NSView { clearClip }
+    var clearImageView: NSView { clearImage }
+    var stripClipView: NSView { stripClip }
+    var stripImageView: NSView { stripImage }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(image: CGImage, scale: CGFloat) {
+        self.image = image
+        self.scale = scale
+        self.imageSize = CGSize(
+            width: CGFloat(image.width) / scale,
+            height: CGFloat(image.height) / scale
+        )
+        super.init(frame: CGRect(origin: .zero, size: imageSize))
+        wantsLayer = true
+        clearClip.wantsLayer = true
+        clearClip.layer?.masksToBounds = true
+        clearImage.wantsLayer = true
+        clearImage.layer?.contents = image
+        clearImage.layer?.contentsGravity = .resize
+        clearImage.layer?.contentsScale = scale
+        clearClip.addSubview(clearImage)
+        stripClip.wantsLayer = true
+        stripClip.layer?.masksToBounds = true
+        stripClip.isHidden = true
+        stripImage.wantsLayer = true
+        stripImage.layer?.contents = image
+        stripImage.layer?.contentsGravity = .resize
+        stripImage.layer?.contentsScale = scale
+        stripClip.addSubview(stripImage)
+        addSubview(clearClip)
+        addSubview(stripClip)
+        resetToFullImage()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func resetToFullImage() {
+        layout = nil
+        lastUpdateInputs = nil
+        activeFilterInputs = nil
+        clearClip.isHidden = false
+        clearClip.frame = CGRect(origin: .zero, size: imageSize)
+        clearImage.frame = CGRect(origin: .zero, size: imageSize)
+        clearImage.layer?.filters = nil
+        stripClip.isHidden = true
+        stripImage.layer?.filters = nil
+        stripImage.layer?.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    func update(header: CGFloat, travel: CGFloat, intensity: CGFloat) {
+        let inputs = UpdateInputs(header: header, travel: travel, intensity: intensity)
+        if lastUpdateInputs == inputs, layout != nil { return }
+        guard let layout = ScrollEdgeBlur.sharedRootLayout(
+            header: header,
+            travel: travel,
+            imageHeight: imageSize.height,
+            scale: scale,
+            intensity: intensity
+        ) else {
+            resetToFullImage()
+            return
+        }
+        lastUpdateInputs = inputs
+        self.layout = layout
+        let clearHeight = max(0, imageSize.height - layout.clearTop)
+        clearClip.isHidden = clearHeight <= 0
+        clearClip.frame = CGRect(
+            x: 0,
+            y: layout.clearTop,
+            width: imageSize.width,
+            height: clearHeight
+        )
+        clearImage.frame = CGRect(
+            x: 0,
+            y: -layout.clearTop,
+            width: imageSize.width,
+            height: imageSize.height
+        )
+        let stripClipHeight = max(0, layout.stripClipBottom - layout.stripSourceTop)
+        let stripSourceHeight = max(0, layout.stripSourceBottom - layout.stripSourceTop)
+        stripClip.isHidden = stripClipHeight <= 0 || stripSourceHeight <= 0
+        stripClip.frame = CGRect(
+            x: 0,
+            y: layout.stripSourceTop,
+            width: imageSize.width,
+            height: stripClipHeight
+        )
+        stripImage.frame = CGRect(
+            x: 0,
+            y: 0,
+            width: imageSize.width,
+            height: stripSourceHeight
+        )
+        stripImage.layer?.contentsRect = CGRect(
+            x: 0,
+            y: layout.stripSourceTop / imageSize.height,
+            width: 1,
+            height: stripSourceHeight / imageSize.height
+        )
+        let filterInputs = FilterInputs(
+            width: imageSize.width,
+            height: stripSourceHeight,
+            maskBlackY: layout.maskBlackY,
+            maskWhiteY: layout.maskWhiteY,
+            radius: ScrollEdgeBlur.maximumRadius * intensity
+        )
+        // During continuous scrolling the strip moves with the document while
+        // the local gradient endpoints and radius stay constant. Reassigning a
+        // new CIFilter to the layer on every scroll tick forces Core Animation to
+        // rebuild the filter graph; only replace it when its actual inputs move.
+        if activeFilterInputs != filterInputs || stripImage.layer?.filters == nil {
+            let extent = CGRect(x: 0, y: 0, width: imageSize.width, height: stripSourceHeight)
+            if let mask = CIFilter(name: "CISmoothLinearGradient", parameters: [
+                "inputPoint0": CIVector(x: 0, y: layout.maskBlackY),
+                "inputPoint1": CIVector(x: 0, y: layout.maskWhiteY),
+                "inputColor0": CIColor.black,
+                "inputColor1": CIColor.white
+            ])?.outputImage?.cropped(to: extent),
+               let filter = CIFilter(name: "CIMaskedVariableBlur", parameters: [
+                "inputMask": mask,
+                "inputRadius": ScrollEdgeBlur.maximumRadius * intensity
+               ]) {
+                stripImage.layer?.filters = [filter]
+                activeFilterInputs = filterInputs
+            } else {
+                stripImage.layer?.filters = nil
+                activeFilterInputs = nil
+            }
+        }
+    }
+
+    func clearBlur() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        resetToFullImage()
+        CATransaction.commit()
+    }
+}
+
+/// Geometry captured when a shared root document is built. The document keeps
+/// this grid height even if the live panel bounds change while a resize is
+/// settling, so scrolling never translates bitmap and native plates by two
+/// different scales.
+struct SharedRootDocumentLayout: Equatable {
+    let viewportSize: CGSize
+    let documentSize: CGSize
+    let gridHeight: CGFloat
+    let scale: CGFloat
+
+    func documentOriginY(for offset: Double) -> CGFloat {
+        guard scale > 0, gridHeight > 0 else { return 0 }
+        return (-CGFloat(offset) * gridHeight * scale).rounded() / scale
+    }
+
+    func travel(for offset: Double) -> CGFloat {
+        -documentOriginY(for: offset)
+    }
+
+    var isUsable: Bool {
+        viewportSize.width > 0 && viewportSize.height > 0
+            && documentSize.width >= viewportSize.width - 0.001
+            && documentSize.height >= viewportSize.height - 0.001
+            && gridHeight > 0 && scale > 0
+    }
+}
+
+struct NativeScrollMetrics: Equatable {
+    let travel: CGFloat
+    let position: CGFloat
+
+    init(viewport: CGSize, gridHeight: CGFloat, limit: Double, offset: Double) {
+        let height = viewport.height > 0 ? max(0, gridHeight) : 0
+        travel = height * CGFloat(max(0, limit))
+        position = min(travel, height * CGFloat(max(0, offset)))
+    }
+}
+
+@available(macOS 26.0, *)
+private struct GridViewport: NSViewRepresentable {
+    let surface: NSView
+
+    func makeNSView(context: Context) -> NSView {
+        let host = NSView()
+        host.addSubview(surface)
+        surface.autoresizingMask = [.width, .height]
+        surface.frame = host.bounds
+        return host
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+@available(macOS 26.0, *)
+private struct NativeGridScrollView<Bar: View>: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var pageTarget: AppStore.PageTarget
+    let surface: NSView
+    let size: CGSize
+    @ViewBuilder var bar: () -> Bar
+    @State private var position = ScrollPosition(edge: .top)
+    @Namespace private var viewport
+
+    var body: some View {
+        let grid = HalfScreenGridMetrics(size: size, configuration: store.halfScreenGridConfiguration)
+        let space = viewport
+        let active = store.usesVerticalGrid
+        let metrics = NativeScrollMetrics(viewport: size, gridHeight: grid.gridHeight,
+                                          limit: active ? store.verticalLimit : 0,
+                                          offset: pageTarget.value)
+        ScrollView(.vertical) {
+            // Metal draws the visible rows at the model offset. Keep its drawable
+            // viewport-sized so the native scroll view does not translate them twice.
+            GridViewport(surface: surface)
+                .frame(width: size.width, height: size.height)
+                .visualEffect { effect, proxy in
+                    effect.offset(y: -proxy.frame(in: .named(space)).minY)
+                }
+                .frame(height: max(0, size.height + metrics.travel), alignment: .top)
+        }
+        .coordinateSpace(name: viewport)
+        .scrollIndicators(.hidden)
+        .scrollPosition($position)
+        .scrollEdgeEffectHidden(true, for: .top)
+        .scrollEdgeEffectHidden(true, for: .bottom)
+        .overlay(alignment: .top) {
+            // Keep the search chrome mounted so its opacity can follow the
+            // folder transition instead of popping in/out with the folder ID.
+            bar().padding(.bottom, 12).frame(maxWidth: .infinity)
+        }
+        .onChange(of: metrics, initial: true) { _, value in
+            position.scrollTo(y: value.position)
+        }
+    }
+}
+
+private final class HalfScreenBorderView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Cursor mapping for the eight half-screen resize directions.
+enum HalfScreenResizeCursor {
+    static func framePosition(for edges: HalfScreenResizeEdges) -> NSCursor.FrameResizePosition? {
+        switch (edges.horizontalSign, edges.verticalSign) {
+        case (0, 1): return .top
+        case (0, -1): return .bottom
+        case (-1, 0): return .left
+        case (1, 0): return .right
+        case (-1, 1): return .topLeft
+        case (1, 1): return .topRight
+        case (-1, -1): return .bottomLeft
+        case (1, -1): return .bottomRight
+        default: return nil
+        }
+    }
+
+    static func cursor(for edges: HalfScreenResizeEdges) -> NSCursor {
+        guard let position = framePosition(for: edges) else { return .arrow }
+        return NSCursor.frameResize(position: position, directions: .all)
+    }
+}
+
+@MainActor
+protocol HalfScreenResizeLifecycleObserving: AnyObject {
+    func halfScreenResizeDidBegin()
+    func halfScreenResizeDidEnd()
+}
+
+/// Transparent host for the launchpad panel. In half-screen mode the window is
+/// expanded around the visible panel so the whole container can scale without
+/// clipping; the panel border resizes proportionally around the screen center,
+/// while clicks in the transparent margin outside the resize slop dismiss.
+@MainActor
+final class LaunchpadHostView: NSView {
+    let containerView: NSView
+    var panelSize: CGSize? {
+        didSet {
+            guard panelSize != oldValue else { return }
+            needsLayout = true
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+    /// Optional override for the container center in host coordinates.
+    /// WindowServer may quantize a fractional borderless window frame; keeping
+    /// the container centered on the intended screen center avoids the ~0.5pt
+    /// shift caused by frame rounding.
+    var panelCenterInHost: CGPoint? {
+        didSet {
+            guard panelCenterInHost != oldValue else { return }
+            needsLayout = true
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+    var onTransparentClick: (() -> Void)?
+    var onHalfScreenResize: ((CGSize, CGRect) -> Void)?
+    var visibleFrameProvider: (() -> CGRect?)?
+    var allowsHalfScreenResize: (() -> Bool)?
+
+    private var resizeSession: HalfScreenResizeSession?
+    private var lastResizeSize: CGSize?
+    private var hoverResizeEdges: HalfScreenResizeEdges?
+    private var resizeTrackingArea: NSTrackingArea?
+    private var isHandlingCursorUpdate = false
+    private var isUpdatingHoverResize = false
+
+    var isResizingHalfScreen: Bool { resizeSession != nil }
+    var isShowingResizeCursor: Bool {
+        resizeSession != nil || hoverResizeEdges != nil
+    }
+
+    init(containerView: NSView) {
+        self.containerView = containerView
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        addSubview(containerView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isOpaque: Bool { false }
+
+    private var canResize: Bool {
+        guard panelSize != nil else { return false }
+        return allowsHalfScreenResize?() ?? true
+    }
+
+    private var panelFrameInHost: CGRect {
+        if let panelSize, panelSize.width > 0, panelSize.height > 0 {
+            if let panelCenterInHost {
+                return CGRect(
+                    x: panelCenterInHost.x - panelSize.width / 2,
+                    y: panelCenterInHost.y - panelSize.height / 2,
+                    width: panelSize.width,
+                    height: panelSize.height
+                )
+            }
+            return HalfScreenPanelMetrics.containerFrame(in: bounds, panelSize: panelSize)
+        }
+        return containerView.frame
+    }
+
+    override func layout() {
+        super.layout()
+        if let panelSize, panelSize.width > 0, panelSize.height > 0 {
+            containerView.frame = panelFrameInHost
+        } else {
+            containerView.frame = bounds
+        }
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let resizeTrackingArea {
+            removeTrackingArea(resizeTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [
+                .mouseMoved, .mouseEnteredAndExited, .cursorUpdate,
+                .activeInKeyWindow, .inVisibleRect
+            ],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        resizeTrackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard canResize else { return }
+        let frame = panelFrameInHost
+        guard frame.width > 0, frame.height > 0 else { return }
+        let edge = HalfScreenPanelMetrics.resizeEdgeThickness
+        let corner = min(
+            HalfScreenPanelMetrics.resizeCornerLength,
+            min(frame.width / 2, frame.height / 2)
+        )
+        let slop = HalfScreenPanelMetrics.resizeOuterSlop
+
+        let topLeft = CGRect(
+            x: frame.minX - slop,
+            y: frame.maxY - corner,
+            width: corner + slop,
+            height: corner + slop
+        )
+        let topRight = CGRect(
+            x: frame.maxX - corner,
+            y: frame.maxY - corner,
+            width: corner + slop,
+            height: corner + slop
+        )
+        let bottomLeft = CGRect(
+            x: frame.minX - slop,
+            y: frame.minY - slop,
+            width: corner + slop,
+            height: corner + slop
+        )
+        let bottomRight = CGRect(
+            x: frame.maxX - corner,
+            y: frame.minY - slop,
+            width: corner + slop,
+            height: corner + slop
+        )
+        let top = CGRect(
+            x: frame.minX + corner,
+            y: frame.maxY - edge,
+            width: max(0, frame.width - corner * 2),
+            height: edge + slop
+        )
+        let bottom = CGRect(
+            x: frame.minX + corner,
+            y: frame.minY - slop,
+            width: max(0, frame.width - corner * 2),
+            height: edge + slop
+        )
+        let left = CGRect(
+            x: frame.minX - slop,
+            y: frame.minY + corner,
+            width: edge + slop,
+            height: max(0, frame.height - corner * 2)
+        )
+        let right = CGRect(
+            x: frame.maxX - edge,
+            y: frame.minY + corner,
+            width: edge + slop,
+            height: max(0, frame.height - corner * 2)
+        )
+        addCursorRect(topLeft, cursor: HalfScreenResizeCursor.cursor(for: .topLeft))
+        addCursorRect(topRight, cursor: HalfScreenResizeCursor.cursor(for: .topRight))
+        addCursorRect(bottomLeft, cursor: HalfScreenResizeCursor.cursor(for: .bottomLeft))
+        addCursorRect(bottomRight, cursor: HalfScreenResizeCursor.cursor(for: .bottomRight))
+        addCursorRect(top, cursor: HalfScreenResizeCursor.cursor(for: .top))
+        addCursorRect(bottom, cursor: HalfScreenResizeCursor.cursor(for: .bottom))
+        addCursorRect(left, cursor: HalfScreenResizeCursor.cursor(for: .left))
+        addCursorRect(right, cursor: HalfScreenResizeCursor.cursor(for: .right))
+    }
+
+    func resizeEdges(atLocalPoint point: NSPoint) -> HalfScreenResizeEdges? {
+        guard canResize else { return nil }
+        return HalfScreenPanelMetrics.resizeEdges(at: point, in: panelFrameInHost)
+    }
+
+    private func localPoint(for event: NSEvent) -> NSPoint {
+        convert(event.locationInWindow, from: nil)
+    }
+
+    private func globalPointer(for event: NSEvent) -> CGPoint? {
+        guard let window else { return nil }
+        return window.convertPoint(toScreen: event.locationInWindow)
+    }
+
+    private func localPoint(forScreen point: CGPoint) -> NSPoint? {
+        guard let window else { return nil }
+        return convert(window.convertPoint(fromScreen: point), from: nil)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        if panelSize != nil {
+            if canResize, resizeEdges(atLocalPoint: local) != nil {
+                return self
+            }
+            if !panelFrameInHost.contains(local) {
+                return self
+            }
+        }
+        return super.hitTest(point)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        let local = localPoint(for: event)
+        if let edges = resizeEdges(atLocalPoint: local) {
+            beginResize(edges: edges, event: event)
+            return
+        }
+        guard panelSize != nil else {
+            super.mouseDown(with: event)
+            return
+        }
+        guard panelFrameInHost.contains(local) else {
+            onTransparentClick?()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard resizeSession != nil else {
+            super.mouseDragged(with: event)
+            return
+        }
+        if let pointer = globalPointer(for: event) {
+            applyResize(at: pointer)
+        }
+        updateActiveResizeCursor()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard resizeSession != nil else {
+            super.mouseUp(with: event)
+            return
+        }
+        let pointer = globalPointer(for: event)
+        if let pointer {
+            applyResize(at: pointer, force: true)
+        }
+        resizeSession = nil
+        lastResizeSize = nil
+        notifyResizeDidEnd()
+        if let pointer, let local = localPoint(forScreen: pointer) {
+            updateHoverResize(at: local)
+        } else {
+            updateHoverResize(at: localPoint(for: event))
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard resizeSession == nil else { return }
+        updateHoverResize(at: localPoint(for: event))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard resizeSession == nil else { return }
+        updateHoverResize(at: localPoint(for: event))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard resizeSession == nil else { return }
+        if hoverResizeEdges != nil {
+            hoverResizeEdges = nil
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if resizeSession != nil {
+            updateActiveResizeCursor()
+            return
+        }
+        isHandlingCursorUpdate = true
+        defer { isHandlingCursorUpdate = false }
+        updateHoverResize(at: localPoint(for: event), force: true)
+    }
+
+    func cancelHalfScreenResize() {
+        guard resizeSession != nil || hoverResizeEdges != nil else { return }
+        let wasResizing = resizeSession != nil
+        resizeSession = nil
+        lastResizeSize = nil
+        hoverResizeEdges = nil
+        if wasResizing { notifyResizeDidEnd() }
+        window?.invalidateCursorRects(for: self)
+    }
+
+    private func beginResize(edges: HalfScreenResizeEdges, event: NSEvent) {
+        guard let window,
+              let pointer = globalPointer(for: event),
+              let visibleFrame = visibleFrameProvider?() ?? window.screen?.visibleFrame,
+              let size = panelSize,
+              let session = HalfScreenResizeSession(
+                  edges: edges,
+                  initialSize: size,
+                  initialPointer: pointer,
+                  visibleFrame: visibleFrame
+              ) else { return }
+        resizeSession = session
+        lastResizeSize = size
+        hoverResizeEdges = edges
+        (containerView as? HalfScreenResizeLifecycleObserving)?.halfScreenResizeDidBegin()
+        updateActiveResizeCursor()
+    }
+
+    private func notifyResizeDidEnd() {
+        (containerView as? HalfScreenResizeLifecycleObserving)?.halfScreenResizeDidEnd()
+    }
+
+    private func applyResize(at pointer: CGPoint, force: Bool = false) {
+        guard let session = resizeSession else { return }
+        let size = session.panelSize(for: pointer)
+        if !force, let lastResizeSize,
+           abs(size.width - lastResizeSize.width) < 0.01,
+           abs(size.height - lastResizeSize.height) < 0.01 {
+            return
+        }
+        lastResizeSize = size
+        onHalfScreenResize?(size, session.visibleFrame)
+    }
+
+    private func updateActiveResizeCursor() {
+        guard let session = resizeSession else { return }
+        HalfScreenResizeCursor.cursor(for: session.edges).set()
+    }
+
+    private func updateHoverResize(at local: NSPoint, force: Bool = false) {
+        guard resizeSession == nil else {
+            updateActiveResizeCursor()
+            return
+        }
+        // AppKit may deliver cursorUpdate from inside invalidateCursorRects.
+        // Ignoring nested updates prevents an unbounded cursorUpdate/invalidate
+        // cycle that aborts the process.
+        guard !isUpdatingHoverResize else { return }
+        isUpdatingHoverResize = true
+        defer { isUpdatingHoverResize = false }
+        let edges = resizeEdges(atLocalPoint: local)
+        let previousEdges = hoverResizeEdges
+        guard force || edges != previousEdges else {
+            if edges != nil { updateHoverResizeCursor(edges) }
+            return
+        }
+        hoverResizeEdges = edges
+        if let edges {
+            updateHoverResizeCursor(edges)
+        } else {
+            if panelSize != nil, !panelFrameInHost.contains(local) || previousEdges != nil {
+                NSCursor.arrow.set()
+            }
+            // Synchronous invalidation during cursorUpdate re-enters cursor
+            // tracking; only refresh cursor rects from outside that callback.
+            if !isHandlingCursorUpdate {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+
+    private func updateHoverResizeCursor(_ edges: HalfScreenResizeEdges?) {
+        guard let edges else { return }
+        HalfScreenResizeCursor.cursor(for: edges).set()
+    }
+}
+
 /// Overlay hosting view that only intercepts hits in the search / chrome regions.
 final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     var pageCount = 0
     var currentPage = 0
     var isSearching = false
+    weak var gridInput: NSView?
+    var isHalfScreen = false
     var safeInsets: LaunchpadSafeInsets = .zero
     var folderCardMetrics: FolderCardMetrics?
+    var searchChromeInteractive = true
     var onSelectPageAt: ((NSPoint) -> Void)?
     var shouldAcceptPageIndicatorInteraction: (() -> Bool)?
     private var isScrubbingPages = false
@@ -52,7 +815,8 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     }
 
     private var pageIndicatorEnabled: Bool {
-        LaunchpadPageIndicatorHitArea.isEnabled(pageCount: pageCount, isSearching: isSearching)
+        if isHalfScreen && !isFolderOpen { return false }
+        return LaunchpadPageIndicatorHitArea.isEnabled(pageCount: pageCount, isSearching: isSearching)
     }
 
     private var isFolderOpen: Bool {
@@ -61,7 +825,7 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
-        if !isFolderOpen {
+        if !isFolderOpen, searchChromeInteractive {
             if searchPadRect.contains(local) {
                 return super.hitTest(point) ?? self
             }
@@ -69,7 +833,7 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
         if pageIndicatorEnabled, pageIndicatorRect.contains(local) {
             return self
         }
-        return nil
+        return gridInput
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
@@ -79,7 +843,7 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     override func mouseDown(with event: NSEvent) {
         isSwallowingBlockedPageGesture = false
         let point = convert(event.locationInWindow, from: nil)
-        if !isFolderOpen {
+        if !isFolderOpen, searchChromeInteractive {
             if searchPadRect.contains(point) {
                 isScrubbingPages = false
                 super.mouseDown(with: event)
@@ -392,19 +1156,198 @@ enum LaunchpadPageIndicatorHitArea {
 }
 
 @MainActor
-final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
+final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScreenResizeLifecycleObserving {
     private let store: AppStore
     private let backgroundView: DesktopBackgroundView
+    private let halfScreenBackdropView: NSView = {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = HalfScreenPanelMetrics.cornerRadius
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = false
+            }
+            glass.wantsLayer = true
+            glass.isHidden = true
+            return glass
+        }
+        let visual = NSVisualEffectView()
+        visual.appearance = NSAppearance(named: .darkAqua)
+        visual.material = .hudWindow
+        visual.blendingMode = .behindWindow
+        visual.state = .active
+        visual.wantsLayer = true
+        visual.isHidden = true
+        return visual
+    }()
+    private let halfScreenBorderView = HalfScreenBorderView()
     private let backdropView: FolderDepthBackdropView
     private let fullScreenDimView = PassthroughFlippedView()
     private let backgroundFolderHostView: FolderGlassHostView
     private let foregroundFolderHostView: FolderGlassHostView
     private let dragFolderHostView: FolderGlassHostView
     private let metalView: LaunchpadMetalView
+    private let gridSurface = NSView()
+    private let depthGroup = FolderDepthGroup(frame: .zero)
+    private var depthEdgeIntensity: CGFloat = 0
     private let overlayView: PassthroughHostingView<LaunchpadOverlayView>
     private let folderTitleView: FolderTitleView
+    private let searchChromeFade = SearchChromeFadeModel()
+    private var searchFadeTimer: Timer?
+    private var searchFadeIdleTicks = 0
+    private var searchFadeStalled = false
     private var pendingBackdropPlates: (folderID: String, plates: [FolderPlateModel])?
     private var cancellables = Set<AnyCancellable>()
+    private var halfScreenScale: CGFloat = 1
+
+    // One translated document contains the native glass plates and the exact
+    // Metal-rasterized icons/labels. The search field and blur never translate.
+    private var sharedRootViewport: PassthroughFlippedView?
+    private var sharedRootDocument: PassthroughFlippedView?
+    private var sharedRootFolders: FolderGlassHostView?
+    private var sharedRootPixels: SharedRootBitmapView?
+    private var sharedRootFolderIDs: [String] = []
+    private var sharedRootVisible = false
+    private var sharedRootLayout: SharedRootDocumentLayout?
+    private struct SharedRootOffsetState: Equatable {
+        let offset: Double
+        let safeTop: CGFloat
+        let layout: SharedRootDocumentLayout
+    }
+    private var lastSharedRootOffsetState: SharedRootOffsetState?
+    private var halfScreenResizeActive = false
+
+    var isHalfScreenResizing: Bool { halfScreenResizeActive }
+
+    func halfScreenResizeDidBegin() {
+        halfScreenResizeActive = true
+    }
+
+    func halfScreenResizeDidEnd() {
+        guard halfScreenResizeActive else { return }
+        halfScreenResizeActive = false
+        metalView.resumeSharedRootDocumentAfterResize()
+    }
+
+    func installSharedRootDocument(_ image: CGImage, plates: [FolderPlateModel], height: CGFloat) {
+        discardSharedRootDocument()
+        let viewport = PassthroughFlippedView(frame: bounds)
+        viewport.wantsLayer = true
+        viewport.layer?.masksToBounds = true
+        let doc = PassthroughFlippedView(frame: CGRect(x: 0, y: 0, width: bounds.width, height: height))
+        doc.wantsLayer = true
+        let scale = window?.backingScaleFactor ?? 2
+        let pixels = SharedRootBitmapView(image: image, scale: scale)
+        let folders = FolderGlassHostView(frame: doc.bounds)
+        folders.usesWholePlateScrollBlur = true
+        folders.usesNativeGlassBlur = false
+        folders.needsLayout = true
+        folders.layoutSubtreeIfNeeded()
+        doc.addSubview(folders)
+        doc.addSubview(pixels)
+        viewport.addSubview(doc)
+        viewport.isHidden = true
+        addSubview(viewport, positioned: .below, relativeTo: overlayView)
+        let seedImages = Dictionary(uniqueKeysWithValues: plates.map {
+            ($0.id, backgroundFolderHostView.previewImages(for: $0.id))
+        })
+        folders.update(plates: plates, removeUnused: true, seedImagesByID: seedImages)
+        sharedRootViewport = viewport
+        sharedRootDocument = doc
+        sharedRootPixels = pixels
+        sharedRootFolders = folders
+        sharedRootFolderIDs = plates.filter { !$0.members.isEmpty && $0.previewVisible }.map(\.id)
+        let gridHeight = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
+            .verticalGrid?.gridHeight ?? 0
+        sharedRootLayout = SharedRootDocumentLayout(
+            viewportSize: bounds.size,
+            documentSize: doc.frame.size,
+            gridHeight: gridHeight,
+            scale: scale
+        )
+
+        updateSharedRootDocumentOffset(store.targetPage)
+    }
+
+    func sharedRootDocumentReady() -> Bool {
+        guard let sharedRootFolders, let viewport = sharedRootViewport,
+              sharedRootPixels != nil,
+              viewport.frame.size == bounds.size else { return false }
+        return sharedRootFolderIDs.allSatisfy { sharedRootFolders.hasReadyPreviews(for: $0) }
+    }
+
+    func setSharedRootDocumentVisible(_ visible: Bool) {
+        if !visible {
+            // Clear even when already hidden so a discarded document can never
+            // leave a stale blur filter behind for the next presentation.
+            sharedRootPixels?.clearBlur()
+            sharedRootFolders?.updateScrollEdgeBlur(header: 0, intensity: 0)
+        }
+        guard sharedRootVisible != visible else { return }
+        guard !visible || (sharedRootViewport != nil && sharedRootViewport?.frame.size == bounds.size) else {
+            return
+        }
+        lastSharedRootOffsetState = nil
+        sharedRootVisible = visible
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if visible {
+            updateSharedRootDocumentOffset(store.targetPage)
+            sharedRootViewport?.layer?.zPosition = 1
+            overlayView.layer?.zPosition = 3
+            halfScreenBorderView.layer?.zPosition = 4
+        } else {
+            overlayView.layer?.zPosition = 0
+            halfScreenBorderView.layer?.zPosition = 0
+        }
+        sharedRootViewport?.isHidden = !visible
+        backgroundFolderHostView.isHidden = visible
+        // The viewport-sized MTKView remains the hit receiver via gridInput.
+        // Only its compositor opacity changes; AppKit's input geometry stays put.
+        metalView.layer?.opacity = visible ? 0 : Float(metalView.alphaValue)
+        CATransaction.commit()
+    }
+
+    func updateSharedRootDocumentOffset(_ offset: Double) {
+        guard sharedRootVisible, let doc = sharedRootDocument else { return }
+        // Always use the grid height captured with this document. Recomputing
+        // from the live bounds while a resize is in flight would translate the
+        // old bitmap/native plates by a different scale than they were built at.
+        guard let layout = sharedRootLayout, layout.isUsable else { return }
+        let state = SharedRootOffsetState(
+            offset: offset,
+            safeTop: store.safeInsets.top,
+            layout: layout
+        )
+        if lastSharedRootOffsetState == state { return }
+        lastSharedRootOffsetState = state
+        let travel = layout.travel(for: offset)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // Snap the common document transform, not the model scroll offset.
+        // Both native plates and cached bitmap move on the same physical pixel.
+        doc.frame.origin.y = layout.documentOriginY(for: offset)
+        let header = LaunchpadFieldHitArea.topInset + store.safeInsets.top + LaunchpadFieldHitArea.fieldSize.height + 12
+        let intensity = ScrollEdgeBlur.intensity(offset: offset, gridHeight: layout.gridHeight)
+        // Only the clipped top strip is filtered. The clear bitmap below the
+        // band stays unfiltered so its original pixels are never resampled.
+        sharedRootPixels?.update(header: header, travel: travel, intensity: intensity)
+        sharedRootFolders?.updateScrollEdgeBlur(header: intensity > 0 ? header : 0,
+                                                intensity: intensity, offsetY: travel)
+        CATransaction.commit()
+    }
+
+    func discardSharedRootDocument() {
+        setSharedRootDocumentVisible(false)
+        lastSharedRootOffsetState = nil
+        sharedRootViewport?.removeFromSuperview()
+        sharedRootViewport = nil
+        sharedRootDocument = nil
+        sharedRootFolders = nil
+        sharedRootPixels = nil
+        sharedRootFolderIDs = []
+        sharedRootLayout = nil
+    }
 
     var metal: LaunchpadMetalView { metalView }
     var background: DesktopBackgroundView { backgroundView }
@@ -424,17 +1367,31 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         fullScreenDimView.alphaValue = 0.0
         fullScreenDimView.isHidden = true
         backgroundFolderHostView = FolderGlassHostView()
-        backgroundFolderHostView.usesNativeGlassBlur = (IconRenderQuality.current == .quality)
+        backgroundFolderHostView.usesNativeGlassBlur = IconRenderQuality.current == .quality && !store.isHalfScreenMode
         foregroundFolderHostView = FolderGlassHostView()
         foregroundFolderHostView.reusableSinglePlateID = "opened-folder"
         foregroundFolderHostView.prewarmPlate(id: "opened-folder")
         dragFolderHostView = FolderGlassHostView()
         metalView = LaunchpadMetalView(store: store)
-        overlayView = PassthroughHostingView(rootView: LaunchpadOverlayView(store: store))
+        overlayView = PassthroughHostingView(
+            rootView: LaunchpadOverlayView(
+                store: store,
+                surface: gridSurface,
+                searchFade: searchChromeFade
+            )
+        )
         folderTitleView = FolderTitleView(store: store)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
+        halfScreenBorderView.wantsLayer = true
+        halfScreenBorderView.isHidden = true
+        addSubview(halfScreenBackdropView)
+        if #available(macOS 26.0, *), let glass = halfScreenBackdropView as? NSGlassEffectView {
+            let probe = GlassAppearanceProbe(frame: glass.bounds)
+            glass.contentView = probe
+            probe.onChange = { [weak self] in self?.syncGlassInk() }
+        }
         addSubview(backgroundView)
         addSubview(backgroundFolderHostView)
         addSubview(backdropView)
@@ -444,10 +1401,13 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         addSubview(dragFolderHostView)
         addSubview(overlayView)
         addSubview(folderTitleView)
+        addSubview(halfScreenBorderView)
+        applyPanelModeStyling()
         metalView.folderCoordinator = self
         backdropView.onReadyChange = { [weak self] isReady in
             guard let self else { return }
             if !isReady {
+                self.depthGroup.clear()
                 self.pendingBackdropPlates = nil
             }
             self.syncFolderBlurMode()
@@ -505,6 +1465,16 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         // Overlay chrome fades with presentation progress.
         overlayView.alphaValue = 0
 
+        store.pageTarget.$value.dropFirst().sink { [weak self] offset in
+            guard let self, self.store.usesVerticalGrid else { return }
+            if self.sharedRootVisible, self.metalView.isSharedRootDocumentActive, !self.store.isSearching {
+                self.metalView.currentPageOffset = offset
+                self.updateSharedRootDocumentOffset(offset)
+            } else {
+                self.metalView.needsDisplay = true
+            }
+        }.store(in: &cancellables)
+
         store.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -512,6 +1482,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
                 self.metalView.needsDisplay = true
                 NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: self)
                 self.syncOverlayAlpha()
+                self.updateSearchChromeFade()
                 self.syncPageIndicatorHitState()
             }
             .store(in: &cancellables)
@@ -523,7 +1494,10 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
             .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                self?.window?.makeFirstResponder(self)
+                guard let self else { return }
+                self.window?.makeFirstResponder(self)
+                self.updateSearchChromeFade()
+                self.resignSearchFocusIfNeeded()
             }
             .store(in: &cancellables)
 
@@ -558,6 +1532,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     }
 
     deinit {
+        searchFadeTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -568,13 +1543,21 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     // MARK: - LaunchpadFolderCoordinating
 
     private func syncFolderBlurMode() {
-        let isNativeGlassBlur = (IconRenderQuality.current == .quality)
-        if backgroundFolderHostView.usesNativeGlassBlur != isNativeGlassBlur {
-            backgroundFolderHostView.usesNativeGlassBlur = isNativeGlassBlur
+        // Half-screen depth is applied after compositing the glass and Metal layers.
+        let quality = IconRenderQuality.current == .quality
+        let half = store.isHalfScreenMode
+        let depthActive = store.openedFolderID != nil || metalView.isFolderTransitionActive
+            || metalView.isPreparingFolderOpen
+        backgroundFolderHostView.usesWholePlateScrollBlur = half
+        backgroundFolderHostView.usesNativeGlassBlur = quality && !half
+        if !quality || !half || !depthActive {
+            depthGroup.clear()
+            backgroundFolderHostView.depthOverscan = 0
         }
     }
 
     private func resetFolderPresentationVisuals(dismissBackdrop: Bool, clearDragPlates: Bool) {
+        depthGroup.clear()
         pendingBackdropPlates = nil
         if dismissBackdrop {
             backdropView.dismiss()
@@ -601,6 +1584,21 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     }
 
     func updateFolderPlates(_ plates: [FolderPlateModel], backdropAlpha: Float) -> Set<String> {
+        updateFolderPlates(plates, backdropAlpha: backdropAlpha, pageOffset: metalView.currentPageOffset)
+    }
+
+    func updateScrolledFolderPlates(_ plates: [FolderPlateModel], backdropAlpha: Float, pageOffset: Double) {
+        _ = updateFolderPlates(plates, backdropAlpha: backdropAlpha, pageOffset: pageOffset)
+    }
+
+    private func updateFolderPlates(_ plates: [FolderPlateModel], backdropAlpha: Float, pageOffset: Double) -> Set<String> {
+        syncFolderBlurMode()
+        if !depthGroup.isFiltering {
+            let header = LaunchpadFieldHitArea.topInset + store.safeInsets.top + LaunchpadFieldHitArea.fieldSize.height + 12
+            let gridHeight = GridMetrics(size: bounds.size, safeInsets: store.safeInsets).verticalGrid?.gridHeight ?? 0
+            let intensity = metalView.nativeRootScrollEdgeBlurIntensity(pageOffset: pageOffset, gridHeight: gridHeight)
+            backgroundFolderHostView.updateScrollEdgeBlur(header: intensity > 0 ? header : 0, intensity: intensity)
+        }
         let fgPlates = plates.filter { $0.id.hasPrefix("opened-folder") }
         let dragPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && $0.isIsolated }
         let bgPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && !$0.isIsolated }
@@ -668,7 +1666,11 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     }
 
     func lookupFolderPreviewImages(for folderID: String) -> [String: CGImage] {
-        backgroundFolderHostView.previewImages(for: folderID)
+        if sharedRootVisible, let sharedRootFolders {
+            let images = sharedRootFolders.previewImages(for: folderID)
+            if !images.isEmpty { return images }
+        }
+        return backgroundFolderHostView.previewImages(for: folderID)
     }
 
     func lookupForegroundFolderPreviewImages(for folderID: String) -> [String: CGImage] {
@@ -695,12 +1697,19 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         let isAlreadyOpen = store.openedFolderID != nil
             && !metalView.isPreparingFolderOpen
             && !metalView.isFolderTransitionActive
+        let overscan = store.isHalfScreenMode
+            ? FolderDepthBackdropView.requiredVerticalOverscan(viewportHeight: bounds.height) : 0
+        backgroundFolderHostView.depthOverscan = overscan
+        let gridHeight = GridMetrics(size: bounds.size, safeInsets: store.safeInsets).verticalGrid?.gridHeight ?? 0
+        depthEdgeIntensity = ScrollEdgeBlur.intensity(offset: pageOffset, gridHeight: gridHeight)
         backdropView.bake(
             device: device,
             commandQueue: metalView.commandQueue,
             boundsSize: bounds.size,
             scale: scale,
-            initialProgress: isAlreadyOpen ? 1.0 : 0.0
+            initialProgress: isAlreadyOpen ? 1.0 : 0.0,
+            verticalOverscan: overscan,
+            depthHandledByParent: store.isHalfScreenMode
         ) { [weak self] commandBuffer, targetTexture in
             guard let self, generation == self.metalView.folderTransitionGeneration else { return }
             let bgPlates = self.metalView.renderBackdropRootGrid(
@@ -711,7 +1720,8 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
                 pageOffset: pageOffset,
                 canvasScale: canvasScale,
                 canvasPan: canvasPan,
-                canvasAdaptive: canvasAdaptive
+                canvasAdaptive: canvasAdaptive,
+                verticalOverscan: overscan
             )
             if self.metalView.isFolderTransitionActive || !self.metalView.isPreparingFolderOpen {
                 if !bgPlates.isEmpty {
@@ -728,8 +1738,17 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     func updateFolderTransitionProgress(_ progress: CGFloat) {
         backdropView.updateProgress(progress)
         syncFolderBlurMode()
+        if store.isHalfScreenMode, IconRenderQuality.current == .quality {
+            let header = LaunchpadFieldHitArea.topInset + store.safeInsets.top + LaunchpadFieldHitArea.fieldSize.height + 12
+            withoutImplicitAnimations {
+                backgroundFolderHostView.updateScrollEdgeBlur(header: header, intensity: depthEdgeIntensity)
+                depthGroup.update(progress: progress, edge: 0, header: header,
+                                  scale: window?.backingScaleFactor ?? 2)
+            }
+        }
         let sink = FolderDepthBackdropView.sinkTransform(progress: progress)
         backgroundFolderHostView.applySinkTransform(sink.transform, progress: progress)
+        updateSearchChromeFade(progress: progress)
     }
 
     func dismissFolderDepthBackdrop() {
@@ -750,6 +1769,9 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
 
     @objc private func presentationNote(_ note: Notification) {
         guard let showing = note.userInfo?["showing"] as? Bool else { return }
+        // Half-screen presentation is driven by AppDelegate (panel fade + center
+        // scale); the overlay alpha is animated alongside it.
+        if store.panelMode.isHalfScreen { return }
         let style = (note.userInfo?["animationStyle"] as? String)
             .flatMap(LaunchpadAnimationStyle.init(rawValue:))
             ?? LaunchpadAnimationStyle.current
@@ -797,6 +1819,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     }
 
     @objc private func cacheClearRequested() {
+        metalView.cancelDeferredFolderPlateUpdates()
         backgroundView.clearCacheAndReload()
         backgroundFolderHostView.removeAllPlates()
         backgroundFolderHostView.clearCache()
@@ -811,6 +1834,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     }
 
     @objc private func gridLayoutChangedNote() {
+        metalView.cancelDeferredFolderPlateUpdates()
         backgroundFolderHostView.removeAllPlates()
         backgroundFolderHostView.clearCache()
         foregroundFolderHostView.removeAllPlates()
@@ -821,16 +1845,26 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         backgroundFolderHostView.resetSinkTransform()
         backdropView.purgeTextures()
         backdropView.dismiss()
-        metalView.needsDisplay = true
         syncPageIndicatorHitState()
-        metalView.releaseHiddenSwapchain()
+        guard store.presentation != .hidden || window?.isVisible == true else {
+            metalView.releaseHiddenSwapchain()
+            return
+        }
+        layoutSubtreeIfNeeded()
+        metalView.restoreSwapchainIfNeeded(for: window?.screen)
+        metalView.iconTextures.configure(for: GridLayoutPreset.current)
+        metalView.syncDisplayedStateToStoreImmediately()
+        if store.presentation == .visible {
+            metalView.resumeResourcePrewarming()
+        }
+        metalView.needsDisplay = true
     }
 
     private func syncOverlayAlpha() {
         // Keep overlay in sync if presentationProgress is driven from Metal.
         if store.presentation == .visible {
             overlayView.alphaValue = 1
-            backgroundView.alphaValue = 1
+            backgroundView.alphaValue = store.panelMode.isHalfScreen ? 0 : 1
         }
     }
 
@@ -838,7 +1872,11 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         overlayView.pageCount = store.pageCount
         overlayView.currentPage = store.currentPage
         overlayView.isSearching = store.isSearching
+        overlayView.isHalfScreen = store.panelMode.isHalfScreen
         overlayView.safeInsets = store.safeInsets
+        overlayView.searchChromeInteractive = store.isHalfScreenMode
+            ? searchChromeFade.isInteractive
+            : true
         if let folderID = store.openedFolderID, let folder = store.folder(withID: folderID) {
             overlayView.folderCardMetrics = FolderCardMetrics(
                 boundsSize: bounds.size,
@@ -850,9 +1888,118 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         }
     }
 
+    private func updateSearchChromeFade(progress: CGFloat? = nil) {
+        guard store.isHalfScreenMode else {
+            stopSearchFadeTimer()
+            searchFadeIdleTicks = 0
+            searchFadeStalled = false
+            overlayView.searchChromeInteractive = true
+            return
+        }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let isFolderOpen = store.openedFolderID != nil
+        let hasTransition = metalView.folderTransition != nil || metalView.isPreparingFolderOpen
+        if reduceMotion {
+            stopSearchFadeTimer()
+            searchFadeIdleTicks = 0
+            searchFadeStalled = false
+            searchChromeFade.sync(isFolderOpen: isFolderOpen, reduceMotion: true)
+        } else if store.isFolderTransitionActive && (!searchFadeStalled || hasTransition) {
+            if hasTransition {
+                searchFadeStalled = false
+                searchFadeIdleTicks = 0
+            }
+            let current: CGFloat
+            if let progress {
+                current = progress
+            } else if let transition = metalView.folderTransition {
+                current = transition.progress
+            } else {
+                // Pending open/close before the morph starts: keep the current
+                // opacity so closing does not flash the search bar back in.
+                current = searchChromeFade.progress
+            }
+            searchChromeFade.update(
+                progress: current,
+                isFolderOpen: isFolderOpen,
+                reduceMotion: false
+            )
+            startSearchFadeTimer()
+        } else {
+            stopSearchFadeTimer()
+            if !store.isFolderTransitionActive || hasTransition {
+                searchFadeIdleTicks = 0
+                searchFadeStalled = false
+            }
+            searchChromeFade.sync(isFolderOpen: isFolderOpen, reduceMotion: false)
+        }
+        overlayView.searchChromeInteractive = searchChromeFade.isInteractive
+        resignSearchFocusIfNeeded()
+    }
+
+    private func startSearchFadeTimer() {
+        guard searchFadeTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.store.isFolderTransitionActive {
+                    let hasTransition = self.metalView.folderTransition != nil
+                        || self.metalView.isPreparingFolderOpen
+                    if hasTransition {
+                        self.searchFadeIdleTicks = 0
+                    } else {
+                        self.searchFadeIdleTicks += 1
+                        if self.searchFadeIdleTicks > 30 {
+                            self.searchFadeIdleTicks = 0
+                            self.searchFadeStalled = true
+                            self.stopSearchFadeTimer()
+                            self.updateSearchChromeFade()
+                            return
+                        }
+                    }
+                    self.updateSearchChromeFade()
+                } else {
+                    self.stopSearchFadeTimer()
+                    self.updateSearchChromeFade()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        searchFadeTimer = timer
+    }
+
+    private func stopSearchFadeTimer() {
+        searchFadeTimer?.invalidate()
+        searchFadeTimer = nil
+    }
+
+    private func resignSearchFocusIfNeeded() {
+        guard SearchChromeFadePolicy.shouldResignFocus(isFolderOpen: store.openedFolderID != nil) else {
+            return
+        }
+        if window?.firstResponder is IMESearchTextView {
+            window?.makeFirstResponder(self)
+        }
+    }
+
     override func layout() {
         super.layout()
+        if let viewport = sharedRootViewport, viewport.frame.size != bounds.size {
+            metalView.invalidateSharedRootDocument()
+        }
+        if store.panelMode.isHalfScreen, gridSurface.superview != nil,
+           gridSurface.frame != bounds {
+            // SwiftUI owns the host's frame; update the surface itself in the
+            // same layout pass so Metal and native plates never paint inside a
+            // stale viewport size while the next SwiftUI pass is pending.
+            withoutImplicitAnimations {
+                gridSurface.frame = bounds
+            }
+        }
+        halfScreenBackdropView.frame = bounds
+        halfScreenBorderView.frame = bounds
         backgroundView.frame = bounds
+        depthGroup.frame = bounds
         backdropView.frame = bounds
         backgroundFolderHostView.frame = bounds
         fullScreenDimView.frame = bounds
@@ -861,8 +2008,11 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         dragFolderHostView.frame = bounds
         overlayView.frame = bounds
         folderTitleView.frame = bounds
+        if store.panelMode.isHalfScreen {
+            applyHalfScreenScale()
+        }
 
-        if IconRenderQuality.current == .quality,
+        if !store.isHalfScreenMode, IconRenderQuality.current == .quality,
            let dev = metalView.device, bounds.width > 0, bounds.height > 0 {
             let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             backdropView.prewarm(device: dev, commandQueue: metalView.commandQueue, boundsSize: bounds.size, scale: scale)
@@ -922,25 +2072,51 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         on screen: NSScreen,
         animationStyle _: LaunchpadAnimationStyle
     ) {
+        applyPanelModeStyling()
         metalView.updateDisplayScreen(screen)
         metalView.restoreSwapchainIfNeeded(for: screen)
         resetGridForPresentation()
         metalView.alphaValue = 0
         overlayView.alphaValue = 0
-        backgroundView.prepare(for: screen)
-        backgroundView.prepareForPresentation()
+        if store.panelMode.isHalfScreen {
+            backgroundView.alphaValue = 0
+        } else {
+            backgroundView.prepare(for: screen)
+            backgroundView.prepareForPresentation()
+        }
         window?.makeFirstResponder(self)
     }
 
+    func prepareForHalfScreenShow(on screen: NSScreen) {
+        applyPanelModeStyling()
+        metalView.updateDisplayScreen(screen)
+        metalView.restoreSwapchainIfNeeded(for: screen)
+        resetGridForPresentation()
+        metalView.alphaValue = 0
+        overlayView.alphaValue = 0
+        backgroundView.alphaValue = 0
+        window?.makeFirstResponder(self)
+    }
+
+    func revealHalfScreenContent() {
+        metalView.alphaValue = 1
+        overlayView.alphaValue = 1
+    }
+
     func prepareForInteractiveShow(on screen: NSScreen, style: LaunchpadAnimationStyle = LaunchpadAnimationStyle.current, initialProgress: CGFloat = 0.0) {
+        applyPanelModeStyling()
         metalView.updateDisplayScreen(screen)
         metalView.restoreSwapchainIfNeeded(for: screen)
         resetGridForPresentation()
         metalView.alphaValue = 1
         let overlayAlpha = max(0, min(1, (initialProgress - 0.35) / 0.65))
         overlayView.alphaValue = overlayAlpha
-        backgroundView.prepare(for: screen)
-        backgroundView.prepareForPresentation()
+        if store.panelMode.isHalfScreen {
+            backgroundView.alphaValue = 0
+        } else {
+            backgroundView.prepare(for: screen)
+            backgroundView.prepareForPresentation()
+        }
         metalView.prepareForInteractivePresentation(style: style, initialProgress: initialProgress)
         window?.makeFirstResponder(self)
     }
@@ -958,6 +2134,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
             folderTitleView.update(state: nil)
         }
         metalView.syncDisplayedStateToStoreImmediately()
+        updateSearchChromeFade()
         syncPageIndicatorHitState()
         setPresentationScale(1)
     }
@@ -969,9 +2146,21 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
     func setInteractivePresentationProgress(_ progress: CGFloat) {
         let p = min(1, max(0, progress))
         metalView.applyInteractivePresentationProgress(p)
-        backgroundView.alphaValue = p
+        backgroundView.alphaValue = store.panelMode.isHalfScreen ? 0 : p
         let overlayAlpha = max(0, min(1, (p - 0.35) / 0.65))
         overlayView.alphaValue = overlayAlpha
+        applyHalfScreenInteractiveProgress(p)
+    }
+
+    /// Half-screen gestures fade the whole panel (including its shadow and
+    /// frosted backdrop) and apply a slight centered scale, matching the
+    /// non-interactive half-screen show/dismiss animation.
+    private func applyHalfScreenInteractiveProgress(_ progress: CGFloat) {
+        guard store.panelMode.isHalfScreen else { return }
+        let p = min(1, max(0, progress))
+        overlayView.alphaValue = 1
+        window?.alphaValue = p
+        setHalfScreenPresentationScale(HalfScreenPanelMetrics.scale(for: p))
     }
 
     func animateInteractivePresentation(
@@ -985,9 +2174,11 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
             to: target,
             duration: duration,
             onUpdate: { [weak self] phase in
-                self?.backgroundView.alphaValue = phase
+                guard let self else { return }
+                self.backgroundView.alphaValue = self.store.panelMode.isHalfScreen ? 0 : phase
                 let overlayAlpha = max(0, min(1, (phase - 0.35) / 0.65))
-                self?.overlayView.alphaValue = overlayAlpha
+                self.overlayView.alphaValue = overlayAlpha
+                self.applyHalfScreenInteractiveProgress(phase)
             },
             completion: completion
         )
@@ -1023,6 +2214,11 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         foregroundFolderHostView.setAllPlatesHidden(true)
         dragFolderHostView.removeAllPlates()
         backgroundFolderHostView.resetSinkTransform()
+        searchChromeFade.reset(
+            isFolderOpen: store.openedFolderID != nil,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
+        overlayView.searchChromeInteractive = searchChromeFade.isInteractive
         setPresentationScale(1)
     }
 
@@ -1033,24 +2229,220 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
         if store.openedFolderID == nil {
             backdropView.dismiss()
         }
+        updateSearchChromeFade()
         syncPageIndicatorHitState()
         metalView.releaseHiddenSwapchain()
     }
 
-    private func setPresentationScale(_ scale: CGFloat) {
+    /// Applies the half-screen chrome (internal liquid glass, rounded corners,
+    /// thin border) or restores the fullscreen wallpaper presentation.
+    private func syncGlassInk() {
+        let light: Bool
+        if #available(macOS 26.0, *), let glass = halfScreenBackdropView as? NSGlassEffectView {
+            let appearance = glass.contentView?.effectiveAppearance ?? glass.effectiveAppearance
+            light = appearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+        } else {
+            light = false
+        }
+        folderTitleView.updateInk(store.isHalfScreenMode && light)
+        guard store.halfScreenLightGlass != light else { return }
+        store.halfScreenLightGlass = light
+        metalView.needsDisplay = true
+    }
+
+    private func updateGridHost() {
+        guard #available(macOS 26.0, *) else { return }
+        let native = store.isHalfScreenMode
+        guard native != (overlayView.gridInput != nil) else { return }
+        metalView.cancelDeferredFolderPlateUpdates()
+        overlayView.gridInput = native ? metalView : nil
+        let foreground: [NSView] = [fullScreenDimView,
+                                foregroundFolderHostView, metalView, dragFolderHostView]
+        if native {
+            gridSurface.wantsLayer = true
+            gridSurface.frame = bounds
+            depthGroup.frame = bounds
+            gridSurface.addSubview(depthGroup)
+            depthGroup.addSubview(backgroundFolderHostView)
+            depthGroup.addSubview(backdropView)
+            for view in foreground { gridSurface.addSubview(view) }
+        } else {
+            depthGroup.clear()
+            depthGroup.removeFromSuperview()
+            for view in [backgroundFolderHostView, backdropView] + foreground {
+                addSubview(view, positioned: .below, relativeTo: overlayView)
+            }
+        }
+        needsLayout = true
+    }
+
+    func applyPanelModeStyling() {
+        updateGridHost()
+        syncFolderBlurMode()
+        syncGlassInk()
+        let isHalfScreen = store.panelMode.isHalfScreen
+        if metalView.framebufferOnly == isHalfScreen { metalView.framebufferOnly = !isHalfScreen }
+        halfScreenBackdropView.isHidden = !isHalfScreen
+        halfScreenBorderView.isHidden = !isHalfScreen
+        backgroundView.isHidden = isHalfScreen
         guard let layer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
+        if isHalfScreen {
+            // Scale the whole container layer (backdrop, rounded mask, border,
+            // icons and search chrome) as one surface. The window has a
+            // transparent margin so the scaled rounded panel is never clipped.
+            layer.sublayerTransform = CATransform3DIdentity
+            layer.cornerRadius = HalfScreenPanelMetrics.cornerRadius
+            layer.cornerCurve = .continuous
+            layer.masksToBounds = true
+            halfScreenBorderView.layer?.cornerRadius = HalfScreenPanelMetrics.cornerRadius
+            halfScreenBorderView.layer?.cornerCurve = .continuous
+            halfScreenBorderView.layer?.borderWidth = HalfScreenPanelMetrics.borderWidth
+            halfScreenBorderView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            halfScreenBorderView.layer?.masksToBounds = true
+            applyHalfScreenScaleLocked()
+        } else {
+            layer.removeAnimation(forKey: "halfScreenPresentationScale")
+            layer.sublayerTransform = CATransform3DIdentity
+            layer.cornerRadius = 0
+            layer.masksToBounds = false
+            halfScreenBorderView.layer?.borderWidth = 0
+            halfScreenScale = 1
+            layer.anchorPoint = CGPoint(x: 0, y: 0)
+            layer.position = CGPoint(x: frame.minX, y: frame.minY)
+            layer.transform = CATransform3DIdentity
+        }
+        CATransaction.commit()
+    }
+
+    func setHalfScreenPresentationScale(_ scale: CGFloat) {
+        layer?.removeAnimation(forKey: "halfScreenPresentationScale")
+        halfScreenScale = scale
+        applyHalfScreenScale()
+    }
+
+    private func applyHalfScreenScale() {
+        guard layer != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyHalfScreenScaleLocked()
+        CATransaction.commit()
+    }
+
+    private func applyHalfScreenScaleLocked() {
+        guard let layer else { return }
+        layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        layer.position = CGPoint(x: frame.midX, y: frame.midY)
+        layer.transform = CATransform3DMakeScale(halfScreenScale, halfScreenScale, 1)
+    }
+
+    private func setPresentationScale(_ scale: CGFloat) {
+        halfScreenScale = scale
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if store.panelMode.isHalfScreen {
+            applyHalfScreenScaleLocked()
+        } else {
+            layer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
+        }
         CATransaction.commit()
     }
 
     func animateWallpaperIn(duration: CFTimeInterval = 0.64) {
+        guard !store.panelMode.isHalfScreen else { return }
         backgroundView.animateWallpaperIn(duration: duration)
     }
 
     func showWallpaperImmediately() {
+        guard !store.panelMode.isHalfScreen else { return }
         backgroundView.showWallpaperImmediately()
+    }
+}
+
+// MARK: - Search chrome transition
+
+/// Search chrome belongs to the root grid. Its opacity follows the same
+/// transition weight as the root grid/blur so it fades out as a folder opens
+/// and fades back in as the root returns. Progress is the single source of
+/// truth, so reversing a transition mid-flight stays continuous.
+enum SearchChromeFadePolicy {
+    static let interactiveThreshold: CGFloat = 0.05
+
+    static func opacity(
+        progress: CGFloat,
+        isFolderOpen: Bool,
+        reduceMotion: Bool
+    ) -> CGFloat {
+        if reduceMotion {
+            return isFolderOpen ? 0 : 1
+        }
+        return ScrollEdgeBlur.rootTransitionWeight(progress: progress)
+    }
+
+    static func isInteractive(opacity: CGFloat) -> Bool {
+        opacity > interactiveThreshold
+    }
+
+    static func acceptsFocus(isFolderOpen: Bool) -> Bool {
+        !isFolderOpen
+    }
+
+    static func shouldResignFocus(isFolderOpen: Bool) -> Bool {
+        isFolderOpen
+    }
+}
+
+@MainActor
+final class SearchChromeFadeModel: ObservableObject {
+    @Published private(set) var opacity: CGFloat = 1
+    @Published private(set) var isInteractive = true
+    @Published private(set) var acceptsFocus = true
+    private(set) var progress: CGFloat = 0
+    private var isFolderOpen = false
+
+    func update(progress: CGFloat, isFolderOpen: Bool, reduceMotion: Bool) {
+        self.progress = min(1, max(0, progress))
+        self.isFolderOpen = isFolderOpen
+        apply(
+            opacity: SearchChromeFadePolicy.opacity(
+                progress: self.progress,
+                isFolderOpen: isFolderOpen,
+                reduceMotion: reduceMotion
+            )
+        )
+    }
+
+    func sync(isFolderOpen: Bool, reduceMotion: Bool) {
+        self.isFolderOpen = isFolderOpen
+        progress = isFolderOpen ? 1 : 0
+        apply(
+            opacity: SearchChromeFadePolicy.opacity(
+                progress: progress,
+                isFolderOpen: isFolderOpen,
+                reduceMotion: reduceMotion
+            )
+        )
+    }
+
+    func reset(isFolderOpen: Bool, reduceMotion: Bool) {
+        sync(isFolderOpen: isFolderOpen, reduceMotion: reduceMotion)
+    }
+
+    private func apply(opacity: CGFloat) {
+        let clamped = min(1, max(0, opacity))
+        if abs(self.opacity - clamped) > 0.0001 {
+            self.opacity = clamped
+        }
+        let interactive = SearchChromeFadePolicy.isInteractive(opacity: clamped)
+        if isInteractive != interactive {
+            isInteractive = interactive
+        }
+        let focus = SearchChromeFadePolicy.acceptsFocus(isFolderOpen: isFolderOpen)
+        if acceptsFocus != focus {
+            acceptsFocus = focus
+        }
     }
 }
 
@@ -1058,6 +2450,8 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating {
 
 struct LaunchpadOverlayView: View {
     @ObservedObject var store: AppStore
+    let surface: NSView
+    @ObservedObject var searchFade: SearchChromeFadeModel
     @ObservedObject private var language = LocalizationManager.shared
     @AppStorage(LaunchpadSearchFieldSize.defaultsKey)
     private var searchFieldSizeRaw = LaunchpadSearchFieldSize.defaultSize.rawValue
@@ -1067,39 +2461,63 @@ struct LaunchpadOverlayView: View {
         return LaunchpadFieldHitArea.padSize
     }
 
+    private var searchBar: some View {
+        SearchField(
+            store: store,
+            acceptsFocus: store.isHalfScreenMode ? searchFade.acceptsFocus : true
+        )
+        .opacity(store.isHalfScreenMode ? searchFade.opacity : 1)
+        .allowsHitTesting(store.isHalfScreenMode ? searchFade.isInteractive : true)
+        .accessibilityHidden(store.isHalfScreenMode && !searchFade.isInteractive)
+        .transition(.opacity)
+        .background {
+            Color.clear
+                .frame(
+                    width: fieldPadSize.width,
+                    height: fieldPadSize.height
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    NotificationCenter.default.post(
+                        name: .qlaunchpadFocusSearch,
+                        object: nil
+                    )
+                }
+                .accessibilityHidden(true)
+        }
+        .padding(.top, LaunchpadFieldHitArea.topInset + store.safeInsets.top)
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
+                if #available(macOS 26.0, *), store.isHalfScreenMode {
+                    NativeGridScrollView(store: store, pageTarget: store.pageTarget,
+                                         surface: surface, size: geo.size) { searchBar }
+                }
                 // Top Search Bar & bottom PageIndicator for root grid
                 VStack(spacing: 0) {
-                    if store.openedFolderID == nil {
-                        SearchField(store: store)
-                            .transition(.opacity)
-                            .background {
-                                Color.clear
-                                    .frame(
-                                        width: fieldPadSize.width,
-                                        height: fieldPadSize.height
-                                    )
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        NotificationCenter.default.post(
-                                            name: .qlaunchpadFocusSearch,
-                                            object: nil
-                                        )
-                                    }
-                                    .accessibilityHidden(true)
-                            }
-                            .padding(.top, LaunchpadFieldHitArea.topInset + store.safeInsets.top)
+                    if store.isHalfScreenMode {
+                        if #available(macOS 26.0, *) {
+                            // Half-screen native scroll hosts the search bar in
+                            // its own overlay so it can fade independently.
+                        } else {
+                            searchBar
+                        }
+                    } else if store.openedFolderID == nil {
+                        searchBar
                     }
                     Spacer(minLength: 0)
-                    if store.openedFolderID == nil {
+                    if store.openedFolderID == nil && !store.panelMode.isHalfScreen {
                         PageIndicator(store: store)
                             .padding(.bottom, LaunchpadPageIndicatorHitArea.bottomInset + store.safeInsets.bottom)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .animation(.easeOut(duration: 0.30), value: store.openedFolderID)
+                .animation(
+                    store.isHalfScreenMode ? nil : .easeOut(duration: 0.30),
+                    value: store.openedFolderID
+                )
 
                 if let folderID = store.openedFolderID,
                    !store.isFolderTransitionActive,
@@ -1163,11 +2581,14 @@ private struct FolderRemovalDropZone: View {
 
 private struct SearchField: View {
     @ObservedObject var store: AppStore
+    var acceptsFocus = true
     @AppStorage(LaunchpadSearchFieldSize.defaultsKey)
     private var searchFieldSizeRaw = LaunchpadSearchFieldSize.defaultSize.rawValue
     @State private var isFocused = false
     /// Bumped to request first-responder; survives overlay reuse across presentations.
     @State private var focusRequestID = 0
+
+    private var ink: Color { store.usesBlackText ? .black : .white }
 
     private var fieldSize: LaunchpadSearchFieldSize {
         LaunchpadSearchFieldSize(rawValue: searchFieldSizeRaw) ?? .standard
@@ -1177,7 +2598,7 @@ private struct SearchField: View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.72))
+                .foregroundStyle(ink.opacity(0.72))
                 .symbolRenderingMode(.hierarchical)
 
             // AppKit field: custom placeholder color + native IME marked-text handling.
@@ -1190,8 +2611,9 @@ private struct SearchField: View {
                 isFocused: $isFocused,
                 focusRequestID: focusRequestID,
                 placeholder: L10n.tr("launchpad.search"),
-                isDark: true,
-                fieldSize: fieldSize
+                isDark: !store.usesBlackText,
+                fieldSize: fieldSize,
+                acceptsFocus: acceptsFocus
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onReceive(NotificationCenter.default.publisher(for: .qlaunchpadFocusSearch)) { _ in
@@ -1206,7 +2628,7 @@ private struct SearchField: View {
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.45))
+                    .foregroundStyle(ink.opacity(0.45))
                     .symbolRenderingMode(.hierarchical)
                     .frame(width: 18, height: 18)
             }
@@ -1223,7 +2645,7 @@ private struct SearchField: View {
             } label: {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.68))
+                    .foregroundStyle(ink.opacity(0.68))
                     .symbolRenderingMode(.hierarchical)
                     .frame(width: 18, height: 18)
             }
@@ -1349,6 +2771,7 @@ private struct AppKitSearchTextField: NSViewRepresentable {
     var placeholder: String
     var isDark: Bool
     var fieldSize: LaunchpadSearchFieldSize = .standard
+    var acceptsFocus = true
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -1357,6 +2780,7 @@ private struct AppKitSearchTextField: NSViewRepresentable {
     func makeNSView(context: Context) -> IMESearchTextView {
         let view = IMESearchTextView(frame: .zero)
         view.explicitIsDark = isDark
+        view.acceptsFocus = acceptsFocus
         view.applyFieldSize(fieldSize)
         view.setSearchText(text)
         view.placeholder = placeholder
@@ -1370,7 +2794,12 @@ private struct AppKitSearchTextField: NSViewRepresentable {
     func updateNSView(_ field: IMESearchTextView, context: Context) {
         context.coordinator.parent = self
         field.explicitIsDark = isDark
+        field.acceptsFocus = acceptsFocus
         field.applyFieldSize(fieldSize)
+
+        if !acceptsFocus, field.window?.firstResponder === field {
+            field.window?.makeFirstResponder(nil)
+        }
 
         // Never replace the text while IME marked text is active.
         if !field.hasMarkedText(), field.string != text {
@@ -1381,8 +2810,11 @@ private struct AppKitSearchTextField: NSViewRepresentable {
 
         if focusRequestID != context.coordinator.lastFocusRequestID {
             context.coordinator.lastFocusRequestID = focusRequestID
+            guard acceptsFocus else { return }
             DispatchQueue.main.async {
-                guard field.superview != nil, let window = field.window else { return }
+                guard field.acceptsFocus,
+                      field.superview != nil,
+                      let window = field.window else { return }
                 if window.firstResponder !== field {
                     window.makeFirstResponder(field)
                 }
@@ -1431,6 +2863,7 @@ private struct AppKitSearchTextField: NSViewRepresentable {
 private final class IMESearchTextView: NSTextView {
     var placeholder = "Search"
     var onTextChange: ((String) -> Void)?
+    var acceptsFocus = true
     private var fieldSize: LaunchpadSearchFieldSize = .standard
     var explicitIsDark: Bool? {
         didSet {
@@ -1464,7 +2897,7 @@ private final class IMESearchTextView: NSTextView {
         isDarkMode ? .white : .black
     }
 
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { acceptsFocus }
 
     override init(frame frameRect: NSRect, textContainer container: NSTextContainer?) {
         super.init(frame: frameRect, textContainer: container)

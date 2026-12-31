@@ -27,6 +27,15 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     }
 }
 
+private extension LaunchpadPanelMode {
+    var localizedTitle: String {
+        switch self {
+        case .fullscreen: L10n.tr("panel.mode.fullscreen")
+        case .halfScreen: L10n.tr("panel.mode.half-screen")
+        }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var store: AppStore
     @ObservedObject private var language = LocalizationManager.shared
@@ -66,7 +75,7 @@ struct SettingsView: View {
                 Group {
                     switch selection {
                     case .general:
-                        GeneralSettingsView()
+                        GeneralSettingsView(store: store)
                     case .appearance:
                         AppearanceSettingsView(store: store)
                     case .layout:
@@ -93,12 +102,15 @@ struct SettingsView: View {
 // MARK: - 1. 通用 (General)
 
 private struct GeneralSettingsView: View {
+    @ObservedObject var store: AppStore
     @ObservedObject private var language = LocalizationManager.shared
     @ObservedObject private var iconManager = QLaunchpadSelfIconManager.shared
     @AppStorage(QLaunchpadPreferences.showMenuBarIconKey)
     private var showMenuBarIcon = QLaunchpadPreferences.defaultShowMenuBarIcon
     @AppStorage(QLaunchpadPreferences.showDockIconKey)
     private var showDockIcon = QLaunchpadPreferences.defaultShowDockIcon
+    @AppStorage(HalfScreenPanelMetrics.automaticSizeKey) private var automaticPanelSize = true
+    @AppStorage(HalfScreenPreferences.canvasKey) private var halfScreenCanvas = false
     @State private var launchAtLogin = false
     @State private var launchAtLoginNeedsApproval = false
     @State private var didClearCache = false
@@ -117,6 +129,120 @@ private struct GeneralSettingsView: View {
                             ? L10n.tr("settings.language.following", language.effectiveLanguage.displayName)
                             : nil
                     )
+                }
+            }
+
+            Section(L10n.tr("settings.section.panel")) {
+                Picker(selection: Binding(
+                    get: { store.panelMode },
+                    set: { store.setPanelMode($0) }
+                )) {
+                    ForEach(LaunchpadPanelMode.allCases) { mode in
+                        Text(mode.localizedTitle).tag(mode)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: L10n.tr("settings.panel.mode"),
+                        detail: L10n.tr("settings.panel.mode.detail")
+                    )
+                }
+
+                if store.panelMode.isHalfScreen {
+                    Toggle(L10n.tr("settings.panel.automatic"), isOn: $automaticPanelSize)
+                        .toggleStyle(.switch)
+                        .onChange(of: automaticPanelSize) { _, _ in post(.qlaunchpadHalfScreenGeometryChanged) }
+                    if !automaticPanelSize {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(L10n.tr("settings.panel.width"))
+                                Spacer()
+                                Text("\(Int((store.halfScreenWidthFraction * 100).rounded()))%")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(store.halfScreenWidthFraction) },
+                                    set: { store.setHalfScreenWidthFraction(CGFloat($0)) }
+                                ),
+                                in: Double(HalfScreenPanelMetrics.minimumWidthFraction)...Double(HalfScreenPanelMetrics.maximumWidthFraction)
+                            )
+                            settingsCaption(L10n.tr("settings.panel.width.detail"))
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(L10n.tr("settings.panel.height"))
+                                Spacer()
+                                Text("\(Int((store.halfScreenHeightFraction * 100).rounded()))%")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(store.halfScreenHeightFraction) },
+                                    set: { store.setHalfScreenHeightFraction(CGFloat($0)) }
+                                ),
+                                in: Double(HalfScreenPanelMetrics.minimumHeightFraction)...Double(HalfScreenPanelMetrics.maximumHeightFraction)
+                            )
+                            settingsCaption(L10n.tr("settings.panel.height.detail"))
+                        }
+                    }
+                    Toggle(L10n.tr("grid.infiniteCanvas"), isOn: $halfScreenCanvas)
+                        .toggleStyle(.switch)
+                        .onChange(of: halfScreenCanvas) { _, _ in post(.qlaunchpadGridLayoutChanged) }
+                    if !halfScreenCanvas {
+                        SettingsActionRow(
+                            title: L10n.tr("settings.panel.grid.columns"),
+                            detail: L10n.tr("settings.panel.grid.detail")
+                        ) {
+                            Stepper(
+                                "\(store.halfScreenGridConfiguration.columns)",
+                                value: Binding(
+                                    get: { store.halfScreenGridConfiguration.columns },
+                                    set: { store.setHalfScreenGridColumns($0) }
+                                ),
+                                in: HalfScreenGridConfiguration.minimumColumns...HalfScreenGridConfiguration.maximumColumns
+                            )
+                            .labelsHidden()
+                            .frame(width: 90)
+                        }
+
+                        SettingsActionRow(
+                            title: L10n.tr("settings.panel.grid.rows"),
+                            detail: L10n.tr("settings.panel.grid.detail")
+                        ) {
+                            Stepper(
+                                "\(store.halfScreenGridConfiguration.rows)",
+                                value: Binding(
+                                    get: { store.halfScreenGridConfiguration.rows },
+                                    set: { store.setHalfScreenGridRows($0) }
+                                ),
+                                in: HalfScreenGridConfiguration.minimumRows...HalfScreenGridConfiguration.maximumRows
+                            )
+                            .labelsHidden()
+                            .frame(width: 90)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(L10n.tr("settings.panel.grid.iconSize"))
+                                Spacer()
+                                Text("\(Int(store.halfScreenGridConfiguration.iconPointSize.rounded())) pt")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(store.halfScreenGridConfiguration.iconPointSize) },
+                                    set: { store.setHalfScreenGridIconPointSize(CGFloat($0)) }
+                                ),
+                                in: Double(HalfScreenGridConfiguration.minimumIconPointSize)...Double(HalfScreenGridConfiguration.maximumIconPointSize),
+                                step: 4
+                            )
+                            settingsCaption(L10n.tr("settings.panel.grid.detail"))
+                        }
+                    }
                 }
             }
 

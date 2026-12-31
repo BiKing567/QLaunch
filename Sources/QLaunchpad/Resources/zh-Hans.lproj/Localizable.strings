@@ -321,3 +321,17 @@
 "appUninstall.error.failed" = "卸载失败：%@";
 "appUninstall.error.recycleFailed" = "无法移到废纸篓：%@";
 "appUninstall.error.stillExists" = "卸载后应用仍然存在。";
+"settings.section.panel" = "面板模式";
+"settings.panel.mode" = "显示模式";
+"settings.panel.mode.detail" = "全屏保持系统启动台体验；居中半屏在鼠标所在屏幕居中显示";
+"panel.mode.fullscreen" = "全屏";
+"panel.mode.half-screen" = "居中半屏";
+"settings.panel.automatic" = "自动调整面板比例";
+"settings.panel.width" = "面板宽度";
+"settings.panel.width.detail" = "默认占可用屏幕宽度的 68%，最大 1200pt";
+"settings.panel.height" = "面板高度";
+"settings.panel.height.detail" = "默认占可用屏幕高度的 56%";
+"settings.panel.grid.columns" = "列数";
+"settings.panel.grid.rows" = "行数";
+"settings.panel.grid.iconSize" = "图标大小";
+"settings.panel.grid.detail" = "半屏默认 7 × 3、80pt，可自适应调整";

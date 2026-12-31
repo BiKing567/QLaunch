@@ -61,6 +61,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var isExternalDockDragActive = false
     private var externalDockDragGeneration: UInt64 = 0
     private var isAppUninstallExecuting = false
+    /// Session-only half-screen panel size chosen by edge/corner resizing.
+    /// Reopening keeps the requested size; each screen placement constrains it
+    /// to that screen's visible frame with the presentation margin reserved.
+    private var halfScreenSizeSession = HalfScreenPanelSizeSession()
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // The login-item Apple Event is only reliable while launch is in flight.
@@ -100,6 +104,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             (.qlaunchpadHotCornerChanged, #selector(hotCornerChanged)),
             (.qlaunchpadTrackpadGestureChanged, #selector(trackpadGestureChanged)),
             (.qlaunchpadShowSystemDockChanged, #selector(showSystemDockChanged)),
+            (.qlaunchpadPanelModeWillChange, #selector(panelModeWillChange(_:))),
+            (.qlaunchpadPanelModeChanged, #selector(panelModeChanged)),
+            (.qlaunchpadHalfScreenGeometryChanged, #selector(halfScreenGeometryChanged)),
             (NSWindow.didBecomeKeyNotification, #selector(appWindowDidBecomeKey(_:))),
         ]
         for (name, selector) in defaultObservers {
@@ -167,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // applicationDidFinishLaunching. Ignore that echo so a user start
         // that already presented the launchpad is not toggled closed.
         if ignoreLaunchReopen { return true }
-        if let ignoreReopenUntil, Date() < ignoreReopenUntil {
+        if !store.isHalfScreenMode, let ignoreReopenUntil, Date() < ignoreReopenUntil {
             return true
         }
         toggleLaunchpad()
@@ -181,8 +188,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ?? NSScreen.screens.first
     }
 
+    /// Half-screen stays below the menu bar and Dock; fullscreen keeps the
+    /// existing overlay level behavior.
+    private var preferredPanelLevel: NSWindow.Level {
+        if store.panelMode.isHalfScreen {
+            return .floating
+        }
+        return store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+    }
+
+    private func panelFrame(for screen: NSScreen) -> NSRect {
+        if store.panelMode.isHalfScreen {
+            let visible = screen.visibleFrame
+            if let frame = halfScreenSizeSession.panelFrame(in: visible) {
+                return frame
+            }
+            let grid = store.halfScreenGridConfiguration
+            let minimumHeight = GridLayoutPreset.current.isInfiniteCanvas ? 260 : 148 + grid.rows * 54
+            if UserDefaults.standard.object(forKey: HalfScreenPanelMetrics.automaticSizeKey) as? Bool ?? true {
+                return HalfScreenPanelMetrics.automaticFrame(in: visible, minimumHeight: CGFloat(minimumHeight))
+            }
+            let height = CGFloat(minimumHeight) / max(1, visible.height)
+            return HalfScreenPanelMetrics.frame(
+                in: visible,
+                widthFraction: store.halfScreenWidthFraction,
+                heightFraction: max(height, store.halfScreenHeightFraction)
+            )
+        }
+        return screen.frame
+    }
+
+    private func positionPanel(on screen: NSScreen, display: Bool) {
+        let panel = panelFrame(for: screen)
+        let half = store.isHalfScreenMode
+        let frame = half ? HalfScreenPanelMetrics.windowFrame(for: panel) : panel
+        let host = launchpadPanel.contentView as? LaunchpadHostView
+        if half {
+            host?.panelSize = panel.size
+            launchpadPanel.setFrame(frame, display: false)
+            if let host {
+                let actualOrigin = launchpadPanel.frame.origin
+                host.panelCenterInHost = CGPoint(
+                    x: panel.midX - actualOrigin.x,
+                    y: panel.midY - actualOrigin.y
+                )
+            }
+        } else {
+            host?.panelSize = nil
+            host?.panelCenterInHost = nil
+            launchpadPanel.setFrame(frame, display: false)
+        }
+        host?.layoutSubtreeIfNeeded()
+        if display { launchpadPanel.displayIfNeeded() }
+    }
+
+    private func applyHalfScreenResize(size: CGSize, visibleFrame: CGRect) {
+        guard store.panelMode.isHalfScreen,
+              let panel = launchpadPanel,
+              let host = panel.contentView as? LaunchpadHostView else { return }
+        halfScreenSizeSession.record(size: size, in: visibleFrame)
+        guard let panelFrame = halfScreenSizeSession.panelFrame(in: visibleFrame),
+              let container = containerView else { return }
+        HalfScreenResizeFrameCommit.apply(
+            panelFrame: panelFrame,
+            host: host,
+            window: panel,
+            container: container,
+            metalView: container.metal
+        )
+    }
+
     private func updateSafeInsets(for screen: NSScreen) {
-        if store.showSystemDock {
+        if store.panelMode.isHalfScreen {
+            store.safeInsets = .zero
+        } else if store.showSystemDock {
             store.safeInsets = LaunchpadSafeInsets.current(for: screen)
         } else {
             store.safeInsets = .zero
@@ -195,8 +274,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isExternalDockDragActive {
             launchpadPanel?.level = Self.dockSubLevel
         } else {
-            launchpadPanel?.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+            launchpadPanel?.level = preferredPanelLevel
         }
+        containerView?.needsLayout = true
+        containerView?.metal.needsDisplay = true
+    }
+
+    @objc private func panelModeWillChange(_ note: Notification) {
+        guard let raw = note.userInfo?["from"] as? String,
+              let mode = LaunchpadPanelMode(rawValue: raw) else { return }
+        containerView?.metal.saveCanvasState(for: mode)
+    }
+
+    @objc private func panelModeChanged() {
+        containerView?.applyPanelModeStyling()
+        containerView?.metal.restoreCanvasState(for: store.panelMode)
+        if launchpadPanel?.isVisible == true,
+           let screen = launchpadPanel.screen ?? currentTargetScreen {
+            updateSafeInsets(for: screen)
+            if !store.isHalfScreenMode {
+                containerView?.background.prepare(for: screen)
+                containerView?.background.showWallpaperImmediately()
+            }
+            launchpadPanel.hasShadow = store.panelMode.isHalfScreen
+            launchpadPanel.level = preferredPanelLevel
+            positionPanel(on: screen, display: true)
+            containerView?.metal.updateDisplayScreen(screen)
+            containerView?.needsLayout = true
+            containerView?.metal.needsDisplay = true
+        }
+        NotificationCenter.default.post(name: .qlaunchpadGridLayoutChanged, object: nil)
+    }
+
+    @objc private func halfScreenGeometryChanged() {
+        // Explicit settings changes (automatic size or fraction sliders)
+        // replace any session resize override.
+        halfScreenSizeSession.reset()
+        refreshHalfScreenGeometry()
+    }
+
+    private func refreshHalfScreenGeometry() {
+        guard store.panelMode.isHalfScreen,
+              launchpadPanel?.isVisible == true,
+              let screen = launchpadPanel.screen ?? currentTargetScreen else { return }
+        positionPanel(on: screen, display: true)
         containerView?.needsLayout = true
         containerView?.metal.needsDisplay = true
     }
@@ -228,14 +349,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             if store.showSystemDock || !didAcceptDrop {
-                launchpadPanel?.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+                launchpadPanel?.level = preferredPanelLevel
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     guard let self,
                           self.externalDockDragGeneration == gen,
                           !self.isExternalDockDragActive,
                           !self.store.showSystemDock else { return }
-                    self.launchpadPanel?.level = .screenSaver + 1
+                    self.launchpadPanel?.level = self.preferredPanelLevel
                 }
             }
         }
@@ -246,7 +367,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateSafeInsets(for: screen)
         containerView?.metal.updateDisplayScreen(screen)
         if launchpadPanel.isVisible {
-            launchpadPanel.setFrame(screen.frame, display: true)
+            positionPanel(on: screen, display: true)
+            containerView?.needsLayout = true
+            containerView?.metal.needsDisplay = true
         }
     }
 
@@ -258,7 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        panel.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+        panel.level = preferredPanelLevel
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
@@ -269,7 +392,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.delegate = self
 
         let container = LaunchpadContainerView(store: store)
-        panel.contentView = container
+        let host = LaunchpadHostView(containerView: container)
+        host.onTransparentClick = { [weak self] in self?.dismissLaunchpad() }
+        host.onHalfScreenResize = { [weak self] size, visibleFrame in
+            self?.applyHalfScreenResize(size: size, visibleFrame: visibleFrame)
+        }
+        host.allowsHalfScreenResize = { [weak self] in
+            guard let self else { return false }
+            return self.store.isHalfScreenMode
+                && self.store.presentation == .visible
+                && !self.isAnimating
+                && !self.isInteractiveOpening
+                && !self.isInteractiveDismissing
+                && !self.isInteractiveFinishing
+        }
+        panel.contentView = host
         containerView = container
         launchpadPanel = panel
         container.metal.onExternalDockDragChanged = { [weak self] active, didAcceptDrop in
@@ -283,7 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func handleAppUninstallExecutionChanged(_ executing: Bool) {
         isAppUninstallExecuting = executing
         if executing {
-            if !store.showSystemDock {
+            if !store.showSystemDock && !store.panelMode.isHalfScreen {
                 launchpadPanel?.level = .normal
             }
             return
@@ -292,7 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isExternalDockDragActive {
             launchpadPanel?.level = Self.dockSubLevel
         } else {
-            launchpadPanel?.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
+            launchpadPanel?.level = preferredPanelLevel
         }
         if launchpadPanel?.isVisible == true && store.presentation != .hidden {
             NSApp.activate(ignoringOtherApps: true)
@@ -308,6 +445,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard (notification.object as? NSWindow) === launchpadPanel,
               let screen = launchpadPanel.screen else { return }
         containerView?.metal.updateDisplayScreen(screen)
+        guard store.panelMode.isHalfScreen,
+              launchpadPanel.isVisible,
+              let host = launchpadPanel.contentView as? LaunchpadHostView,
+              !host.isResizingHalfScreen else { return }
+        updateSafeInsets(for: screen)
+        positionPanel(on: screen, display: true)
+        containerView?.needsLayout = true
+        containerView?.metal.needsDisplay = true
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -371,7 +516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !isExternalDockDragActive else { return }
         guard !isAppUninstallExecuting, launchpadPanel?.attachedSheet == nil else { return }
         guard !isInteractiveOpening, !isInteractiveDismissing else { return }
-        if settingsWindow?.isVisible == true || store.showSystemDock {
+        if settingsWindow?.isVisible == true || store.showSystemDock || store.panelMode.isHalfScreen {
             dismissLaunchpad()
         }
     }
@@ -419,8 +564,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let center = LaunchpadTrackpadGestureCenter.shared
         center.onInteractiveEvent = { [weak self] event in
             guard let self else { return }
+            if self.store.isHalfScreenMode && self.dismissingForAppLaunch { return }
             switch event {
             case .began(let isOpening):
+                if self.store.isHalfScreenMode && self.isAnimating && !self.isInteractiveFinishing && !isOpening {
+                    self.dismissLaunchpad()
+                    return
+                }
                 if self.isInteractiveFinishing {
                     self.interruptInteractiveFinishing()
                 } else if self.isAnimating {
@@ -841,18 +991,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func gridLayoutChanged() {
         store.applyGridLayoutChange()
+        // Grid edits keep a user-resized session size; automatic mode still
+        // recalculates normally when no resize override exists.
+        refreshHalfScreenGeometry()
     }
 
     @objc private func toggleLaunchpad() {
         guard !isExternalDockDragActive else { return }
         guard !isAppUninstallExecuting, launchpadPanel?.attachedSheet == nil else { return }
+        if store.isHalfScreenMode && store.presentation == .dismissing {
+            showLaunchpad()
+            return
+        }
         if isInteractiveFinishing {
             interruptInteractiveFinishing()
         }
         if store.presentation == .dismissing {
             return
         }
-        if isAnimating {
+        if isAnimating && !store.isHalfScreenMode {
             return
         }
         if store.isPresented || launchpadPanel.isVisible {
@@ -881,10 +1038,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func prepareLaunchpadPanel(for screen: NSScreen) {
+        (launchpadPanel?.contentView as? LaunchpadHostView)?.cancelHalfScreenResize()
         updateSafeInsets(for: screen)
-        launchpadPanel.level = store.showSystemDock ? Self.dockSubLevel : .screenSaver + 1
-        launchpadPanel.setFrame(screen.frame, display: false)
+        launchpadPanel.level = preferredPanelLevel
+        positionPanel(on: screen, display: false)
         launchpadPanel.animationBehavior = .none
+        launchpadPanel.hasShadow = store.panelMode.isHalfScreen
+        launchpadPanel.backgroundColor = .clear
+        launchpadPanel.isOpaque = false
+        containerView?.applyPanelModeStyling()
         containerView?.metal.updateDisplayScreen(screen)
     }
 
@@ -893,11 +1055,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard store.presentation != .visible else { return }
         guard let screen = currentTargetScreen else { return }
 
-        let animationStyle = LaunchpadAnimationStyle.current
+        let animationStyle: LaunchpadAnimationStyle = store.isHalfScreenMode ? .fade : .current
         activeAnimationStyle = animationStyle
         isInteractiveOpening = true
         presentationGeneration &+= 1
         let baseProgress = interactiveTakeoverBaseProgress ?? 0.0
+        if store.isHalfScreenMode, interactiveTakeoverBaseProgress != nil, launchpadPanel.isVisible {
+            store.beginPresenting()
+            containerView.setInteractivePresentationProgress(baseProgress)
+            return
+        }
         capturePreviousFrontmostApplication()
         store.beginPresenting()
         store.presentationProgress = baseProgress
@@ -905,7 +1072,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         prepareLaunchpadPanel(for: screen)
         containerView.prepareForInteractiveShow(on: screen, style: animationStyle, initialProgress: baseProgress)
 
-        launchpadPanel.alphaValue = 1
+        if store.panelMode.isHalfScreen {
+            // Initialize opacity/scale before ordering the panel front so the
+            // half-screen backdrop cannot flash at full opacity.
+            launchpadPanel.alphaValue = baseProgress
+            containerView.setHalfScreenPresentationScale(
+                HalfScreenPanelMetrics.scale(for: baseProgress)
+            )
+        } else {
+            launchpadPanel.alphaValue = 1
+        }
         if NSApp.isHidden {
             NSApp.unhideWithoutActivation()
         }
@@ -922,7 +1098,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard store.presentation == .visible || launchpadPanel?.isVisible == true else { return }
 
         dismissingForAppLaunch = false
-        let animationStyle = LaunchpadAnimationStyle.current
+        let animationStyle: LaunchpadAnimationStyle = store.isHalfScreenMode ? .fade : .current
         activeAnimationStyle = animationStyle
         containerView.prepareForInteractiveDismiss(style: animationStyle)
 
@@ -947,7 +1123,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             store.presentationProgress = currentProgress
         }
         let distance = abs(target - currentProgress)
-        let duration = max(0.12, min(0.30, CFTimeInterval(distance * 0.32)))
+        let duration = store.isHalfScreenMode
+            ? HalfScreenPanelMetrics.duration(from: currentProgress, opening: target > 0)
+            : max(0.12, min(0.30, CFTimeInterval(distance * 0.32)))
+        if store.isHalfScreenMode {
+            LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = target > 0 && !dismissingForAppLaunch
+            syncSettingsWindowLevel()
+        }
 
         containerView.animateInteractivePresentation(
             from: currentProgress,
@@ -965,7 +1147,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.store.markVisible()
                 LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = true
                 self.containerView.showWallpaperImmediately()
-                self.containerView.setInteractivePresentationProgress(1.0)
+                if self.store.isHalfScreenMode {
+                    self.ignoreLaunchReopen = false
+                    self.store.loadIfNeeded()
+                } else {
+                    self.containerView.setInteractivePresentationProgress(1.0)
+                }
                 NSApp.activate(ignoringOtherApps: true)
                 self.launchpadPanel.makeKey()
                 self.syncSettingsWindowLevel()
@@ -979,6 +1166,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Show / hide with correct fade
 
     private func showLaunchpad() {
+        if store.isHalfScreenMode && store.presentation == .dismissing {
+            guard !dismissingForAppLaunch else { return }
+            interruptInteractiveFinishing()
+            presentationGeneration &+= 1
+            let progress = store.presentationProgress
+            store.beginPresenting()
+            store.presentationProgress = progress
+            LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = true
+            NSApp.activate(ignoringOtherApps: true)
+            launchpadPanel.makeKey()
+            beginHalfScreenContentPresentation(generation: presentationGeneration)
+            return
+        }
         if isInteractiveFinishing {
             interruptInteractiveFinishing()
         }
@@ -986,6 +1186,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         guard !isAnimating else { return }
         guard let screen = currentTargetScreen else { return }
+
+        if store.panelMode.isHalfScreen {
+            showHalfScreenLaunchpad(on: screen)
+            return
+        }
 
         isAnimating = true
         presentationGeneration &+= 1
@@ -1060,6 +1265,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateStatusMenu()
     }
 
+    // MARK: - Half-screen presentation
+
+    private func showHalfScreenLaunchpad(on screen: NSScreen) {
+        isAnimating = true
+        presentationGeneration &+= 1
+        let generation = presentationGeneration
+        activeAnimationStyle = .fade
+        capturePreviousFrontmostApplication()
+
+        store.beginPresenting()
+        LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = true
+        containerView.metal.beginPresentationHold()
+
+        prepareLaunchpadPanel(for: screen)
+        containerView.layoutSubtreeIfNeeded()
+        containerView.prepareForHalfScreenShow(on: screen)
+        launchpadPanel.alphaValue = 0
+        containerView.setHalfScreenPresentationScale(HalfScreenPanelMetrics.presentationScale)
+
+        if NSApp.isHidden {
+            NSApp.unhideWithoutActivation()
+        }
+        launchpadPanel.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
+        launchpadPanel.makeKey()
+        syncSettingsWindowLevel()
+
+        containerView.metal.submitFirstPresentationFrame(style: .fade) { [weak self] in
+            self?.beginHalfScreenContentPresentation(generation: generation)
+        }
+    }
+
+    private func beginHalfScreenContentPresentation(generation: UInt) {
+        guard generation == presentationGeneration,
+              store.presentation == .presenting,
+              launchpadPanel.isVisible else { return }
+
+        containerView.revealHalfScreenContent()
+        NotificationCenter.default.post(
+            name: .qlaunchpadPresentationChanged,
+            object: nil,
+            userInfo: [
+                "showing": true,
+                "animationStyle": LaunchpadAnimationStyle.fade.rawValue,
+                "effectiveDuration": HalfScreenPanelMetrics.fadeInDuration
+            ]
+        )
+        ignoreLaunchReopen = false
+        isInteractiveOpening = true
+        finishInteractivePresentation(to: 1)
+    }
+
     @objc private func dismissLaunchpad() {
         beginDismissal(openingAppID: nil)
     }
@@ -1081,8 +1338,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             interruptInteractiveFinishing()
         }
         interactiveTakeoverBaseProgress = nil
-        guard !isAnimating else { return }
+        guard !isAnimating || store.isHalfScreenMode else { return }
         guard store.isPresented || launchpadPanel.isVisible else {
+            return
+        }
+
+        if store.panelMode.isHalfScreen {
+            beginHalfScreenDismissal(openingAppID: openingAppID)
             return
         }
 
@@ -1134,6 +1396,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func beginHalfScreenDismissal(openingAppID: String?) {
+        ignoreLaunchReopen = false
+        resetPresentationFlags()
+        dismissingForAppLaunch = (openingAppID != nil)
+        isAnimating = true
+        presentationGeneration &+= 1
+        let generation = presentationGeneration
+        activeAnimationStyle = .fade
+        store.beginDismissing()
+        syncSettingsWindowLevel()
+
+        var presentationInfo: [String: Any] = [
+            "showing": false,
+            "animationStyle": LaunchpadAnimationStyle.fade.rawValue,
+            "effectiveDuration": HalfScreenPanelMetrics.fadeOutDuration
+        ]
+        if let openingAppID {
+            presentationInfo["openingAppID"] = openingAppID
+        }
+        NotificationCenter.default.post(
+            name: .qlaunchpadPresentationChanged,
+            object: nil,
+            userInfo: presentationInfo
+        )
+
+        if store.presentationProgress <= 0.001 {
+            completeDismissal(generation: generation)
+            return
+        }
+        isInteractiveDismissing = true
+        finishInteractivePresentation(to: 0)
+    }
+
     private func completeDismissal(generation: UInt) {
         guard generation == presentationGeneration else { return }
         let launchedApp = dismissingForAppLaunch
@@ -1143,7 +1438,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         launchpadPanel.animationBehavior = .none
         launchpadPanel.alphaValue = 0
         launchpadPanel.orderOut(nil)
-        containerView.background.refreshAfterHide()
+        (launchpadPanel.contentView as? LaunchpadHostView)?.cancelHalfScreenResize()
+        if !store.panelMode.isHalfScreen {
+            containerView.background.refreshAfterHide()
+        }
         store.markHidden()
         containerView.syncHiddenRootState()
         LaunchpadTrackpadGestureCenter.shared.isLaunchpadPresented = false

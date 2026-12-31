@@ -321,3 +321,17 @@
 "appUninstall.error.failed" = "アンインストールに失敗しました: %@";
 "appUninstall.error.recycleFailed" = "ゴミ箱に移動できませんでした: %@";
 "appUninstall.error.stillExists" = "アンインストール後もアプリが残っています。";
+"settings.section.panel" = "パネルモード";
+"settings.panel.mode" = "表示モード";
+"settings.panel.mode.detail" = "全画面はシステムのLaunchpad体験を維持し、中央ハーフ画面はマウスがある画面の中央に表示されます";
+"panel.mode.fullscreen" = "全画面";
+"panel.mode.half-screen" = "中央ハーフ画面";
+"settings.panel.automatic" = "パネルサイズを自動調整";
+"settings.panel.width" = "パネル幅";
+"settings.panel.width.detail" = "利用可能な画面幅の68%が既定値で、最大1200ptです";
+"settings.panel.height" = "パネル高さ";
+"settings.panel.height.detail" = "利用可能な画面高さの56%が既定値です";
+"settings.panel.grid.columns" = "列数";
+"settings.panel.grid.rows" = "行数";
+"settings.panel.grid.iconSize" = "アイコンサイズ";
+"settings.panel.grid.detail" = "ハーフ画面は既定で7 × 3、80ptで、調整に合わせて自動適応します";

@@ -1,4 +1,5 @@
 import XCTest
+import Metal
 @testable import QLaunchpad
 @testable import QLaunchpadCore
 
@@ -62,6 +63,42 @@ final class AppMetadataAndTextSignatureTests: XCTestCase {
         XCTAssertFalse(signature.matches([app], scale: 2, options: large))
         XCTAssertNotEqual(small, medium)
         XCTAssertNotEqual(medium, large)
+    }
+
+    func testTextAtlasSignatureDetectsBlackTextOptionChange() {
+        let app = makeApp()
+        let options = TextAtlas.Options.standard
+        XCTAssertFalse(options.usesBlackText)
+
+        var blackTextOptions = options
+        blackTextOptions.usesBlackText = true
+        let signature = TextAtlasSignature(apps: [app], scale: 2, options: options)
+
+        XCTAssertTrue(signature.matches([app], scale: 2, options: options))
+        XCTAssertFalse(signature.matches([app], scale: 2, options: blackTextOptions))
+        XCTAssertNotEqual(
+            signature,
+            TextAtlasSignature(apps: [app], scale: 2, options: blackTextOptions)
+        )
+    }
+
+    @MainActor
+    func testOfficeLabelsFitHalfScreenColumns() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let atlas = TextAtlas(device: device)
+        for width: CGFloat in [112, 80, 40] {
+            var options = TextAtlas.Options.performance
+            options.pointSize = AppLabelSize.large.pointSize
+            options.fitHalfScreenLabels(columnWidth: width)
+            for name in ["Microsoft Excel", "Microsoft PowerPoint", "Adobe Activation Tool", "文本编辑"] {
+                let app = makeApp(customName: name)
+                for scale: CGFloat in [1, 2] {
+                    atlas.rebuild(with: [app], scale: scale, options: options)
+                    let label = try XCTUnwrap(atlas.layouts[app.id])
+                    XCTAssertLessThanOrEqual(label.widthPoints, width, name)
+                }
+            }
+        }
     }
 
     func testLaunchpadSearchFieldSizeChangesOptions() {
