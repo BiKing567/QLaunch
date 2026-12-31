@@ -16,7 +16,7 @@
   <b>This branch is based on <a href="https://github.com/qzrzz/QLaunch">qzrzz/QLaunch</a>, featuring deep refactorings and optimizations for trackpad gestures, animation continuity, and stability.</b>
 </p>
 
-- 📦 **Download Latest Release**: [BiKing567/QLaunch Releases (V1.5.3)](https://github.com/BiKing567/QLaunch/releases)
+- 📦 **Download Latest Release**: [BiKing567/QLaunch Releases (V1.6)](https://github.com/BiKing567/QLaunch/releases)
 - 🏠 **Original Project Homepage**: [https://qzrzz.com/QLaunch/](https://qzrzz.com/QLaunch/)
 - 🔗 **Original Project Repository**: [https://github.com/qzrzz/QLaunch](https://github.com/qzrzz/QLaunch)
 
@@ -30,6 +30,13 @@
 ## 🌟 Key Improvements & Features in this Fork
 
 Built upon the excellent foundation of the original QLaunch, this fork deeply addresses multi-finger trackpad gestures, micro-interaction animation details, and system compatibility:
+
+### ✨ Centered Half-Screen Mode, Grid Controls, Scaling & Blur Improvements (V1.6)
+- **macOS 26+ Required**: QLaunch V1.6 requires macOS 26 or later.
+- **Centered Half-Screen Mode**: Switch from the full-screen overlay to a centered rounded panel on the screen with the pointer. Use automatic sizing or adjust the width and height, and drag panel edges or corners for proportional resizing. The panel supports separate paging and a vertical icon grid.
+- **Configurable Rows, Columns & Icon Size**: Choose 4–10 columns and 2–6 rows. The default is a 7 × 3 grid with 80pt icons. Icon size is adjustable from 48pt to 128pt and adapts to the available panel space.
+- **Independent Canvas & Zoom**: In half-screen mode, choose separate pages or the infinite canvas. The canvas supports zoom from 12% to 800% and panning, with layout preserved separately for each page or canvas.
+- **Background Blur & Transition Improvements**: Adjust background blur live in Settings from 0 to 100 (default 44). Window resizing and scrolling show cleaner transitions around panel edges and through blur.
 
 ### 🚀 Drag to Dock, Headless Mole Uninstall, Independent Bundle ID & Menubar Focus Fix (V1.5.3)
 - **Drag Icons Directly to macOS Dock**: Drag Launchpad app icons straight onto the system Dock with a continuous proximity shrink ramp matching the user's actual Dock tile size, cursor-centered handoff, smooth scale-up fly-back on cancel, and guards for side-edge paging, multi-monitor boundaries, and panel levels.

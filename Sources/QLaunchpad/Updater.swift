@@ -41,7 +41,7 @@ final class Updater: ObservableObject {
     }
 
     var currentVersionString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.3"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.6"
     }
 
     private(set) var backgroundTimer: Timer?
