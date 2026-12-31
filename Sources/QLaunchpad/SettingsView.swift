@@ -204,8 +204,7 @@ private struct GeneralSettingsView: View {
                                 ),
                                 in: HalfScreenGridConfiguration.minimumColumns...HalfScreenGridConfiguration.maximumColumns
                             )
-                            .labelsHidden()
-                            .frame(width: 90)
+                            .frame(width: 90, alignment: .trailing)
                         }
 
                         SettingsActionRow(
@@ -220,8 +219,7 @@ private struct GeneralSettingsView: View {
                                 ),
                                 in: HalfScreenGridConfiguration.minimumRows...HalfScreenGridConfiguration.maximumRows
                             )
-                            .labelsHidden()
-                            .frame(width: 90)
+                            .frame(width: 90, alignment: .trailing)
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
