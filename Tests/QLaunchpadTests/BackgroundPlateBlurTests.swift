@@ -22,11 +22,6 @@ final class BackgroundPlateBlurTests: XCTestCase {
         return CGFloat(value)
     }
 
-    private func pixelRadius(_ radius: CGFloat, on layer: CALayer?) -> CGFloat {
-        let scale = layer?.contentsScale ?? 1
-        return radius * (scale > 0 ? scale : 1)
-    }
-
     @MainActor
     private func assertGlassVisible(
         _ item: FolderGlassPlateItemView,
@@ -55,8 +50,7 @@ final class BackgroundPlateBlurTests: XCTestCase {
         for layer in targets {
             let depth = filter(named: "plateDepthBlur", on: layer)
             XCTAssertNotNil(depth, file: file, line: line)
-            let scale = layer.contentsScale > 0 ? layer.contentsScale : 1
-            XCTAssertEqual(self.radius(of: depth) ?? -1, expected * scale, accuracy: 0.001, file: file, line: line)
+            XCTAssertEqual(self.radius(of: depth) ?? -1, expected, accuracy: 0.001, file: file, line: line)
         }
     }
 
@@ -138,7 +132,7 @@ final class BackgroundPlateBlurTests: XCTestCase {
         XCTAssertNotNil(edge)
         XCTAssertEqual(
             radius(of: edge) ?? -1,
-            pixelRadius(expectedEdge, on: item.scrollEdgeBlurTargetLayer),
+            expectedEdge,
             accuracy: 0.001
         )
         XCTAssertEqual(item.currentDepthBlurRadius, 0, accuracy: 0.001)
@@ -173,7 +167,7 @@ final class BackgroundPlateBlurTests: XCTestCase {
         assertDepthFilter(radius: 4.25, on: item)
         XCTAssertEqual(
             radius(of: filter(named: "scrollEdgeBlur", on: item.scrollEdgeBlurTargetLayer)) ?? -1,
-            pixelRadius(expectedEdge * 0.5, on: item.scrollEdgeBlurTargetLayer),
+            expectedEdge * 0.5,
             accuracy: 0.001
         )
         assertGlassVisible(item)
@@ -213,7 +207,7 @@ final class BackgroundPlateBlurTests: XCTestCase {
         XCTAssertNil(item.scrollEdgeBlurTargetLayer?.filters)
         XCTAssertNil(item.layer?.filters)
         assertGlassVisible(item)
-        let hostFilter = host.subviews
+        let hostFilter = allSubviews(of: host)
             .compactMap { $0.layer?.filters?.compactMap { $0 as? CIFilter }.first { $0.name == "hostGlassBlur" } }
             .first
         XCTAssertNotNil(hostFilter)
@@ -221,7 +215,7 @@ final class BackgroundPlateBlurTests: XCTestCase {
 
         host.resetSinkTransform()
 
-        XCTAssertNil(host.subviews.first { $0.layer?.filters != nil }?.layer?.filters)
+        XCTAssertNil(allSubviews(of: host).first { $0.layer?.filters != nil }?.layer?.filters)
     }
 
     @MainActor
@@ -502,7 +496,7 @@ extension BackgroundPlateBlurTests {
     }
 
     @MainActor
-    func testDepthAndScrollEdgeFilterRadiiUseEachLayerBackingScale() throws {
+    func testDepthAndScrollEdgeFilterRadiiUsePointsAcrossBackingScales() throws {
         _ = NSApplication.shared
         let item = FolderGlassPlateItemView(frame: CGRect(x: 0, y: 0, width: 104, height: 104))
         let content = try XCTUnwrap(item.scrollEdgeBlurTargetLayer)
@@ -511,14 +505,14 @@ extension BackgroundPlateBlurTests {
         content.contentsScale = 2
         glass.contentsScale = 1
         item.setDepthBlurRadius(8.5)
-        XCTAssertEqual(radius(of: filter(named: "plateDepthBlur", on: content)) ?? -1, 17, accuracy: 0.001)
+        XCTAssertEqual(radius(of: filter(named: "plateDepthBlur", on: content)) ?? -1, 8.5, accuracy: 0.001)
         XCTAssertEqual(radius(of: filter(named: "plateDepthBlur", on: glass)) ?? -1, 8.5, accuracy: 0.001)
 
         item.setScrollEdgeBlurRadius(4)
-        XCTAssertEqual(radius(of: filter(named: "scrollEdgeBlur", on: content)) ?? -1, 8, accuracy: 0.001)
+        XCTAssertEqual(radius(of: filter(named: "scrollEdgeBlur", on: content)) ?? -1, 4, accuracy: 0.001)
         XCTAssertNil(filter(named: "scrollEdgeBlur", on: glass))
 
-        // A backing-scale change must refresh the existing filter radius.
+        // A backing-scale change keeps the filter radius in points.
         content.contentsScale = 1
         item.setDepthBlurRadius(8.5)
         item.setScrollEdgeBlurRadius(4)
@@ -549,7 +543,7 @@ extension BackgroundPlateBlurTests {
 
         host.usesNativeGlassBlur = true
         host.applySinkTransform(CATransform3DIdentity, progress: 1)
-        let filteredHost = try XCTUnwrap(host.subviews.first { $0.layer?.filters != nil })
+        let filteredHost = try XCTUnwrap(allSubviews(of: host).first { $0.layer?.filters != nil })
         XCTAssertTrue(filteredHost.layerUsesCoreImageFilters)
     }
 
@@ -678,20 +672,24 @@ extension BackgroundPlateBlurTests {
         let restored = try XCTUnwrap(renderLayerCAR(layer, size: size))
         XCTAssertTrue(restored == original)
 
-        // The glass outline and the preview must soften together at the top.
+        // Strong scroll blur filters the preview while keeping the live glass visible.
         host.usesWholePlateScrollBlur = true
         host.updateScrollEdgeBlur(header: 86, intensity: 1, offsetY: 0)
-        let atEdge = try XCTUnwrap(renderLayerCAR(layer, size: size))
-        // CARenderer reads back bottom-up. The upper rim should spread
-        // further than the lower rim at the same distance from the plate.
-        XCTAssertGreaterThan(pixel(atEdge, width: 144, x: 16, y: 96).a,
-                             pixel(atEdge, width: 144, x: 16, y: 48).a)
-        XCTAssertGreaterThan(pixel(atEdge, width: 144, x: 16, y: 72).a,
-                             pixel(original, width: 144, x: 16, y: 72).a)
-        let center = luminance(pixel(atEdge, width: 144, x: 72, y: 72))
-        XCTAssertGreaterThan(center, 0)
-        XCTAssertLessThan(center, luminance(pixel(original, width: 144, x: 72, y: 72)))
+        let previewLayer = try XCTUnwrap(item.scrollEdgeBlurTargetLayer)
+        let glass = try XCTUnwrap(allSubviews(of: item).compactMap { $0 as? NSGlassEffectView }.first)
+        XCTAssertNotNil(filter(named: "plateEdge", on: previewLayer))
+        XCTAssertNil(filter(named: "plateEdge", on: glass.layer))
+        XCTAssertFalse(glass.isHidden)
+        XCTAssertEqual(glass.alphaValue, 1, accuracy: 0.001)
+        XCTAssertTrue(
+            glass.layer?.mask is CAGradientLayer || glass.superview?.layer?.mask is CAGradientLayer
+        )
         host.updateScrollEdgeBlur(header: 0, intensity: 0)
+        XCTAssertNil(filter(named: "plateEdge", on: previewLayer))
+        XCTAssertFalse(glass.layer?.mask is CAGradientLayer)
+        XCTAssertFalse(glass.superview?.layer?.mask is CAGradientLayer)
+        XCTAssertEqual(glass.alphaValue, 1, accuracy: 0.001)
+        XCTAssertFalse(glass.isHidden)
         let clear = try XCTUnwrap(renderLayerCAR(layer, size: size))
         XCTAssertTrue(clear == original)
     }

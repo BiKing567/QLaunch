@@ -208,6 +208,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if UserDefaults.standard.object(forKey: HalfScreenPanelMetrics.automaticSizeKey) as? Bool ?? true {
                 return HalfScreenPanelMetrics.automaticFrame(in: visible, minimumHeight: CGFloat(minimumHeight))
             }
+            if let frame = HalfScreenPreferences.resizedFrame(in: visible) {
+                return frame
+            }
             let height = CGFloat(minimumHeight) / max(1, visible.height)
             return HalfScreenPanelMetrics.frame(
                 in: visible,
@@ -256,6 +259,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             container: container,
             metalView: container.metal
         )
+    }
+
+    private func persistHalfScreenResize(size: CGSize, visibleFrame: CGRect) {
+        guard store.panelMode.isHalfScreen else { return }
+        HalfScreenPreferences.saveResizedSize(size, in: visibleFrame)
+        store.syncHalfScreenPreferencesAfterResize()
     }
 
     private func updateSafeInsets(for screen: NSScreen) {
@@ -309,6 +318,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func halfScreenGeometryChanged() {
         // Explicit settings changes (automatic size or fraction sliders)
         // replace any session resize override.
+        if halfScreenSizeSession.requestedSize != nil,
+           HalfScreenPreferences.hasResizedGeometry(),
+           UserDefaults.standard.object(forKey: HalfScreenPanelMetrics.automaticSizeKey) as? Bool == false {
+            return
+        }
         halfScreenSizeSession.reset()
         refreshHalfScreenGeometry()
     }
@@ -396,6 +410,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         host.onTransparentClick = { [weak self] in self?.dismissLaunchpad() }
         host.onHalfScreenResize = { [weak self] size, visibleFrame in
             self?.applyHalfScreenResize(size: size, visibleFrame: visibleFrame)
+        }
+        host.onHalfScreenResizeEnd = { [weak self] size, visibleFrame in
+            self?.persistHalfScreenResize(size: size, visibleFrame: visibleFrame)
         }
         host.allowsHalfScreenResize = { [weak self] in
             guard let self else { return false }

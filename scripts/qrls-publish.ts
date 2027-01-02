@@ -2,9 +2,10 @@
  * 用 QRls 把已签名的 QLaunch 安装包发到 R2（主源），并可选同步到 GitHub。
  * Sparkle 签名与 delta 仍由本仓库 generate_appcast 生成，这里只负责上传和改写 enclosure URL。
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync } from "node:fs";
 import { createPublicKey, verify } from "node:crypto";
-import { basename } from "node:path";
+import { basename, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 
 export interface IFileInput {
@@ -165,6 +166,93 @@ type SparkleSignatures = {
   deltas: Array<{ name: string; edSignature?: string; deltaFromVersion?: string }>;
 };
 
+type PackagedAppInfo = { LSMinimumSystemVersion?: unknown; CFBundleShortVersionString?: unknown };
+
+function runPlistTool(command: string, args: string[], input?: Buffer): Buffer {
+  const result = spawnSync(command, args, { input, maxBuffer: 16 * 1024 * 1024 });
+  if (result.error || result.status !== 0) throw new Error(`无法读取打包 App 信息: ${command}`);
+  return result.stdout;
+}
+
+function parsePackagedInfo(plist: Buffer): PackagedAppInfo {
+  const json = runPlistTool("/usr/bin/plutil", ["-convert", "json", "-o", "-", "-"], plist);
+  try {
+    const info = JSON.parse(json.toString("utf8"));
+    if (!info || typeof info !== "object" || Array.isArray(info)) throw new Error();
+    return info;
+  } catch {
+    throw new Error("无法解析打包 App 的 Info.plist");
+  }
+}
+
+function readZipAppInfo(zipPath: string, appName: string): PackagedAppInfo {
+  if (!/^[A-Za-z0-9_-]+$/.test(appName)) throw new Error("无效的 App 名称");
+  const entry = `${appName}.app/Contents/Info.plist`;
+  const entries = runPlistTool("/usr/bin/unzip", ["-Z1", resolve(zipPath)]).toString("utf8").split(/\r?\n/);
+  if (entries.filter((name) => name === entry).length !== 1) {
+    throw new Error("ZIP 必须包含唯一的 " + entry);
+  }
+  return parsePackagedInfo(runPlistTool("/usr/bin/unzip", ["-p", resolve(zipPath), entry]));
+}
+
+function minimumMacOS(info: PackagedAppInfo): string {
+  const minimum = info.LSMinimumSystemVersion;
+  if (typeof minimum !== "string" || !/^[1-9]\d*(?:\.(?:0|[1-9]\d*)){0,2}$/.test(minimum)) {
+    throw new Error("打包 App 的 LSMinimumSystemVersion 无效");
+  }
+  return minimum;
+}
+
+export function readPackagedMinimumMacOS(zipPath: string, appName: string): string {
+  return minimumMacOS(readZipAppInfo(zipPath, appName));
+}
+
+/** GitHub 优先提供 DMG，标记必须同时适用于 DMG 和 ZIP。 */
+export function validatePackagedApps(zip: PackagedAppInfo, dmg: PackagedAppInfo, version: string): string {
+  const minimum = minimumMacOS(zip);
+  if (minimumMacOS(dmg) !== minimum) throw new Error("DMG 与 ZIP 的最低系统版本不一致");
+  if (!version || zip.CFBundleShortVersionString !== version || dmg.CFBundleShortVersionString !== version) {
+    throw new Error("DMG 或 ZIP 的短版本与发布版本不一致");
+  }
+  return minimum;
+}
+
+function readDmgAppInfo(dmgPath: string, appName: string): PackagedAppInfo {
+  if (!/^[A-Za-z0-9_-]+$/.test(appName)) throw new Error("无效的 App 名称");
+  const directory = mkdtempSync(join(tmpdir(), "qlaunch-dmg-"));
+  const mount = join(directory, "mount");
+  let attached = false;
+  try {
+    mkdirSync(mount);
+    runPlistTool("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, "-plist", resolve(dmgPath)]);
+    attached = true;
+    return parsePackagedInfo(readFileSync(join(mount, `${appName}.app`, "Contents", "Info.plist")));
+  } finally {
+    if (attached) {
+      const detach = spawnSync("/usr/bin/hdiutil", ["detach", mount], { encoding: "utf8" });
+      if (detach.error || detach.status !== 0) {
+        throw new Error(`无法卸载 DMG，请手动卸载 ${mount}`);
+      }
+    }
+    // 只删除空目录，避免在挂载状态下删除卷内文件。
+    if (existsSync(mount)) rmdirSync(mount);
+    rmdirSync(directory);
+  }
+}
+
+/** 发布说明只允许一个与打包 App 一致的独立标记行。 */
+export function withMinimumMacOSMarker(changelog: string, minimum: string): string {
+  const marker = `<!-- qlaunch-min-macos: ${minimum} -->`;
+  const occurrences = changelog.match(/qlaunch-min-macos/gi) ?? [];
+  if (occurrences.length) {
+    if (occurrences.length !== 1 || !changelog.split(/\r?\n/).includes(marker)) {
+      throw new Error("发布说明的 qlaunch-min-macos 标记格式错误或与打包 App 冲突");
+    }
+    return changelog;
+  }
+  return changelog.trimEnd() ? `${changelog.trimEnd()}\n\n${marker}` : marker;
+}
+
 function readSparkleAppcast(appcastPath: string): string {
   if (!existsSync(appcastPath)) {
     throw new Error("缺少 Sparkle appcast: " + appcastPath);
@@ -302,9 +390,15 @@ export async function publishWithQrls(
   }
   const attachments = buildSparkleAttachments(input, signatures);
 
-  const changelog =
-    input.changelog ||
-    (existsSync(input.notesPath) ? readFileSync(input.notesPath, "utf8") : "");
+  const minimum = validatePackagedApps(
+    readZipAppInfo(input.zipPath, input.name),
+    readDmgAppInfo(input.dmgPath, input.name),
+    input.version,
+  );
+  const changelog = withMinimumMacOSMarker(
+    input.changelog || (existsSync(input.notesPath) ? readFileSync(input.notesPath, "utf8") : ""),
+    minimum,
+  );
 
   const qrlsModule = await getQrlsModule();
   if (!qrlsModule?.qrls) {

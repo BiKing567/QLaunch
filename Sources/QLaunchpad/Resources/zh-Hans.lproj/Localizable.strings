@@ -335,3 +335,6 @@
 "settings.panel.grid.rows" = "行数";
 "settings.panel.grid.iconSize" = "图标大小";
 "settings.panel.grid.detail" = "半屏默认 7 × 3、80pt，可自适应调整";
+
+"update.compatibility.noRelease" = "未找到适用于当前 macOS 版本的发布版本。";
+"update.compatibility.invalidMinimum" = "更新包缺少有效的最低 macOS 版本，或当前系统版本不受支持。";

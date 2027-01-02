@@ -185,7 +185,7 @@ final class ScrollBlurTests: XCTestCase {
     let glass = item?.subviews.compactMap { $0 as? NSGlassEffectView }.first
     XCTAssertNotNil(glass)
     host.applySinkTransform(CATransform3DIdentity, progress: 1)
-    let filtered = host.subviews.first { $0.layer?.filters != nil }
+    let filtered = allSubviews(of: host).first { $0.layer?.filters != nil }
     XCTAssertNotNil(filtered)
     XCTAssertFalse(glass?.isHidden ?? true)
     XCTAssertEqual(glass?.frame ?? .zero, item?.bounds ?? .zero)
@@ -253,57 +253,60 @@ final class ScrollBlurTests: XCTestCase {
     XCTAssertEqual(ScrollEdgeBlur.intensity(offset: 1, gridHeight: 300), 1)
   }
 
-  func testNativeScrollMetricsEmptyGridHasNoTravelOrPosition() {
-    let metrics = NativeScrollMetrics(
-      viewport: CGSize(width: 840, height: 600),
-      gridHeight: 300,
-      limit: 0,
-      offset: 0.5
-    )
-    XCTAssertEqual(metrics.travel, 0, accuracy: 0.001)
-    XCTAssertEqual(metrics.position, 0, accuracy: 0.001)
+  func testHalfScreenEmptyGridHasNoVerticalScrollTravel() {
+    let grid = HalfScreenGridMetrics(size: CGSize(width: 840, height: 600))
+    let limit = HalfScreenGridMetrics.limit(
+      count: 0, columns: grid.columns, rows: grid.rows)
+
+    XCTAssertEqual(limit, 0)
+    XCTAssertEqual(grid.scrollViewport, CGRect(origin: .zero, size: grid.size))
   }
 
-  func testNativeScrollMetricsHalfRowTracksHalfScreenGridGeometry() {
+  func testHalfScreenHalfRowScrollMovesGridInsideFixedViewport() {
     let grid = HalfScreenGridMetrics(size: CGSize(width: 840, height: 600))
     let limit = HalfScreenGridMetrics.limit(
       count: 22, columns: grid.columns, rows: grid.rows)
     let halfRow = 0.5 / Double(grid.rows)
-    let metrics = NativeScrollMetrics(
-      viewport: grid.scrollViewport.size,
-      gridHeight: grid.gridHeight,
-      limit: limit,
-      offset: halfRow
-    )
-
-    XCTAssertEqual(metrics.travel, grid.gridHeight * CGFloat(limit), accuracy: 0.001)
-    XCTAssertEqual(metrics.position, grid.gridHeight * CGFloat(halfRow), accuracy: 0.001)
-
     let base = grid.iconCenter(localIndex: 0, page: 0, pageOffset: 0)
     let shifted = grid.iconCenter(localIndex: 0, page: 0, pageOffset: halfRow)
-    XCTAssertEqual(base.y - shifted.y, metrics.position, accuracy: 0.001)
+    let iconRadius = grid.iconSize / 2
+    let shiftedIcon = CGRect(
+      x: shifted.x - iconRadius,
+      y: shifted.y - iconRadius,
+      width: grid.iconSize,
+      height: grid.iconSize
+    )
+
+    XCTAssertEqual(limit, 1.0 / 3, accuracy: 0.001)
+    XCTAssertEqual(
+      base.y - shifted.y,
+      grid.gridHeight * CGFloat(halfRow),
+      accuracy: 0.001
+    )
+    XCTAssertLessThan(shiftedIcon.minY, grid.gridTop)
+    XCTAssertTrue(grid.scrollViewport.contains(shiftedIcon))
   }
 
-  func testNativeScrollMetricsClampsOutOfBoundsOffsets() {
-    let viewport = CGSize(width: 840, height: 600)
-    let gridHeight: CGFloat = 300
-    let limit = 1.0 / 3
-    let travel = gridHeight * CGFloat(limit)
+  func testHalfScreenVerticalScrollLimitCountsOnlyRowsBeyondViewport() {
+    let grid = HalfScreenGridMetrics(size: CGSize(width: 840, height: 600))
 
-    let below = NativeScrollMetrics(
-      viewport: viewport, gridHeight: gridHeight, limit: limit, offset: -0.5)
-    XCTAssertEqual(below.travel, travel, accuracy: 0.001)
-    XCTAssertEqual(below.position, 0, accuracy: 0.001)
-
-    let above = NativeScrollMetrics(
-      viewport: viewport, gridHeight: gridHeight, limit: limit, offset: 2)
-    XCTAssertEqual(above.travel, travel, accuracy: 0.001)
-    XCTAssertEqual(above.position, travel, accuracy: 0.001)
-
-    let negativeLimit = NativeScrollMetrics(
-      viewport: viewport, gridHeight: gridHeight, limit: -1, offset: 0.5)
-    XCTAssertEqual(negativeLimit.travel, 0, accuracy: 0.001)
-    XCTAssertEqual(negativeLimit.position, 0, accuracy: 0.001)
+    XCTAssertEqual(
+      HalfScreenGridMetrics.limit(
+        count: grid.pageCapacity, columns: grid.columns, rows: grid.rows),
+      0
+    )
+    XCTAssertEqual(
+      HalfScreenGridMetrics.limit(
+        count: grid.pageCapacity + 1, columns: grid.columns, rows: grid.rows),
+      1.0 / Double(grid.rows),
+      accuracy: 0.001
+    )
+    XCTAssertEqual(
+      HalfScreenGridMetrics.limit(
+        count: grid.pageCapacity * 2 + 1, columns: grid.columns, rows: grid.rows),
+      1 + 1.0 / Double(grid.rows),
+      accuracy: 0.001
+    )
   }
 
   func testSharedRootLayoutSplitsClearRegionAndSamplingStrip() throws {
@@ -456,6 +459,50 @@ final class ScrollBlurTests: XCTestCase {
   }
 
   @MainActor
+  func testSharedRootMaskIsWhiteAtLowYBlackAtHighYAndContinuous() throws {
+    let view = SharedRootBitmapView(
+      image: makePatternImage(width: 64, height: 600),
+      scale: 2
+    )
+    view.update(header: 86, travel: 100, intensity: 1)
+    let filters = view.stripImageView.layer?.filters ?? []
+    let filter = try XCTUnwrap(filters.compactMap { $0 as? CIFilter }
+      .first { $0.name == "CIMaskedVariableBlur" })
+    let mask = try XCTUnwrap(filter.value(forKey: "inputMask") as? CIImage)
+    let extent = mask.extent.integral
+    XCTAssertGreaterThanOrEqual(extent.width, 3)
+    XCTAssertGreaterThanOrEqual(extent.height, 3)
+
+    let context = CIContext()
+    let x = Int(extent.midX)
+    let lowY = Int(extent.minY) + 1
+    let highY = Int(extent.maxY) - 2
+    let lowPixel = sampleMaskPixel(mask, x: x, y: lowY, context: context)
+    let highPixel = sampleMaskPixel(mask, x: x, y: highY, context: context)
+
+    XCTAssertGreaterThanOrEqual(lowPixel[0], 253, "CI mask low y must be white")
+    XCTAssertLessThanOrEqual(highPixel[0], 2, "CI mask high y must be black")
+
+    let sampleCount = 64
+    let levels = (0...sampleCount).map { index in
+      let y = lowY + (highY - lowY) * index / sampleCount
+      return Int(sampleMaskPixel(mask, x: x, y: y, context: context)[0])
+    }
+    for (previous, next) in zip(levels, levels.dropFirst()) {
+      XCTAssertLessThanOrEqual(
+        next,
+        previous + 1,
+        "CI mask must stay monotonic from white at low y to black at high y"
+      )
+      XCTAssertLessThanOrEqual(
+        previous - next,
+        64,
+        "CI mask must not contain an abrupt luminance discontinuity"
+      )
+    }
+  }
+
+  @MainActor
   func testSharedRootBitmapViewClearsBlurAndRestoresFullBitmapAtZeroIntensity() throws {
     _ = NSApplication.shared
     let scale: CGFloat = 2
@@ -515,6 +562,27 @@ final class ScrollBlurTests: XCTestCase {
     context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
     let data = context.data!.assumingMemoryBound(to: UInt8.self)
     return Array(UnsafeBufferPointer(start: data, count: image.width * image.height * 4))
+  }
+
+  private func sampleMaskPixel(
+    _ mask: CIImage,
+    x: Int,
+    y: Int,
+    context: CIContext
+  ) -> [UInt8] {
+    let bounds = CGRect(x: x, y: y, width: 1, height: 1)
+    var pixel = [UInt8](repeating: 0, count: 4)
+    pixel.withUnsafeMutableBytes { buffer in
+      context.render(
+        mask.cropped(to: bounds),
+        toBitmap: buffer.baseAddress!,
+        rowBytes: 4,
+        bounds: bounds,
+        format: .RGBA8,
+        colorSpace: CGColorSpaceCreateDeviceRGB()
+      )
+    }
+    return pixel
   }
 }
 

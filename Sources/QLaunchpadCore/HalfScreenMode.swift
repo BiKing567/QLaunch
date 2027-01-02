@@ -613,6 +613,8 @@ public enum HalfScreenPreferences {
     public static let canvasKey = "halfScreenInfiniteCanvas"
     public static let widthFractionKey = "halfScreenWidthFraction"
     public static let heightFractionKey = "halfScreenHeightFraction"
+    private static let resizedGeometryKey = "halfScreenResizedGeometry"
+    private static let resizedSizeKey = "halfScreenResizedSize"
     public static let gridColumnsKey = "halfScreenGridColumns"
     public static let gridRowsKey = "halfScreenGridRows"
     public static let gridIconPointSizeKey = "halfScreenGridIconPointSize"
@@ -655,6 +657,7 @@ public enum HalfScreenPreferences {
         _ value: CGFloat,
         defaults: UserDefaults = .standard
     ) {
+        clearResizedGeometry(defaults: defaults)
         defaults.set(
             Double(HalfScreenPanelMetrics.clampedWidthFraction(value)),
             forKey: widthFractionKey
@@ -665,10 +668,87 @@ public enum HalfScreenPreferences {
         _ value: CGFloat,
         defaults: UserDefaults = .standard
     ) {
+        clearResizedGeometry(defaults: defaults)
         defaults.set(
             Double(HalfScreenPanelMetrics.clampedHeightFraction(value)),
             forKey: heightFractionKey
         )
+    }
+
+    private static func clearResizedGeometry(defaults: UserDefaults) {
+        defaults.removeObject(forKey: resizedGeometryKey)
+        defaults.removeObject(forKey: resizedSizeKey)
+    }
+
+    /// Persists the completed size and its screen fractions, and leaves automatic sizing.
+    public static func saveResizedSize(
+        _ size: CGSize,
+        in visibleFrame: CGRect,
+        defaults: UserDefaults = .standard
+    ) {
+        let visible = visibleFrame.standardized
+        guard size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0,
+              visible.width.isFinite, visible.height.isFinite,
+              visible.width > 0, visible.height > 0 else { return }
+        let widthFraction = size.width / visible.width
+        let heightFraction = size.height / visible.height
+        guard widthFraction.isFinite, heightFraction.isFinite,
+              widthFraction > 0, widthFraction <= 1,
+              heightFraction > 0, heightFraction <= 1 else { return }
+        defaults.set(Double(widthFraction), forKey: widthFractionKey)
+        defaults.set(Double(heightFraction), forKey: heightFractionKey)
+        defaults.set([Double(size.width), Double(size.height)], forKey: resizedSizeKey)
+        defaults.set(true, forKey: resizedGeometryKey)
+        defaults.set(false, forKey: HalfScreenPanelMetrics.automaticSizeKey)
+    }
+
+    public static func hasResizedGeometry(
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        defaults.bool(forKey: resizedGeometryKey)
+    }
+
+    /// Restores a completed resize without applying the settings sliders'
+    /// narrower limits or the fixed automatic width cap. Other screens still
+    /// constrain the restored size to their visible area.
+    public static func resizedFrame(
+        in visibleFrame: CGRect,
+        defaults: UserDefaults = .standard
+    ) -> CGRect? {
+        guard hasResizedGeometry(defaults: defaults) else { return nil }
+        let visible = visibleFrame.standardized
+        guard visible.width.isFinite, visible.height.isFinite,
+              visible.width > 0, visible.height > 0,
+              let widthFraction = storedFraction(forKey: widthFractionKey, defaults: defaults),
+              let heightFraction = storedFraction(forKey: heightFractionKey, defaults: defaults)
+        else { return nil }
+        // Keep the original size as the source for every screen. Saving a
+        // constrained size here would lose the aspect ratio on subsequent moves.
+        // Older saves contain only fractions, so retain their original behavior.
+        let savedSize = defaults.array(forKey: resizedSizeKey) as? [Double]
+        let requested: CGSize
+        if let savedSize, savedSize.count == 2,
+           savedSize.allSatisfy({ $0.isFinite && $0 > 0 }) {
+            requested = CGSize(width: savedSize[0], height: savedSize[1])
+        } else {
+            requested = CGSize(
+                width: visible.width * widthFraction,
+                height: visible.height * heightFraction
+            )
+        }
+        let size = HalfScreenPanelMetrics.constrainedPanelSize(requested, in: visible)
+        return HalfScreenPanelMetrics.centeredFrame(for: size, in: visible)
+    }
+
+    private static func storedFraction(
+        forKey key: String,
+        defaults: UserDefaults
+    ) -> CGFloat? {
+        guard let number = defaults.object(forKey: key) as? NSNumber else { return nil }
+        let value = CGFloat(number.doubleValue)
+        guard value.isFinite, value > 0, value <= 1 else { return nil }
+        return value
     }
 
     public static func setGridConfiguration(

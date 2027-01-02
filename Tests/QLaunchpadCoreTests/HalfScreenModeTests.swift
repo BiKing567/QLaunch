@@ -427,4 +427,129 @@ final class HalfScreenModeTests: XCTestCase {
             HalfScreenGridConfiguration(columns: 9, rows: 4, iconPointSize: 96)
         )
     }
+
+    func testCompletedResizePersistsFractionsAndRestoresExactSameScreenSize() throws {
+        let visible = CGRect(x: -1920, y: 120, width: 1440, height: 900)
+        let finalSize = CGSize(width: 360, height: 260)
+        defaults.set(true, forKey: HalfScreenPanelMetrics.automaticSizeKey)
+
+        HalfScreenPreferences.saveResizedSize(finalSize, in: visible, defaults: defaults)
+
+        XCTAssertFalse(defaults.bool(forKey: HalfScreenPanelMetrics.automaticSizeKey))
+        XCTAssertEqual(
+            defaults.double(forKey: HalfScreenPreferences.widthFractionKey),
+            0.25,
+            accuracy: 0.000000000001
+        )
+        XCTAssertEqual(
+            defaults.double(forKey: HalfScreenPreferences.heightFractionKey),
+            260.0 / 900.0,
+            accuracy: 0.000000000001
+        )
+
+        let restored = try XCTUnwrap(HalfScreenPreferences.resizedFrame(
+            in: visible,
+            defaults: defaults
+        ))
+        XCTAssertEqual(restored.width, finalSize.width, accuracy: 0.000001)
+        XCTAssertEqual(restored.height, finalSize.height, accuracy: 0.000001)
+        XCTAssertEqual(restored.midX, visible.midX, accuracy: 0.000001)
+        XCTAssertEqual(restored.midY, visible.midY, accuracy: 0.000001)
+    }
+
+    func testCompletedResizeRestoresSizeBeyondSettingsWidthCap() throws {
+        let visible = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let finalSize = CGSize(width: 1600, height: 640)
+        HalfScreenPreferences.saveResizedSize(finalSize, in: visible, defaults: defaults)
+
+        let restored = try XCTUnwrap(HalfScreenPreferences.resizedFrame(
+            in: visible,
+            defaults: defaults
+        ))
+        XCTAssertEqual(restored.size.width, finalSize.width, accuracy: 0.000001)
+        XCTAssertEqual(restored.size.height, finalSize.height, accuracy: 0.000001)
+        XCTAssertGreaterThan(restored.width, HalfScreenPanelMetrics.maximumWidth)
+    }
+
+    func testSettingsFractionChangeReplacesCompletedResizeGeometry() {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        HalfScreenPreferences.saveResizedSize(
+            CGSize(width: 400, height: 300),
+            in: visible,
+            defaults: defaults
+        )
+
+        HalfScreenPreferences.setHeightFraction(0.45, defaults: defaults)
+
+        XCTAssertNil(HalfScreenPreferences.resizedFrame(in: visible, defaults: defaults))
+        XCTAssertEqual(
+            HalfScreenPreferences.heightFraction(defaults: defaults),
+            0.45,
+            accuracy: 0.000001
+        )
+        let frame = HalfScreenPanelMetrics.frame(
+            in: visible,
+            widthFraction: HalfScreenPreferences.widthFraction(defaults: defaults),
+            heightFraction: HalfScreenPreferences.heightFraction(defaults: defaults)
+        )
+        XCTAssertEqual(frame.width, 1440 * 0.35, accuracy: 0.001)
+        XCTAssertEqual(frame.height, 900 * 0.45, accuracy: 0.001)
+    }
+
+    func testCompletedResizeReconstrainsOnAnotherScreen() throws {
+        let largeScreen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let smallScreen = CGRect(x: 1440, y: 0, width: 760, height: 520)
+        let finalSize = CGSize(width: 1200, height: 600)
+        HalfScreenPreferences.saveResizedSize(finalSize, in: largeScreen, defaults: defaults)
+
+        let restored = try XCTUnwrap(HalfScreenPreferences.resizedFrame(
+            in: smallScreen,
+            defaults: defaults
+        ))
+        XCTAssertEqual(restored.width / restored.height, 2, accuracy: 0.000001)
+        let window = HalfScreenPanelMetrics.windowFrame(for: restored)
+        XCTAssertGreaterThanOrEqual(window.minX, smallScreen.minX - 0.01)
+        XCTAssertGreaterThanOrEqual(window.minY, smallScreen.minY - 0.01)
+        XCTAssertLessThanOrEqual(window.maxX, smallScreen.maxX + 0.01)
+        XCTAssertLessThanOrEqual(window.maxY, smallScreen.maxY + 0.01)
+    }
+
+    func testResizeKeepsOriginalSizeAfterMovingBetweenDifferentScreens() throws {
+        let original = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let narrow = CGRect(x: 1920, y: -200, width: 700, height: 1000)
+        let wide = CGRect(x: -2560, y: 0, width: 2560, height: 900)
+        let size = CGSize(width: 1400, height: 700)
+        HalfScreenPreferences.saveResizedSize(size, in: original, defaults: defaults)
+
+        let constrained = try XCTUnwrap(HalfScreenPreferences.resizedFrame(in: narrow, defaults: defaults))
+        XCTAssertLessThan(constrained.width, size.width)
+        XCTAssertEqual(constrained.width / constrained.height, 2, accuracy: 0.000001)
+        let expanded = try XCTUnwrap(HalfScreenPreferences.resizedFrame(in: wide, defaults: defaults))
+        XCTAssertEqual(expanded.width, size.width, accuracy: 0.000001)
+        XCTAssertEqual(expanded.height, size.height, accuracy: 0.000001)
+        let returned = try XCTUnwrap(HalfScreenPreferences.resizedFrame(in: original, defaults: defaults))
+        XCTAssertEqual(returned.size, size)
+    }
+
+    func testLegacyResizeFractionsStillRestoreWithoutSavedSize() throws {
+        let visible = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+        defaults.set(true, forKey: "halfScreenResizedGeometry")
+        defaults.set(0.5, forKey: HalfScreenPreferences.widthFractionKey)
+        defaults.set(0.4, forKey: HalfScreenPreferences.heightFractionKey)
+
+        let frame = try XCTUnwrap(HalfScreenPreferences.resizedFrame(in: visible, defaults: defaults))
+        XCTAssertEqual(frame.width, 800, accuracy: 0.000001)
+        XCTAssertEqual(frame.height, 400, accuracy: 0.000001)
+    }
+
+    func testManualWidthAndHeightSettingsClearSavedResizeSize() {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        for setFraction in [HalfScreenPreferences.setWidthFraction, HalfScreenPreferences.setHeightFraction] {
+            HalfScreenPreferences.saveResizedSize(CGSize(width: 800, height: 400), in: visible, defaults: defaults)
+            XCTAssertNotNil(defaults.object(forKey: "halfScreenResizedSize"))
+            setFraction(0.5, defaults)
+            XCTAssertNil(defaults.object(forKey: "halfScreenResizedSize"))
+            XCTAssertFalse(HalfScreenPreferences.hasResizedGeometry(defaults: defaults))
+        }
+    }
 }

@@ -13,7 +13,15 @@ def main():
     arguments = parser.parse_args()
     repository = Path(__file__).resolve().parents[1]
     source_directory = repository / "Sources" / "QLaunchpad"
-    worker = (source_directory / "FolderDepthBackdrop.swift").read_text()
+    worker_source = (source_directory / "FolderDepthBackdrop.swift").read_text()
+    imports_end = worker_source.index("enum SplitDepthExperiment")
+    worker_start = worker_source.index("enum FolderDepthBlurSubmissionResult")
+    worker_end = worker_source.index("@MainActor\nenum SplitDepthHierarchy", worker_start)
+    worker = worker_source[:imports_end] + worker_source[worker_start:worker_end]
+    launchpad_source = (source_directory / "LaunchpadUI.swift").read_text()
+    scroll_edge_blur_start = launchpad_source.index("enum ScrollEdgeBlur {")
+    scroll_edge_blur_end = launchpad_source.index("\n}\n", scroll_edge_blur_start) + len("\n}\n")
+    scroll_edge_blur = launchpad_source[scroll_edge_blur_start:scroll_edge_blur_end]
     anchor = "        let blurRadiusPoints: Float = 16.0"
     if worker.count(anchor) != 1:
         raise RuntimeError("The GPU command gate needs to be updated for the current worker.")
@@ -30,7 +38,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="qlaunch-rendering-regression-") as directory:
         temporary = Path(directory).resolve()
         swift_source = temporary / "Regression.swift"
-        swift_source.write_text(worker + "\n" + provider + "\n" + fixture)
+        swift_source.write_text(
+            worker + "\n" + scroll_edge_blur + "\n" + provider + "\n" + fixture
+        )
         executable = temporary / "Regression"
         subprocess.run(
             ["swiftc", "-O", "-parse-as-library", "-swift-version", "5",

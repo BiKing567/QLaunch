@@ -1,7 +1,185 @@
 import AppKit
+import CoreImage
 import Metal
 import MetalPerformanceShaders
 import QuartzCore
+
+enum SplitDepthExperiment {
+    static let environmentKey = "QL_SPLIT_DEPTH"
+
+    static func isEnabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        environment[environmentKey] == "1"
+    }
+
+    static func shouldUse(
+        isHalfScreen: Bool,
+        isQuality: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        isHalfScreen && isQuality && isEnabled(environment: environment)
+    }
+}
+
+enum SplitDepthRoute: Equatable {
+    case legacy
+    case split
+}
+
+enum SplitDepthPhase: Equatable {
+    case idle
+    case legacy
+    case preparing
+    case active
+    case fallback
+}
+
+/// Tracks which half-screen depth route owns the current transition. The old
+/// group stays authoritative until the MPS surface is ready, and every async
+/// result must still match the current generation.
+struct SplitDepthPresentationState: Equatable {
+    private(set) var generation: UInt64 = 0
+    private(set) var route: SplitDepthRoute = .legacy
+    private(set) var phase: SplitDepthPhase = .idle
+    private(set) var progress: CGFloat = 0
+    private(set) var wantsSplit = false
+
+    @discardableResult
+    mutating func begin(splitRequested: Bool) -> UInt64 {
+        generation &+= 1
+        wantsSplit = splitRequested
+        route = .legacy
+        phase = splitRequested ? .preparing : .legacy
+        progress = 0
+        return generation
+    }
+
+    mutating func updateProgress(_ progress: CGFloat) {
+        self.progress = min(1, max(0, progress))
+    }
+
+    @discardableResult
+    mutating func backdropReady(generation: UInt64) -> Bool {
+        guard generation == self.generation,
+              wantsSplit,
+              phase == .preparing else {
+            return false
+        }
+        route = .split
+        phase = .active
+        return true
+    }
+
+    @discardableResult
+    mutating func fail(generation: UInt64) -> Bool {
+        guard generation == self.generation,
+              wantsSplit,
+              phase == .preparing || phase == .active else {
+            return false
+        }
+        route = .legacy
+        phase = .fallback
+        return true
+    }
+
+    @discardableResult
+    mutating func submissionCompleted(
+        generation: UInt64,
+        result: FolderDepthBlurSubmissionResult
+    ) -> Bool {
+        guard result == .failed else { return false }
+        return fail(generation: generation)
+    }
+
+    mutating func reset() {
+        generation &+= 1
+        route = .legacy
+        phase = .idle
+        progress = 0
+        wantsSplit = false
+    }
+}
+
+enum FolderDepthBlurSubmissionResult: Equatable, Sendable {
+    case presented
+    case deferred
+    case failed
+    case stale
+}
+
+enum BackdropBlurMode: Equatable {
+    case legacy
+    case split
+}
+
+enum SplitDepthBlurPolicy {
+    static let maximumCachedKernels = 64
+
+    static func sigma(progress: Float, scale: CGFloat) -> Float {
+        guard progress.isFinite, scale.isFinite, progress > 0, scale > 0 else {
+            return 0
+        }
+        let raw = Float(ScrollEdgeBlur.maximumRadius)
+            * Float(scale)
+            * min(progress, 1)
+        guard raw.isFinite else { return 0 }
+        return normalizedSigma(raw)
+    }
+
+    static func normalizedSigma(_ raw: Float) -> Float {
+        guard raw.isFinite, raw > 0 else { return 0 }
+        guard raw >= 0.5 else { return raw }
+        return (raw * 2).rounded() / 2
+    }
+}
+
+struct SplitDepthBlurKernelKey: Hashable {
+    let deviceID: ObjectIdentifier
+    let sigmaBits: UInt32
+
+    init(deviceID: ObjectIdentifier, sigma: Float) {
+        self.deviceID = deviceID
+        self.sigmaBits = sigma.bitPattern
+    }
+}
+
+struct SplitDepthBlurKernelCache<Value> {
+    private var storage: [SplitDepthBlurKernelKey: Value] = [:]
+    private var recency: [SplitDepthBlurKernelKey] = []
+    let capacity: Int
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+    }
+
+    var count: Int { storage.count }
+
+    mutating func value(forKey key: SplitDepthBlurKernelKey) -> Value? {
+        guard let value = storage[key] else { return nil }
+        markMostRecentlyUsed(key)
+        return value
+    }
+
+    mutating func insert(_ value: Value, forKey key: SplitDepthBlurKernelKey) {
+        storage[key] = value
+        markMostRecentlyUsed(key)
+        while storage.count > capacity, let evicted = recency.first {
+            recency.removeFirst()
+            storage.removeValue(forKey: evicted)
+        }
+    }
+
+    mutating func removeAll(keepingCapacity: Bool = true) {
+        storage.removeAll(keepingCapacity: keepingCapacity)
+        recency.removeAll(keepingCapacity: keepingCapacity)
+    }
+
+    private mutating func markMostRecentlyUsed(_ key: SplitDepthBlurKernelKey) {
+        if let index = recency.firstIndex(of: key) {
+            recency.remove(at: index)
+        }
+        recency.append(key)
+    }
+}
 
 struct UnifiedBackdropBlur: Sendable {
     let startY: CGFloat
@@ -43,13 +221,19 @@ private final class BackdropBlurWorker: @unchecked Sendable {
     private var isBlurInFlight = false
     private var inFlightProgress: Float?
     private var pendingProgress: Float?
+    private var pendingBlurMode: BackdropBlurMode?
+    private var pendingOnSubmission: (@Sendable (UInt64, FolderDepthBlurSubmissionResult) -> Void)?
     private var blurKernels: [Int: MPSImageGaussianBlur] = [:]
+    private var splitBlurKernels = SplitDepthBlurKernelCache<MPSImageGaussianBlur>(
+        capacity: SplitDepthBlurPolicy.maximumCachedKernels
+    )
     private var activeGeneration: UInt64 = 0
 
     private struct PrewarmKey: Equatable {
         let deviceID: ObjectIdentifier
         let scale: CGFloat
         let pixelFormat: MTLPixelFormat
+        let blurMode: BackdropBlurMode
     }
     private var lastPrewarmKey: PrewarmKey?
 
@@ -57,6 +241,8 @@ private final class BackdropBlurWorker: @unchecked Sendable {
         queue.async {
             self.activeGeneration = generation
             self.pendingProgress = nil
+            self.pendingBlurMode = nil
+            self.pendingOnSubmission = nil
             self.inFlightProgress = nil
             self.isBlurInFlight = false
         }
@@ -65,6 +251,7 @@ private final class BackdropBlurWorker: @unchecked Sendable {
     func purgeKernels() {
         queue.async {
             self.blurKernels.removeAll(keepingCapacity: true)
+            self.splitBlurKernels.removeAll(keepingCapacity: true)
             self.lastPrewarmKey = nil
         }
     }
@@ -79,20 +266,42 @@ private final class BackdropBlurWorker: @unchecked Sendable {
         return blur
     }
 
+    private func splitBlurKernel(device: MTLDevice, sigma: Float) -> MPSImageGaussianBlur {
+        let key = SplitDepthBlurKernelKey(
+            deviceID: ObjectIdentifier(device),
+            sigma: sigma
+        )
+        if let cached = splitBlurKernels.value(forKey: key) {
+            return cached
+        }
+        let blur = MPSImageGaussianBlur(device: device, sigma: sigma)
+        splitBlurKernels.insert(blur, forKey: key)
+        return blur
+    }
+
     func prewarmKernels(
         device: MTLDevice,
         commandQueue: MTLCommandQueue? = nil,
         scale: CGFloat,
-        pixelFormat: MTLPixelFormat = .rgba16Float
+        pixelFormat: MTLPixelFormat = .rgba16Float,
+        blurMode: BackdropBlurMode = .legacy
     ) {
         let key = PrewarmKey(
             deviceID: ObjectIdentifier(device),
             scale: scale,
-            pixelFormat: pixelFormat
+            pixelFormat: pixelFormat,
+            blurMode: blurMode
         )
         queue.async { [weak self] in
             guard let self else { return }
-            if self.lastPrewarmKey == key && !self.blurKernels.isEmpty {
+            let hasCachedKernels: Bool
+            switch blurMode {
+            case .legacy:
+                hasCachedKernels = !self.blurKernels.isEmpty
+            case .split:
+                hasCachedKernels = self.splitBlurKernels.count > 0
+            }
+            if self.lastPrewarmKey == key && hasCachedKernels {
                 return
             }
             self.lastPrewarmKey = key
@@ -111,8 +320,15 @@ private final class BackdropBlurWorker: @unchecked Sendable {
 
             for step in 1...10 {
                 let p = Float(step) / 10.0
-                let sigma = blurRadius * Float(scale) * p
-                let blur = self.blurKernel(device: device, sigma: sigma)
+                let blur: MPSImageGaussianBlur
+                switch blurMode {
+                case .legacy:
+                    let sigma = blurRadius * Float(scale) * p
+                    blur = self.blurKernel(device: device, sigma: sigma)
+                case .split:
+                    let sigma = SplitDepthBlurPolicy.sigma(progress: p, scale: scale)
+                    blur = self.splitBlurKernel(device: device, sigma: sigma)
+                }
                 if let dummySrc, let dummyDst, let cb {
                     blur.encode(commandBuffer: cb, sourceTexture: dummySrc, destinationTexture: dummyDst)
                 }
@@ -129,24 +345,27 @@ private final class BackdropBlurWorker: @unchecked Sendable {
         metalLayer: CAMetalLayer,
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
-        onSubmission: (@Sendable (UInt64, Bool) -> Void)? = nil
+        blurMode: BackdropBlurMode = .legacy,
+        onSubmission: (@Sendable (UInt64, FolderDepthBlurSubmissionResult) -> Void)? = nil
     ) {
         queue.async {
             guard generation == self.activeGeneration else {
-                onSubmission?(generation, false)
+                onSubmission?(generation, .stale)
                 return
             }
             if self.isBlurInFlight {
                 if let inFlight = self.inFlightProgress, abs(inFlight - progress) <= 0.0001 {
-                    onSubmission?(generation, false)
+                    onSubmission?(generation, .deferred)
                     return
                 }
                 if let pending = self.pendingProgress, abs(pending - progress) <= 0.0001 {
-                    onSubmission?(generation, false)
+                    onSubmission?(generation, .deferred)
                     return
                 }
                 self.pendingProgress = progress
-                onSubmission?(generation, false)
+                self.pendingBlurMode = blurMode
+                self.pendingOnSubmission = onSubmission
+                onSubmission?(generation, .deferred)
                 return
             }
             self.isBlurInFlight = true
@@ -159,6 +378,7 @@ private final class BackdropBlurWorker: @unchecked Sendable {
                 metalLayer: metalLayer,
                 device: device,
                 commandQueue: commandQueue,
+                blurMode: blurMode,
                 onSubmission: onSubmission
             )
         }
@@ -172,10 +392,11 @@ private final class BackdropBlurWorker: @unchecked Sendable {
         metalLayer: CAMetalLayer,
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
-        onSubmission: (@Sendable (UInt64, Bool) -> Void)? = nil
+        blurMode: BackdropBlurMode,
+        onSubmission: (@Sendable (UInt64, FolderDepthBlurSubmissionResult) -> Void)? = nil
     ) {
         guard generation == self.activeGeneration else {
-            onSubmission?(generation, false)
+            onSubmission?(generation, .stale)
             return
         }
 
@@ -184,12 +405,20 @@ private final class BackdropBlurWorker: @unchecked Sendable {
             isBlurInFlight = false
             inFlightProgress = nil
             pendingProgress = nil
-            onSubmission?(generation, false)
+            pendingBlurMode = nil
+            pendingOnSubmission = nil
+            onSubmission?(generation, .failed)
             return
         }
 
-        let blurRadiusPoints: Float = 16.0
-        let sigma = blurRadiusPoints * Float(scale) * progress
+        let sigma: Float
+        switch blurMode {
+        case .legacy:
+            let blurRadiusPoints: Float = 16.0
+            sigma = blurRadiusPoints * Float(scale) * progress
+        case .split:
+            sigma = SplitDepthBlurPolicy.sigma(progress: progress, scale: scale)
+        }
 
         if sigma < 0.2 {
             if let blit = commandBuffer.makeBlitCommandEncoder() {
@@ -207,13 +436,21 @@ private final class BackdropBlurWorker: @unchecked Sendable {
                 blit.endEncoding()
             }
         } else {
-            let blur = blurKernel(device: device, sigma: sigma)
+            let blur: MPSImageGaussianBlur
+            switch blurMode {
+            case .legacy:
+                blur = blurKernel(device: device, sigma: sigma)
+            case .split:
+                blur = splitBlurKernel(device: device, sigma: sigma)
+            }
             blur.encode(commandBuffer: commandBuffer, sourceTexture: rawTex, destinationTexture: drawable.texture)
         }
 
         commandBuffer.present(drawable)
         commandBuffer.addCompletedHandler { [weak self] _ in
-            onSubmission?(generation, true)
+            let result: FolderDepthBlurSubmissionResult =
+                commandBuffer.status == .completed ? .presented : .failed
+            onSubmission?(generation, result)
             guard let self else { return }
             self.queue.async {
                 guard generation == self.activeGeneration else { return }
@@ -221,6 +458,10 @@ private final class BackdropBlurWorker: @unchecked Sendable {
                 self.inFlightProgress = nil
                 if let nextProgress = self.pendingProgress {
                     self.pendingProgress = nil
+                    let nextBlurMode = self.pendingBlurMode ?? blurMode
+                    self.pendingBlurMode = nil
+                    let nextSubmission = self.pendingOnSubmission
+                    self.pendingOnSubmission = nil
                     self.isBlurInFlight = true
                     self.inFlightProgress = nextProgress
                     self.executeBlur(
@@ -230,12 +471,49 @@ private final class BackdropBlurWorker: @unchecked Sendable {
                         rawTex: rawTex,
                         metalLayer: metalLayer,
                         device: device,
-                        commandQueue: commandQueue
+                        commandQueue: commandQueue,
+                        blurMode: nextBlurMode,
+                        onSubmission: nextSubmission
                     )
+                } else {
+                    self.pendingBlurMode = nil
+                    self.pendingOnSubmission = nil
                 }
             }
         }
         commandBuffer.commit()
+    }
+}
+
+@MainActor
+enum SplitDepthHierarchy {
+    static func install(
+        split: Bool,
+        surface: NSView,
+        depthGroup: FolderDepthGroup,
+        folderGroup: FolderGlassHostView,
+        backdrop: FolderDepthBackdropView
+    ) {
+        withoutImplicitAnimations {
+            if depthGroup.superview !== surface {
+                surface.addSubview(depthGroup)
+            }
+            if split {
+                if folderGroup.superview !== depthGroup {
+                    depthGroup.addSubview(folderGroup)
+                }
+                if backdrop.superview !== surface {
+                    surface.addSubview(backdrop, positioned: .below, relativeTo: depthGroup)
+                }
+            } else {
+                if folderGroup.superview !== depthGroup {
+                    depthGroup.addSubview(folderGroup)
+                }
+                if backdrop.superview !== depthGroup {
+                    depthGroup.addSubview(backdrop)
+                }
+            }
+        }
     }
 }
 
@@ -251,6 +529,7 @@ private final class BackdropBlurWorker: @unchecked Sendable {
 @MainActor
 final class FolderDepthBackdropView: NSView {
     private let containerLayer = CALayer()
+    private let sharpFallbackLayer = CALayer()
     private let metalLayer = CAMetalLayer()
 
     private var rawTexture: MTLTexture?
@@ -260,7 +539,10 @@ final class FolderDepthBackdropView: NSView {
     private var currentScale: CGFloat = 2.0
     private var verticalOverscan: CGFloat = 0
     private var depthHandledByParent = false
+    private var blurMode: BackdropBlurMode = .legacy
     private var revealPolicy = FolderDepthRevealPolicy()
+    private var presentationGeneration: UInt64 = 0
+    private(set) var depthProgress: CGFloat = 0
 
     /// The receding root is scaled to 85% and translated 22pt. Allocate
     /// enough source content to cover that exposed region plus the 3σ
@@ -271,18 +553,26 @@ final class FolderDepthBackdropView: NSView {
     }
 
     var onReadyChange: (@MainActor (Bool) -> Void)?
+    var onSubmissionResult: (
+        @MainActor (UInt64, FolderDepthBlurSubmissionResult, CGFloat) -> Void
+    )?
     private(set) var isReady = false
     private(set) var isBaking = false
     private(set) var bakeFailed = false
+    var usesInternalMPSBlur: Bool { !depthHandledByParent }
+    var currentPresentationGeneration: UInt64 { presentationGeneration }
 
     private let worker = BackdropBlurWorker()
     private var generation: UInt64 = 0
     private var lastScheduledWorkerProgress: Float?
 
+    var currentBakeGeneration: UInt64 { generation }
+
     private struct BackdropPrewarmKey: Equatable {
         let deviceID: ObjectIdentifier
         let scale: CGFloat
         let pixelFormat: MTLPixelFormat
+        let blurMode: BackdropBlurMode
     }
     private var lastPrewarmKey: BackdropPrewarmKey?
 
@@ -317,11 +607,14 @@ final class FolderDepthBackdropView: NSView {
         let center = CGPoint(x: rect.midX, y: rect.midY)
         containerLayer.bounds = rect
         containerLayer.position = center
-        metalLayer.bounds = CGRect(x: 0, y: 0, width: rect.width,
+        let contentBounds = CGRect(x: 0, y: 0, width: rect.width,
                                    height: rect.height + 2 * verticalOverscan)
+        metalLayer.bounds = contentBounds
+        sharpFallbackLayer.bounds = contentBounds
         // The enlarged source is centered on the same logical viewport.
         // Its top is -overscan and the sink pivot does not move.
         metalLayer.position = center
+        sharpFallbackLayer.position = center
     }
 
     private func pixelDimensions(for boundsSize: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
@@ -338,6 +631,8 @@ final class FolderDepthBackdropView: NSView {
             isReady = false
             isHidden = true
             containerLayer.opacity = 0
+            metalLayer.isHidden = false
+            sharpFallbackLayer.isHidden = true
         }
         isBaking = false
         bakeFailed = true
@@ -359,6 +654,10 @@ final class FolderDepthBackdropView: NSView {
 
         containerLayer.masksToBounds = false
         containerLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        sharpFallbackLayer.isOpaque = false
+        sharpFallbackLayer.masksToBounds = false
+        sharpFallbackLayer.contentsGravity = .resize
+        sharpFallbackLayer.isHidden = true
 
         metalLayer.isOpaque = false
         applyLayerConfiguration()
@@ -368,6 +667,7 @@ final class FolderDepthBackdropView: NSView {
         metalLayer.presentsWithTransaction = false
         metalLayer.masksToBounds = false
 
+        containerLayer.addSublayer(sharpFallbackLayer)
         containerLayer.addSublayer(metalLayer)
         layer?.addSublayer(containerLayer)
 
@@ -429,12 +729,19 @@ final class FolderDepthBackdropView: NSView {
     }
 
     /// Prewarms Gaussian blur shaders ahead of time without pre-allocating full-screen surfaces.
-    func prewarm(device: MTLDevice, commandQueue: MTLCommandQueue, boundsSize _: CGSize, scale: CGFloat) {
+    func prewarm(
+        device: MTLDevice,
+        commandQueue: MTLCommandQueue,
+        boundsSize _: CGSize,
+        scale: CGFloat,
+        blurMode: BackdropBlurMode = .legacy
+    ) {
         let format = targetPixelFormat()
         let key = BackdropPrewarmKey(
             deviceID: ObjectIdentifier(device),
             scale: scale,
-            pixelFormat: format
+            pixelFormat: format,
+            blurMode: blurMode
         )
         if lastPrewarmKey == key {
             return
@@ -450,7 +757,8 @@ final class FolderDepthBackdropView: NSView {
             device: device,
             commandQueue: commandQueue,
             scale: scale,
-            pixelFormat: format
+            pixelFormat: format,
+            blurMode: blurMode
         )
     }
 
@@ -463,6 +771,9 @@ final class FolderDepthBackdropView: NSView {
         initialProgress: CGFloat = 0.0,
         verticalOverscan: CGFloat = 0,
         depthHandledByParent: Bool = false,
+        defersReveal: Bool = false,
+        submissionToken: UInt64 = 0,
+        blurMode: BackdropBlurMode = .legacy,
         renderPass: (MTLCommandBuffer, MTLTexture) -> Void
     ) {
         self.device = device
@@ -470,6 +781,9 @@ final class FolderDepthBackdropView: NSView {
         self.currentScale = scale
         self.verticalOverscan = max(0, verticalOverscan)
         self.depthHandledByParent = depthHandledByParent
+        self.blurMode = blurMode
+        self.presentationGeneration = submissionToken
+        self.depthProgress = min(1, max(0, initialProgress))
         applyLayerConfiguration()
         generation &+= 1
         let currentGen = generation
@@ -526,7 +840,7 @@ final class FolderDepthBackdropView: NSView {
         // Already-open / non-animated backgrounds are baked at their final
         // progress and must become visible as soon as the bake completes even
         // if no transition tick calls updateProgress.
-        if initialProgress >= 1 {
+        if initialProgress >= 1, !defersReveal {
             revealPolicy.reveal()
         }
         isBaking = true
@@ -544,34 +858,64 @@ final class FolderDepthBackdropView: NSView {
             metalLayer: metalLayer,
             device: device,
             commandQueue: commandQueue,
-            onSubmission: { [weak self] gen, success in
+            blurMode: blurMode,
+            onSubmission: { [weak self] gen, result in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard gen == self.generation else { return }
-                    if success {
-                        self.isBaking = false
-                        self.isReady = true
-                        self.bakeFailed = false
-                        self.withoutImplicitAnimations {
-                            self.isHidden = false
-                            self.containerLayer.opacity = self.revealPolicy.contentOpacity(
-                                isReady: true,
-                                isHidden: false
-                            )
-                        }
-                        self.onReadyChange?(true)
-                    } else if keepVisible {
-                        // Keep the previous presented depth surface rather than
-                        // blanking the open folder background on a failed rebake.
-                        self.isBaking = false
-                        self.bakeFailed = true
-                        self.onReadyChange?(false)
-                    } else {
-                        self.failBake()
-                    }
+                    self?.applySubmissionResult(
+                        workerGeneration: gen,
+                        submissionToken: submissionToken,
+                        result: result,
+                        progress: initialProgress,
+                        keepVisible: keepVisible
+                    )
                 }
             }
         )
+    }
+
+    func applySubmissionResult(
+        workerGeneration: UInt64,
+        submissionToken: UInt64,
+        result: FolderDepthBlurSubmissionResult,
+        progress: CGFloat,
+        keepVisible: Bool
+    ) {
+        guard workerGeneration == generation else { return }
+        onSubmissionResult?(submissionToken, result, progress)
+        // A failure callback can install the parent-blur fallback and advance
+        // this generation. Do not continue into local failure cleanup after a
+        // newer presentation state has taken ownership of the layers.
+        guard workerGeneration == generation else { return }
+
+        switch result {
+        case .presented:
+            isBaking = false
+            isReady = true
+            bakeFailed = false
+            withoutImplicitAnimations {
+                sharpFallbackLayer.isHidden = true
+                sharpFallbackLayer.contents = nil
+                metalLayer.isHidden = false
+                isHidden = false
+                containerLayer.opacity = revealPolicy.contentOpacity(
+                    isReady: true,
+                    isHidden: false
+                )
+            }
+            onReadyChange?(true)
+        case .failed:
+            if keepVisible {
+                // Keep the previous presented depth surface rather than
+                // blanking the open folder background on a failed rebake.
+                isBaking = false
+                bakeFailed = true
+                onReadyChange?(false)
+            } else {
+                failBake()
+            }
+        case .deferred, .stale:
+            break
+        }
     }
 
     /// Canonical sink transform calculation shared across backdrop and background folder views.
@@ -589,10 +933,13 @@ final class FolderDepthBackdropView: NSView {
 
     /// Updates the depth backdrop animation progress (0 = fully closed/resting root, 1 = fully open folder).
     func updateProgress(_ progress: CGFloat) {
+        let clampedProgress = min(1, max(0, progress))
+        depthProgress = clampedProgress
         guard isReady || isBaking else { return }
 
         revealPolicy.reveal()
-        let local = min(max(progress, 0), 1)
+        let local = clampedProgress
+        let token = presentationGeneration
 
         let targetProgress = Float(local)
         if !depthHandledByParent,
@@ -606,15 +953,103 @@ final class FolderDepthBackdropView: NSView {
                 rawTex: rawTex,
                 metalLayer: metalLayer,
                 device: device,
-                commandQueue: commandQueue
+                commandQueue: commandQueue,
+                blurMode: blurMode,
+                onSubmission: { [weak self] gen, result in
+                    Task { @MainActor [weak self] in
+                        guard let self, gen == self.generation else { return }
+                        self.onSubmissionResult?(token, result, local)
+                    }
+                }
             )
         }
 
         let sink = Self.sinkTransform(progress: progress)
-        withoutImplicitAnimations {
-            containerLayer.transform = sink.transform
-            containerLayer.opacity = 1.0
+        let transformChanged = !CATransform3DEqualToTransform(containerLayer.transform, sink.transform)
+        let opacityChanged = containerLayer.opacity != 1.0
+        if transformChanged || opacityChanged {
+            withoutImplicitAnimations {
+                if transformChanged {
+                    containerLayer.transform = sink.transform
+                }
+                if opacityChanged {
+                    containerLayer.opacity = 1.0
+                }
+            }
         }
+    }
+
+    var isShowingSharpBitmapFallback: Bool {
+        isReady && !sharpFallbackLayer.isHidden && sharpFallbackLayer.contents != nil
+    }
+
+    private func makeSharpBitmap() -> CGImage? {
+        guard let rawTexture,
+              let commandQueue,
+              let colorSpace = targetColorSpace() else {
+            return nil
+        }
+        let options: [CIImageOption: Any] = [
+            .colorSpace: colorSpace
+        ]
+        guard let input = CIImage(mtlTexture: rawTexture, options: options) else {
+            return nil
+        }
+        let oriented = input.oriented(.downMirrored)
+        let context = CIContext(mtlCommandQueue: commandQueue, options: [
+            .cacheIntermediates: false,
+            .workingColorSpace: colorSpace
+        ])
+        let format: CIFormat = rawTexture.pixelFormat == .rgba16Float ? .RGBAh : .RGBA8
+        return context.createCGImage(
+            oriented,
+            from: oriented.extent,
+            format: format,
+            colorSpace: colorSpace
+        )
+    }
+
+    /// Restores the already-rendered sharp root bitmap when MPS blur fails.
+    /// The containing old group then applies its CI blur at the live progress,
+    /// so the fallback cannot stack MPS and CI on the same pixels.
+    @discardableResult
+    func restoreSharpBitmapForParentBlur(progress: CGFloat) -> Bool {
+        generation &+= 1
+        worker.reset(generation: generation)
+        depthHandledByParent = true
+        lastScheduledWorkerProgress = nil
+        isBaking = false
+
+        guard let sharpImage = makeSharpBitmap() else {
+            revealPolicy.hide()
+            withoutImplicitAnimations {
+                isReady = false
+                isHidden = true
+                metalLayer.isHidden = true
+                sharpFallbackLayer.isHidden = true
+                sharpFallbackLayer.contents = nil
+                containerLayer.opacity = 0
+            }
+            bakeFailed = true
+            return false
+        }
+
+        revealPolicy.reveal()
+        bakeFailed = true
+        let local = min(max(progress, 0), 1)
+        depthProgress = local
+        let sink = Self.sinkTransform(progress: local)
+        withoutImplicitAnimations {
+            sharpFallbackLayer.contents = sharpImage
+            sharpFallbackLayer.contentsScale = currentScale
+            sharpFallbackLayer.isHidden = false
+            metalLayer.isHidden = true
+            isReady = true
+            isHidden = false
+            containerLayer.transform = sink.transform
+            containerLayer.opacity = 1
+        }
+        return true
     }
 
     /// Synchronously hides the backdrop layers in the current transaction.
@@ -624,6 +1059,9 @@ final class FolderDepthBackdropView: NSView {
             isHidden = true
             containerLayer.transform = CATransform3DIdentity
             containerLayer.opacity = 0
+            sharpFallbackLayer.isHidden = true
+            sharpFallbackLayer.contents = nil
+            metalLayer.isHidden = false
         }
     }
 
@@ -632,9 +1070,13 @@ final class FolderDepthBackdropView: NSView {
         rawTexture = nil
         lastScheduledWorkerProgress = nil
         depthHandledByParent = false
+        depthProgress = 0
         verticalOverscan = 0
         withoutImplicitAnimations {
             metalLayer.drawableSize = CGSize(width: 1, height: 1)
+            sharpFallbackLayer.contents = nil
+            sharpFallbackLayer.isHidden = true
+            metalLayer.isHidden = false
         }
     }
 

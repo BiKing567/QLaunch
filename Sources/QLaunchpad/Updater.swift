@@ -41,7 +41,7 @@ final class Updater: ObservableObject {
     }
 
     var currentVersionString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.6"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.6.1"
     }
 
     private(set) var backgroundTimer: Timer?
@@ -124,22 +124,26 @@ final class Updater: ObservableObject {
                     return
                 }
 
-                // 过滤草稿；稳定版用户默认跳过预发布版本，预发布测试用户仍可接收。
+                // 自动检查和手动检查使用相同的系统兼容性筛选。
                 let allowPrerelease = currentVersionString.contains("-")
-                let validReleases = jsonArray.filter { release in
-                    guard (release["draft"] as? Bool) != true else { return false }
-                    return allowPrerelease || (release["prerelease"] as? Bool) != true
-                }
-                guard let latest = validReleases.first else {
+                guard let latest = UpdateCompatibility.selectRelease(
+                    jsonArray,
+                    allowPrerelease: allowPrerelease,
+                    system: ProcessInfo.processInfo.operatingSystemVersion
+                ) else {
                     if !isBackground {
-                        showUpToDateAlert()
+                        showAlert(
+                            title: L10n.tr("about.updates"),
+                            message: Self.compatibilityMessage(.noRelease),
+                            style: .informational
+                        )
                     }
                     return
                 }
 
                 let tagName = latest["tag_name"] as? String ?? ""
                 let releaseName = latest["name"] as? String ?? tagName
-                let body = latest["body"] as? String ?? ""
+                let body = UpdateCompatibility.displayNotes(latest["body"] as? String ?? "")
                 let htmlURL = latest["html_url"] as? String ?? Self.releasesWebURL
 
                 // 优先查找 .dmg 或 .zip 安装资产
@@ -379,6 +383,18 @@ final class Updater: ObservableObject {
         NSError(domain: "InAppUpdate", code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    private enum CompatibilityMessage {
+        case noRelease
+        case invalidMinimum
+    }
+
+    nonisolated private static func compatibilityMessage(_ message: CompatibilityMessage) -> String {
+        switch message {
+        case .noRelease: return L10n.tr("update.compatibility.noRelease")
+        case .invalidMinimum: return L10n.tr("update.compatibility.invalidMinimum")
+        }
+    }
+
     nonisolated private static func verifyCodeSeal(at bundleURL: URL) throws {
         let (status, output) = try runCommand(
             "/usr/bin/codesign",
@@ -401,6 +417,11 @@ final class Updater: ObservableObject {
               let plistData = try? Data(contentsOf: infoPlistURL),
               let plist = (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any] else {
             throw updateError(5, "更新包结构错误，缺少或无法解析 Info.plist")
+        }
+
+        guard let minimum = plist["LSMinimumSystemVersion"] as? String,
+              UpdateCompatibility.supports(minimum, system: ProcessInfo.processInfo.operatingSystemVersion) else {
+            throw updateError(15, compatibilityMessage(.invalidMinimum))
         }
 
         // 2. CFBundleIdentifier 匹配校验

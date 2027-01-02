@@ -335,3 +335,6 @@
 "settings.panel.grid.rows" = "Rows";
 "settings.panel.grid.iconSize" = "Icon Size";
 "settings.panel.grid.detail" = "Half screen defaults to 7 × 3 at 80pt and adapts when adjusted";
+
+"update.compatibility.noRelease" = "No release compatible with this macOS version was found.";
+"update.compatibility.invalidMinimum" = "The update has no valid minimum macOS version or does not support this system.";

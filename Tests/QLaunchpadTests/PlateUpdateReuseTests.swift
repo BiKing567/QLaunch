@@ -57,7 +57,7 @@ final class PlateUpdateReuseTests: XCTestCase {
             at: movedRect.midY - 20,
             header: 86,
             intensity: 1
-        ) * max(layer.contentsScale, 1)
+        )
         XCTAssertEqual(appliedRadius, expectedRadius, accuracy: 0.01)
 
         host.update(plates: [makePlate(rect: movedRect, alpha: 0)], removeUnused: true)

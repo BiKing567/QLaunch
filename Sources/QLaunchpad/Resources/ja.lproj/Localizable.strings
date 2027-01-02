@@ -335,3 +335,6 @@
 "settings.panel.grid.rows" = "行数";
 "settings.panel.grid.iconSize" = "アイコンサイズ";
 "settings.panel.grid.detail" = "ハーフ画面は既定で7 × 3、80ptで、調整に合わせて自動適応します";
+
+"update.compatibility.noRelease" = "現在の macOS に対応するリリースが見つかりませんでした。";
+"update.compatibility.invalidMinimum" = "更新パッケージの最低 macOS バージョンが無効か、現在のシステムが非対応です。";

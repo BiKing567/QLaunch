@@ -376,6 +376,7 @@ extension LaunchpadMetalView {
 
         if let pending = pendingFolderOpen {
             if nextFolderID == nil {
+                folderTransitionGeneration &+= 1
                 pendingFolderOpen = nil
                 currentPageOffset = pending.rootPageOffset
                 frozenPageOffset = pending.rootPageOffset
@@ -594,7 +595,10 @@ extension LaunchpadMetalView {
             duration: folderOpenDuration,
             startProgress: 0,
             targetProgress: 1,
-            progress: 0
+            progress: 0,
+            attemptsBackgroundMotionComposite: IconRenderQuality.current != .quality,
+            refreshesBackgroundPlatesBeforeComposite:
+                isSharedRootDocumentActive || hasPendingSharedRootHandoff
         )
         folderTransitionGeneration &+= 1
         disarmFolderTransitionPresentationGate()
@@ -658,7 +662,8 @@ extension LaunchpadMetalView {
             duration: folderCloseDuration,
             startProgress: 1,
             targetProgress: 0,
-            progress: 1
+            progress: 1,
+            attemptsBackgroundMotionComposite: IconRenderQuality.current != .quality
         )
         folderTransitionGeneration &+= 1
         disarmFolderTransitionPresentationGate()
@@ -750,8 +755,129 @@ extension LaunchpadMetalView {
         )
     }
 
-    func tickFolderTransition(now: CFTimeInterval) {
+    private func folderTransitionRootBackgroundPlates(
+        for transition: FolderTransition,
+        now: CFTimeInterval
+    ) -> [FolderPlateModel] {
+        let layoutPreset = GridLayoutPreset.current
+        let metrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
+        let rootCapacity = metrics.verticalGrid?.pageCapacity
+            ?? (layoutPreset.columns * layoutPreset.exportedRows(itemCount: transition.rootItems.count))
+        var style = GridDrawStyle(
+            recedeTowardCenter: 1,
+            extraAlpha: 1,
+            extraIconScale: 1,
+            suppressPerIconMotion: true,
+            hiddenIDs: [transition.folderID],
+            hideLabels: true,
+            overridePageCapacity: rootCapacity,
+            onlyFolderPlates: true
+        )
+        if layoutPreset.isInfiniteCanvas {
+            style.restCanvas = (
+                InfiniteCanvasMetrics(
+                    size: bounds.size,
+                    itemCount: transition.rootItems.count,
+                    adaptsToItemCount: transition.rootCanvasAdaptive,
+                    maximumScale: layoutPreset.infiniteCanvasMaximumScale,
+                    safeInsets: store.safeInsets
+                ),
+                transition.rootCanvasScale,
+                transition.rootCanvasPan
+            )
+        }
+
+        var iconDrawTextures: [MTLTexture] = []
+        var iconDrawNextTextures: [MTLTexture] = []
+        var iconSprites: [SpriteInstance] = []
+        var labelsBySheet: [[SpriteInstance]] = []
+        var plates: [FolderPlateModel] = []
+        let viewport = CGRect(origin: .zero, size: bounds.size)
+        _ = buildGrid(
+            items: transition.rootItems,
+            pageOffset: transition.rootPageOffset,
+            alphaScale: 1,
+            now: now,
+            metrics: metrics,
+            midX: bounds.midX,
+            midY: bounds.midY,
+            iconDrawTextures: &iconDrawTextures,
+            iconDrawNextTextures: &iconDrawNextTextures,
+            iconSprites: &iconSprites,
+            labelsBySheet: &labelsBySheet,
+            folderPlates: &plates,
+            style: style
+        )
+        return plates.filter { plate in
+            !plate.id.hasPrefix("opened-folder")
+                && !plate.isIsolated
+                && plate.id != transition.folderID
+                && plate.previewVisible
+                && plate.rect.width >= 1
+                && plate.rect.height >= 1
+                && plate.alpha > 0.005
+                && plate.rect.insetBy(dx: -32, dy: -32).intersects(viewport)
+        }
+    }
+
+    func prepareFolderTransitionBackgroundCompositeIfNeeded(
+        now: CFTimeInterval
+    ) {
         guard var transition = folderTransition else { return }
+        let quality = IconRenderQuality.current
+        if folderCoordinator?.hasMotionComposite == true {
+            if quality != .quality {
+                transition.attemptsBackgroundMotionComposite = true
+                transition.didAttemptBackgroundMotionComposite = true
+                transition.usesBackgroundMotionComposite = true
+                folderTransition = transition
+            }
+            return
+        }
+
+        let usesDepthBackedQualityClose = quality == .quality
+            && transition.direction == .closing
+            && folderCoordinator?.isDepthBackdropActive == true
+        guard (quality != .quality || usesDepthBackedQualityClose),
+              !transition.didAttemptBackgroundMotionComposite else {
+            return
+        }
+        let local = min(max(transition.progress, 0), 1)
+        let shouldPrepare = switch transition.direction {
+        case .opening:
+            local < 0.22
+        case .closing:
+            local >= 0.22
+        }
+        guard shouldPrepare else { return }
+
+        transition.attemptsBackgroundMotionComposite = true
+        transition.didAttemptBackgroundMotionComposite = true
+        folderTransition = transition
+
+        let plates = folderTransitionRootBackgroundPlates(for: transition, now: now)
+        _ = folderCoordinator?.updateScrolledFolderPlates(
+            plates,
+            backdropAlpha: 0,
+            pageOffset: transition.rootPageOffset
+        )
+        let began = folderCoordinator?.beginFolderMotionComposite(
+            excluding: transition.folderID
+        ) ?? false
+        transition.usesBackgroundMotionComposite = began
+        folderTransition = transition
+        if began {
+            folderCoordinator?.updateFolderTransitionProgress(local)
+        }
+    }
+
+    @discardableResult
+    func tickFolderTransition(now: CFTimeInterval) -> Bool {
+        guard var transition = folderTransition else { return false }
+        if transition.attemptsBackgroundMotionComposite {
+            let hasComposite = folderCoordinator?.hasMotionComposite == true
+            transition.usesBackgroundMotionComposite = hasComposite
+        }
 
         if transition.startTime <= 0 {
             transition.startTime = now
@@ -767,7 +893,11 @@ extension LaunchpadMetalView {
             // Half-screen reveals the depth surface in the same transaction as
             // the first morph drawable (see renderFrame), not on this tick.
             folderCoordinator?.updateFolderTransitionProgress(transition.progress)
+        } else if transition.usesBackgroundMotionComposite,
+                  folderCoordinator?.hasMotionComposite == true {
+            folderCoordinator?.updateFolderTransitionProgress(transition.progress)
         }
+        var reachedSettledFrameProgress = false
         if raw >= 1 {
             transition.progress = transition.targetProgress
             // Draw one settled morph frame that matches the destination grid,
@@ -779,15 +909,15 @@ extension LaunchpadMetalView {
                 }
                 if evaluateSettledFolderTransition(transition, now: now).shouldFinish {
                     finishFolderTransition()
-                    return
+                    return false
                 }
             } else {
-                transition.hasDrawnSettledFrame = true
-                transition.settledWaitStartTime = now
+                reachedSettledFrameProgress = true
             }
         }
         folderTransition = transition
         startDisplayLink()
+        return reachedSettledFrameProgress
     }
 
     func evaluateSettledFolderTransition(
@@ -846,6 +976,11 @@ extension LaunchpadMetalView {
         }
         folderTransition = nil
         pendingFolderOpen = nil
+        let keepsQualityDepthComposite = open
+            && IconRenderQuality.current == .quality
+            && folderCoordinator?.isDepthBackdropActive == true
+        pendingFolderMotionCompositeEnd =
+            folderCoordinator?.hasMotionComposite == true && !keepsQualityDepthComposite
         store.setFolderTransitionActive(false)
         pendingFolderTransitionEnd = true
         pendingFolderTransitionGeneration = folderTransitionGeneration
@@ -1166,6 +1301,8 @@ extension LaunchpadMetalView {
             let rootAlpha = Float(max(0, 1 - local / 0.22))
             let rootCapacity = metrics.verticalGrid?.pageCapacity
                 ?? (layoutPreset.columns * layoutPreset.exportedRows(itemCount: transition.rootItems.count))
+            let refreshesBackgroundPlates =
+                transition.refreshesBackgroundPlatesBeforeComposite && !hasDrawnFolderFrame
             var rootStyle = GridDrawStyle(
                 recedeTowardCenter: recede,
                 extraAlpha: rootAlpha,
@@ -1173,7 +1310,10 @@ extension LaunchpadMetalView {
                 suppressPerIconMotion: true,
                 hiddenIDs: [transition.folderID],
                 hideLabels: false,
-                overridePageCapacity: rootCapacity
+                overridePageCapacity: rootCapacity,
+                reusesFolderPresentation: !refreshesBackgroundPlates,
+                omitsBackgroundFolderPlates: transition.usesBackgroundMotionComposite
+                    && folderCoordinator?.hasMotionComposite == true
             )
             if layoutPreset.isInfiniteCanvas {
                 rootStyle.restCanvas = (

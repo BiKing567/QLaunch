@@ -1,8 +1,14 @@
 import AppKit
 import Combine
 import CoreImage
+import os
 import QLaunchpadCore
 import SwiftUI
+
+private let folderDepthLogger = Logger(
+    subsystem: "com.biking567.qlaunch",
+    category: "folder-depth"
+)
 
 extension Notification.Name {
     static let qlaunchpadStoreChanged = Notification.Name("QLaunchpadStoreChanged")
@@ -71,6 +77,12 @@ enum ScrollEdgeBlur {
         min(1, max(0, CGFloat(offset) * gridHeight / 24))
     }
 
+    static func samplingMargin(intensity: CGFloat, scale: CGFloat) -> CGFloat {
+        guard intensity > 0, scale > 0 else { return 0 }
+        let marginPixels = ceil(maximumRadius * intensity * 3 * scale) + 2
+        return marginPixels / scale
+    }
+
     static func rootTransitionWeight(progress: CGFloat) -> CGFloat {
         let local = min(1, max(0, progress / 0.22))
         return 1 - local * local * (3 - 2 * local)
@@ -108,8 +120,7 @@ extension ScrollEdgeBlur {
         let pixel = 1 / scale
         let gradient = maskGradient(header: header, travel: travel)
         let clipBottom = min(imageHeight, ceil(gradient.black.y / pixel) * pixel)
-        let marginPixels = ceil(maximumRadius * intensity * 3 * scale) + 2
-        let margin = CGFloat(marginPixels) / scale
+        let margin = samplingMargin(intensity: intensity, scale: scale)
         let sourceTop = max(0, floor((travel - margin) / pixel) * pixel)
         let sourceBottom = min(imageHeight, ceil((clipBottom + margin) / pixel) * pixel)
         guard clipBottom > sourceTop, sourceBottom > sourceTop else { return nil }
@@ -323,17 +334,6 @@ struct SharedRootDocumentLayout: Equatable {
     }
 }
 
-struct NativeScrollMetrics: Equatable {
-    let travel: CGFloat
-    let position: CGFloat
-
-    init(viewport: CGSize, gridHeight: CGFloat, limit: Double, offset: Double) {
-        let height = viewport.height > 0 ? max(0, gridHeight) : 0
-        travel = height * CGFloat(max(0, limit))
-        position = min(travel, height * CGFloat(max(0, offset)))
-    }
-}
-
 @available(macOS 26.0, *)
 private struct GridViewport: NSViewRepresentable {
     let surface: NSView
@@ -351,44 +351,18 @@ private struct GridViewport: NSViewRepresentable {
 
 @available(macOS 26.0, *)
 private struct NativeGridScrollView<Bar: View>: View {
-    @ObservedObject var store: AppStore
-    @ObservedObject var pageTarget: AppStore.PageTarget
     let surface: NSView
     let size: CGSize
     @ViewBuilder var bar: () -> Bar
-    @State private var position = ScrollPosition(edge: .top)
-    @Namespace private var viewport
 
     var body: some View {
-        let grid = HalfScreenGridMetrics(size: size, configuration: store.halfScreenGridConfiguration)
-        let space = viewport
-        let active = store.usesVerticalGrid
-        let metrics = NativeScrollMetrics(viewport: size, gridHeight: grid.gridHeight,
-                                          limit: active ? store.verticalLimit : 0,
-                                          offset: pageTarget.value)
-        ScrollView(.vertical) {
-            // Metal draws the visible rows at the model offset. Keep its drawable
-            // viewport-sized so the native scroll view does not translate them twice.
-            GridViewport(surface: surface)
-                .frame(width: size.width, height: size.height)
-                .visualEffect { effect, proxy in
-                    effect.offset(y: -proxy.frame(in: .named(space)).minY)
-                }
-                .frame(height: max(0, size.height + metrics.travel), alignment: .top)
-        }
-        .coordinateSpace(name: viewport)
-        .scrollIndicators(.hidden)
-        .scrollPosition($position)
-        .scrollEdgeEffectHidden(true, for: .top)
-        .scrollEdgeEffectHidden(true, for: .bottom)
-        .overlay(alignment: .top) {
-            // Keep the search chrome mounted so its opacity can follow the
-            // folder transition instead of popping in/out with the folder ID.
-            bar().padding(.bottom, 12).frame(maxWidth: .infinity)
-        }
-        .onChange(of: metrics, initial: true) { _, value in
-            position.scrollTo(y: value.position)
-        }
+        GridViewport(surface: surface)
+            .frame(width: size.width, height: size.height)
+            .overlay(alignment: .top) {
+                // Keep the search chrome mounted so its opacity can follow the
+                // folder transition instead of popping in/out with the folder ID.
+                bar().padding(.bottom, 12).frame(maxWidth: .infinity)
+            }
     }
 }
 
@@ -451,6 +425,7 @@ final class LaunchpadHostView: NSView {
     }
     var onTransparentClick: (() -> Void)?
     var onHalfScreenResize: ((CGSize, CGRect) -> Void)?
+    var onHalfScreenResizeEnd: ((CGSize, CGRect) -> Void)?
     var visibleFrameProvider: (() -> CGRect?)?
     var allowsHalfScreenResize: (() -> Bool)?
 
@@ -661,7 +636,7 @@ final class LaunchpadHostView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard resizeSession != nil else {
+        guard let session = resizeSession else {
             super.mouseUp(with: event)
             return
         }
@@ -669,8 +644,14 @@ final class LaunchpadHostView: NSView {
         if let pointer {
             applyResize(at: pointer, force: true)
         }
+        let finalSize = lastResizeSize
         resizeSession = nil
         lastResizeSize = nil
+        if let finalSize,
+           abs(finalSize.width - session.initialSize.width) >= 0.01 ||
+           abs(finalSize.height - session.initialSize.height) >= 0.01 {
+            onHalfScreenResizeEnd?(finalSize, session.visibleFrame)
+        }
         notifyResizeDidEnd()
         if let pointer, let local = localPoint(forScreen: pointer) {
             updateHoverResize(at: local)
@@ -1189,6 +1170,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
     private let metalView: LaunchpadMetalView
     private let gridSurface = NSView()
     private let depthGroup = FolderDepthGroup(frame: .zero)
+    private var splitDepthState = SplitDepthPresentationState()
     private var depthEdgeIntensity: CGFloat = 0
     private let overlayView: PassthroughHostingView<LaunchpadOverlayView>
     private let folderTitleView: FolderTitleView
@@ -1196,7 +1178,10 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
     private var searchFadeTimer: Timer?
     private var searchFadeIdleTicks = 0
     private var searchFadeStalled = false
+    private var lastDirectSearchFadeProgressTime: CFTimeInterval = 0
     private var pendingBackdropPlates: (folderID: String, plates: [FolderPlateModel])?
+    private var folderMotionCompositeIsTransparent = false
+    private var folderMotionCompositeUsesPerformanceTransform = false
     private var cancellables = Set<AnyCancellable>()
     private var halfScreenScale: CGFloat = 1
 
@@ -1216,8 +1201,33 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
     }
     private var lastSharedRootOffsetState: SharedRootOffsetState?
     private var halfScreenResizeActive = false
+    private var backgroundFolderSinkProgress: CGFloat = 0
+    private var backgroundFolderSinkTransform = CATransform3DIdentity
+    private var backgroundFolderGlassViewportActive = false
+    private var backgroundFolderGlassViewportRect: CGRect?
+    private static let glassViewportQuantum: CGFloat = 16
+    private struct BackgroundFolderBlurMode: Equatable {
+        let usesWholePlateScrollBlur: Bool
+        let usesNativeGlassBlur: Bool
+    }
+    private var appliedBackgroundFolderBlurMode: BackgroundFolderBlurMode?
+    private struct BackgroundFolderScrollBlurGeometry: Equatable {
+        let boundsSize: CGSize
+        let safeInsets: LaunchpadSafeInsets
+        let fieldSizeRawValue: String
+    }
+    private struct BackgroundFolderScrollBlurState: Equatable {
+        let header: CGFloat
+        let intensity: CGFloat
+    }
+    private var backgroundFolderScrollBlurGeometry: BackgroundFolderScrollBlurGeometry?
+    private var backgroundFolderScrollBlurHeader: CGFloat = 0
+    private var backgroundFolderScrollBlurGridHeight: CGFloat = 0
+    private var backgroundFolderScrollBlurState: BackgroundFolderScrollBlurState?
+    private var backgroundFolderScrollBlurIsDepthBacked = false
 
     var isHalfScreenResizing: Bool { halfScreenResizeActive }
+    var currentDepthRoute: SplitDepthRoute { splitDepthState.route }
 
     func halfScreenResizeDidBegin() {
         halfScreenResizeActive = true
@@ -1266,7 +1276,43 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
             scale: scale
         )
 
-        updateSharedRootDocumentOffset(store.targetPage)
+        if let layout = sharedRootLayout {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            doc.frame.origin.y = layout.documentOriginY(for: store.targetPage)
+            sharedRootFolders?.setGlassViewport(
+                sharedRootGlassViewportRect(pageOffset: store.targetPage)
+            )
+            CATransaction.commit()
+        }
+    }
+
+    private func sharedRootGlassViewportRect(pageOffset: Double) -> CGRect? {
+        guard let viewport = sharedRootViewport, let doc = sharedRootDocument,
+              let layout = sharedRootLayout else {
+            return nil
+        }
+        let visibleRect = viewport.bounds.offsetBy(
+            dx: -doc.frame.origin.x,
+            dy: -doc.frame.origin.y
+        )
+        guard !visibleRect.isEmpty else { return nil }
+        let intensity = ScrollEdgeBlur.intensity(
+            offset: pageOffset,
+            gridHeight: layout.gridHeight
+        )
+        let samplingMargin = ScrollEdgeBlur.samplingMargin(
+            intensity: intensity,
+            scale: layout.scale
+        )
+        let sourceTop = max(0, visibleRect.minY - samplingMargin)
+        let cullingRect = CGRect(
+            x: visibleRect.minX,
+            y: sourceTop,
+            width: visibleRect.width,
+            height: visibleRect.maxY - sourceTop
+        )
+        return cullingRect.isEmpty ? nil : Self.conservativeGlassViewport(cullingRect)
     }
 
     func sharedRootDocumentReady() -> Bool {
@@ -1327,6 +1373,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         // Snap the common document transform, not the model scroll offset.
         // Both native plates and cached bitmap move on the same physical pixel.
         doc.frame.origin.y = layout.documentOriginY(for: offset)
+        sharedRootFolders?.setGlassViewport(sharedRootGlassViewportRect(pageOffset: offset))
         let header = LaunchpadFieldHitArea.topInset + store.safeInsets.top + LaunchpadFieldHitArea.fieldSize.height + 12
         let intensity = ScrollEdgeBlur.intensity(offset: offset, gridHeight: layout.gridHeight)
         // Only the clipped top strip is filtered. The clear bitmap below the
@@ -1406,12 +1453,13 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         metalView.folderCoordinator = self
         backdropView.onReadyChange = { [weak self] isReady in
             guard let self else { return }
-            if !isReady {
-                self.depthGroup.clear()
-                self.pendingBackdropPlates = nil
-            }
-            self.syncFolderBlurMode()
-            self.metalView.handleBackdropReady(isReady: isReady)
+            self.handleBackdropPresentation(
+                isReady: isReady,
+                generation: self.backdropView.currentPresentationGeneration
+            )
+        }
+        backdropView.onSubmissionResult = { [weak self] generation, result, _ in
+            self?.handleBackdropSubmission(generation: generation, result: result)
         }
         metalView.onAppearanceCrossfadeProgress = { [weak self] progress, fromApp, toApp in
             guard let self else { return }
@@ -1542,21 +1590,131 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
 
     // MARK: - LaunchpadFolderCoordinating
 
-    private func syncFolderBlurMode() {
+    private func applyCurrentSplitDepthHierarchy() {
+        guard depthGroup.superview === gridSurface else { return }
+        SplitDepthHierarchy.install(
+            split: splitDepthState.route == .split,
+            surface: gridSurface,
+            depthGroup: depthGroup,
+            folderGroup: backgroundFolderHostView,
+            backdrop: backdropView
+        )
+    }
+
+    private func handleBackdropPresentation(isReady: Bool, generation: UInt64) {
+        if isReady {
+            if splitDepthState.backdropReady(generation: generation) {
+                activateSplitDepthPath(generation: generation)
+            }
+        } else if splitDepthState.fail(generation: generation) {
+            restoreLegacyDepthAfterFailure(reason: "backdropUnavailable")
+        } else if !splitDepthState.wantsSplit {
+            depthGroup.clear()
+            pendingBackdropPlates = nil
+        }
+        syncFolderBlurMode()
+        metalView.handleBackdropReady(isReady: isReady)
+    }
+
+    private func handleBackdropSubmission(
+        generation: UInt64,
+        result: FolderDepthBlurSubmissionResult
+    ) {
+        guard splitDepthState.submissionCompleted(
+            generation: generation,
+            result: result
+        ) else { return }
+        restoreLegacyDepthAfterFailure(reason: "mpsSubmissionFailed")
+        syncFolderBlurMode()
+        metalView.handleBackdropReady(isReady: false)
+    }
+
+    private func activateSplitDepthPath(generation: UInt64) {
+        let progress = splitDepthState.progress
+        withoutImplicitAnimations {
+            applyCurrentSplitDepthHierarchy()
+            backdropView.updateProgress(progress)
+            depthGroup.update(
+                progress: progress,
+                edge: 0,
+                header: 0,
+                scale: window?.backingScaleFactor ?? 2
+            )
+        }
+        folderDepthLogger.info(
+            "folder.depth.split.presented generation=\(generation, privacy: .public) progress=\(Double(progress), privacy: .public)"
+        )
+        metalView.needsDisplay = true
+    }
+
+    private func restoreLegacyDepthAfterFailure(reason: String) {
+        let progress = splitDepthState.progress
+        var restored = false
+        withoutImplicitAnimations {
+            applyCurrentSplitDepthHierarchy()
+            restored = backdropView.restoreSharpBitmapForParentBlur(progress: progress)
+            depthGroup.update(
+                progress: progress,
+                edge: 0,
+                header: 0,
+                scale: window?.backingScaleFactor ?? 2
+            )
+        }
+        folderDepthLogger.error(
+            "folder.depth.split.fallback reason=\(reason, privacy: .public) progress=\(Double(progress), privacy: .public) sharpBitmap=\(restored, privacy: .public)"
+        )
+        pendingBackdropPlates = nil
+        metalView.needsDisplay = true
+        metalView.startDisplayLink()
+    }
+
+    private func syncFolderBlurMode(updatesGlassViewport: Bool = true) {
         // Half-screen depth is applied after compositing the glass and Metal layers.
         let quality = IconRenderQuality.current == .quality
         let half = store.isHalfScreenMode
         let depthActive = store.openedFolderID != nil || metalView.isFolderTransitionActive
             || metalView.isPreparingFolderOpen
-        backgroundFolderHostView.usesWholePlateScrollBlur = half
-        backgroundFolderHostView.usesNativeGlassBlur = quality && !half
+        let mode = BackgroundFolderBlurMode(
+            usesWholePlateScrollBlur: half,
+            usesNativeGlassBlur: quality && !half
+        )
+        let modeChanged = appliedBackgroundFolderBlurMode != mode
+        if modeChanged {
+            backgroundFolderHostView.usesWholePlateScrollBlur = mode.usesWholePlateScrollBlur
+            backgroundFolderHostView.usesNativeGlassBlur = mode.usesNativeGlassBlur
+            appliedBackgroundFolderBlurMode = mode
+        }
         if !quality || !half || !depthActive {
+            let wasDepthFiltering = depthGroup.isFiltering || depthEdgeIntensity > 0
             depthGroup.clear()
-            backgroundFolderHostView.depthOverscan = 0
+            depthEdgeIntensity = 0
+            if backgroundFolderHostView.depthOverscan != 0 {
+                backgroundFolderHostView.depthOverscan = 0
+            }
+            if !depthActive {
+                backgroundFolderScrollBlurIsDepthBacked = false
+            }
+            if wasDepthFiltering {
+                updateBackgroundFolderScrollBlur()
+            }
+            if updatesGlassViewport, !quality || !half {
+                updateBackgroundFolderGlassViewport()
+            }
+        }
+        if modeChanged {
+            if !depthGroup.isFiltering {
+                updateBackgroundFolderScrollBlur()
+            }
+            if updatesGlassViewport {
+                updateBackgroundFolderGlassViewport()
+            }
         }
     }
 
     private func resetFolderPresentationVisuals(dismissBackdrop: Bool, clearDragPlates: Bool) {
+        splitDepthState.reset()
+        endFolderMotionComposite()
+        applyCurrentSplitDepthHierarchy()
         depthGroup.clear()
         pendingBackdropPlates = nil
         if dismissBackdrop {
@@ -1564,11 +1722,121 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         } else {
             backdropView.hideVisuals()
         }
-        backgroundFolderHostView.resetSinkTransform()
+        resetBackgroundFolderPresentationState()
         foregroundFolderHostView.setAllPlatesHidden(true)
         if clearDragPlates {
             dragFolderHostView.removeAllPlates()
         }
+    }
+
+    private func resetBackgroundFolderPresentationState() {
+        splitDepthState.reset()
+        applyCurrentSplitDepthHierarchy()
+        syncFolderBlurMode(updatesGlassViewport: false)
+        depthGroup.clear()
+        backgroundFolderHostView.resetSinkTransform()
+        backgroundFolderSinkProgress = 0
+        backgroundFolderSinkTransform = CATransform3DIdentity
+        depthEdgeIntensity = 0
+        backgroundFolderScrollBlurIsDepthBacked = false
+        updateBackgroundFolderScrollBlur()
+        updateBackgroundFolderGlassViewport()
+    }
+
+    private func updateBackgroundFolderScrollBlur(pageOffset: Double? = nil) {
+        let geometry = BackgroundFolderScrollBlurGeometry(
+            boundsSize: bounds.size,
+            safeInsets: store.safeInsets,
+            fieldSizeRawValue: LaunchpadSearchFieldSize.current.rawValue
+        )
+        if backgroundFolderScrollBlurGeometry != geometry {
+            backgroundFolderScrollBlurGeometry = geometry
+            backgroundFolderScrollBlurHeader =
+                LaunchpadFieldHitArea.topInset + store.safeInsets.top
+                + LaunchpadFieldHitArea.fieldSize.height + 12
+            backgroundFolderScrollBlurGridHeight =
+                GridMetrics(size: bounds.size, safeInsets: store.safeInsets).verticalGrid?.gridHeight ?? 0
+        }
+        let next: BackgroundFolderScrollBlurState
+        if store.isHalfScreenMode {
+            let intensity = metalView.nativeRootScrollEdgeBlurIntensity(
+                pageOffset: pageOffset ?? metalView.currentPageOffset,
+                gridHeight: backgroundFolderScrollBlurGridHeight
+            )
+            next = BackgroundFolderScrollBlurState(
+                header: intensity > 0 ? backgroundFolderScrollBlurHeader : 0,
+                intensity: intensity
+            )
+        } else {
+            next = BackgroundFolderScrollBlurState(header: 0, intensity: 0)
+        }
+        guard backgroundFolderScrollBlurState != next else { return }
+        backgroundFolderScrollBlurState = next
+        backgroundFolderHostView.updateScrollEdgeBlur(
+            header: next.header,
+            intensity: next.intensity
+        )
+    }
+
+    private func updateBackgroundFolderGlassViewport() {
+        guard store.isHalfScreenMode, IconRenderQuality.current == .quality else {
+            guard backgroundFolderGlassViewportActive else { return }
+            backgroundFolderHostView.setGlassViewport(nil)
+            backgroundFolderGlassViewportActive = false
+            backgroundFolderGlassViewportRect = nil
+            return
+        }
+        let hostBounds = backgroundFolderHostView.bounds
+        guard hostBounds.width > 0, hostBounds.height > 0 else { return }
+
+        let progress = min(1, max(0, backgroundFolderSinkProgress))
+        let edge = min(1, max(0, depthEdgeIntensity))
+        let scrollBlur = min(1, max(0, backgroundFolderHostView.scrollBlurIntensity))
+        let center = CGPoint(x: hostBounds.midX, y: hostBounds.midY)
+        let centered = CATransform3DConcat(
+            CATransform3DConcat(
+                CATransform3DMakeTranslation(-center.x, -center.y, 0),
+                backgroundFolderSinkTransform
+            ),
+            CATransform3DMakeTranslation(center.x, center.y, 0)
+        )
+        let affine = CGAffineTransform(
+            a: centered.m11,
+            b: centered.m12,
+            c: centered.m21,
+            d: centered.m22,
+            tx: centered.m41,
+            ty: centered.m42
+        )
+        let inverseViewport = hostBounds.applying(affine.inverted())
+        let sinkScale = max(abs(affine.a), abs(affine.d), 0.01)
+        let blurMargin = 3 * ScrollEdgeBlur.maximumRadius * max(progress, edge, scrollBlur) / sinkScale
+        let resolvedViewport = inverseViewport.insetBy(
+            dx: -blurMargin,
+            dy: -blurMargin
+        )
+        guard !resolvedViewport.isEmpty,
+              resolvedViewport.width.isFinite,
+              resolvedViewport.height.isFinite else {
+            return
+        }
+        let cullingViewport = Self.conservativeGlassViewport(resolvedViewport)
+        if backgroundFolderGlassViewportActive,
+           backgroundFolderGlassViewportRect == cullingViewport {
+            return
+        }
+        backgroundFolderHostView.setGlassViewport(cullingViewport)
+        backgroundFolderGlassViewportActive = true
+        backgroundFolderGlassViewportRect = cullingViewport
+    }
+
+    private static func conservativeGlassViewport(_ rect: CGRect) -> CGRect {
+        let quantum = glassViewportQuantum
+        let minX = floor(rect.minX / quantum) * quantum
+        let minY = floor(rect.minY / quantum) * quantum
+        let maxX = ceil(rect.maxX / quantum) * quantum
+        let maxY = ceil(rect.maxY / quantum) * quantum
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     var isDepthBackdropActive: Bool {
@@ -1592,13 +1860,14 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
     }
 
     private func updateFolderPlates(_ plates: [FolderPlateModel], backdropAlpha: Float, pageOffset: Double) -> Set<String> {
-        syncFolderBlurMode()
-        if !depthGroup.isFiltering {
-            let header = LaunchpadFieldHitArea.topInset + store.safeInsets.top + LaunchpadFieldHitArea.fieldSize.height + 12
-            let gridHeight = GridMetrics(size: bounds.size, safeInsets: store.safeInsets).verticalGrid?.gridHeight ?? 0
-            let intensity = metalView.nativeRootScrollEdgeBlurIntensity(pageOffset: pageOffset, gridHeight: gridHeight)
-            backgroundFolderHostView.updateScrollEdgeBlur(header: intensity > 0 ? header : 0, intensity: intensity)
+        syncFolderBlurMode(updatesGlassViewport: false)
+        if !depthGroup.isFiltering,
+           !(backgroundFolderHostView.hasMotionComposite
+             && IconRenderQuality.current != .quality
+             && folderMotionCompositeIsTransparent) {
+            updateBackgroundFolderScrollBlur(pageOffset: pageOffset)
         }
+        updateBackgroundFolderGlassViewport()
         let fgPlates = plates.filter { $0.id.hasPrefix("opened-folder") }
         let dragPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && $0.isIsolated }
         let bgPlates = plates.filter { !$0.id.hasPrefix("opened-folder") && !$0.isIsolated }
@@ -1607,9 +1876,13 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
            pending.folderID == metalView.activeFolderTransitionID,
            !fgPlates.isEmpty,
            metalView.isFolderTransitionActive {
-            syncFolderBlurMode()
+            syncFolderBlurMode(updatesGlassViewport: false)
             backgroundFolderHostView.update(plates: pending.plates, removeUnused: true)
-            backgroundFolderHostView.setPlateHidden(true, for: pending.folderID)
+            if IconRenderQuality.current == .quality {
+                _ = beginFolderMotionComposite(excluding: pending.folderID)
+            } else {
+                backgroundFolderHostView.setPlateHidden(true, for: pending.folderID)
+            }
             pendingBackdropPlates = nil
         }
 
@@ -1621,7 +1894,8 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         if let settling = metalView.settlingFolderPreviewSeeds, !settling.images.isEmpty {
             bgSeedImages = [settling.folderID: settling.images]
         }
-        if !bgPlates.isEmpty || shouldRemoveUnused {
+        if !backgroundFolderHostView.hasMotionComposite,
+           (!bgPlates.isEmpty || shouldRemoveUnused) {
             backgroundFolderHostView.update(
                 plates: bgPlates,
                 removeUnused: shouldRemoveUnused,
@@ -1665,6 +1939,30 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         backgroundFolderHostView.hasReadyPreviews(for: folderID)
     }
 
+    var hasMotionComposite: Bool {
+        backgroundFolderHostView.hasMotionComposite
+    }
+
+    @discardableResult
+    func beginFolderMotionComposite(excluding folderID: String) -> Bool {
+        guard !backgroundFolderHostView.hasMotionComposite else { return false }
+        let isPerformanceMode = IconRenderQuality.current != .quality
+        backgroundFolderHostView.setPlateHidden(true, for: folderID)
+        let began = backgroundFolderHostView.beginMotionComposite(excluding: folderID)
+        if began, isPerformanceMode {
+            backgroundFolderHostView.applySinkTransform(CATransform3DIdentity, progress: 0)
+        }
+        folderMotionCompositeIsTransparent = false
+        folderMotionCompositeUsesPerformanceTransform = false
+        return began
+    }
+
+    func endFolderMotionComposite() {
+        folderMotionCompositeIsTransparent = false
+        folderMotionCompositeUsesPerformanceTransform = false
+        backgroundFolderHostView.endMotionComposite()
+    }
+
     func lookupFolderPreviewImages(for folderID: String) -> [String: CGImage] {
         if sharedRootVisible, let sharedRootFolders {
             let images = sharedRootFolders.previewImages(for: folderID)
@@ -1697,6 +1995,12 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         let isAlreadyOpen = store.openedFolderID != nil
             && !metalView.isPreparingFolderOpen
             && !metalView.isFolderTransitionActive
+        let splitDepthRequested = SplitDepthExperiment.shouldUse(
+            isHalfScreen: store.isHalfScreenMode,
+            isQuality: IconRenderQuality.current == .quality
+        )
+        let submissionToken = splitDepthState.begin(splitRequested: splitDepthRequested)
+        applyCurrentSplitDepthHierarchy()
         let overscan = store.isHalfScreenMode
             ? FolderDepthBackdropView.requiredVerticalOverscan(viewportHeight: bounds.height) : 0
         backgroundFolderHostView.depthOverscan = overscan
@@ -1709,7 +2013,10 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
             scale: scale,
             initialProgress: isAlreadyOpen ? 1.0 : 0.0,
             verticalOverscan: overscan,
-            depthHandledByParent: store.isHalfScreenMode
+            depthHandledByParent: store.isHalfScreenMode && !splitDepthRequested,
+            defersReveal: splitDepthRequested,
+            submissionToken: submissionToken,
+            blurMode: splitDepthRequested ? .split : .legacy
         ) { [weak self] commandBuffer, targetTexture in
             guard let self, generation == self.metalView.folderTransitionGeneration else { return }
             let bgPlates = self.metalView.renderBackdropRootGrid(
@@ -1736,18 +2043,52 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
     }
 
     func updateFolderTransitionProgress(_ progress: CGFloat) {
+        splitDepthState.updateProgress(progress)
         backdropView.updateProgress(progress)
-        syncFolderBlurMode()
+        syncFolderBlurMode(updatesGlassViewport: false)
         if store.isHalfScreenMode, IconRenderQuality.current == .quality {
-            let header = LaunchpadFieldHitArea.topInset + store.safeInsets.top + LaunchpadFieldHitArea.fieldSize.height + 12
+            let isDepthBacked = isDepthBackdropActive
             withoutImplicitAnimations {
-                backgroundFolderHostView.updateScrollEdgeBlur(header: header, intensity: depthEdgeIntensity)
-                depthGroup.update(progress: progress, edge: 0, header: header,
+                if !isDepthBacked || !backgroundFolderScrollBlurIsDepthBacked {
+                    updateBackgroundFolderScrollBlur()
+                }
+                backgroundFolderScrollBlurIsDepthBacked = isDepthBacked
+                depthGroup.update(progress: progress, edge: 0, header: 0,
                                   scale: window?.backingScaleFactor ?? 2)
             }
         }
         let sink = FolderDepthBackdropView.sinkTransform(progress: progress)
-        backgroundFolderHostView.applySinkTransform(sink.transform, progress: progress)
+        if backgroundFolderHostView.hasMotionComposite,
+           IconRenderQuality.current != .quality {
+            if !folderMotionCompositeUsesPerformanceTransform {
+                backgroundFolderHostView.applySinkTransform(CATransform3DIdentity, progress: 0)
+            }
+            folderMotionCompositeUsesPerformanceTransform = true
+            let local = min(max(progress, 0), 1)
+            let motionProgress = min(local, 0.22)
+            let fade = motionProgress / 0.22
+            folderMotionCompositeIsTransparent = fade >= 1
+            backgroundFolderHostView.updateMotionComposite(
+                scale: 1 - 0.09 * motionProgress,
+                opacity: Float(1 - fade)
+            )
+            backgroundFolderSinkProgress = 0
+            backgroundFolderSinkTransform = CATransform3DIdentity
+            updateBackgroundFolderGlassViewport()
+        } else {
+            let restoresPerformanceTransform =
+                folderMotionCompositeUsesPerformanceTransform
+                && backgroundFolderHostView.hasMotionComposite
+            folderMotionCompositeIsTransparent = false
+            folderMotionCompositeUsesPerformanceTransform = false
+            if restoresPerformanceTransform {
+                backgroundFolderHostView.updateMotionComposite(scale: 1, opacity: 1)
+            }
+            backgroundFolderHostView.applySinkTransform(sink.transform, progress: progress)
+            backgroundFolderSinkProgress = min(1, max(0, progress))
+            backgroundFolderSinkTransform = sink.transform
+            updateBackgroundFolderGlassViewport()
+        }
         updateSearchChromeFade(progress: progress)
     }
 
@@ -1783,7 +2124,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
                 backgroundFolderHostView.removeAllPlates()
                 foregroundFolderHostView.setAllPlatesHidden(true)
                 dragFolderHostView.removeAllPlates()
-                backgroundFolderHostView.resetSinkTransform()
+                resetBackgroundFolderPresentationState()
                 backdropView.dismiss()
                 fullScreenDimView.alphaValue = 0
                 fullScreenDimView.isHidden = true
@@ -1820,6 +2161,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
 
     @objc private func cacheClearRequested() {
         metalView.cancelDeferredFolderPlateUpdates()
+        endFolderMotionComposite()
         backgroundView.clearCacheAndReload()
         backgroundFolderHostView.removeAllPlates()
         backgroundFolderHostView.clearCache()
@@ -1828,13 +2170,15 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         foregroundFolderHostView.prewarmPlate(id: "opened-folder")
         dragFolderHostView.removeAllPlates()
         dragFolderHostView.clearCache()
-        backgroundFolderHostView.resetSinkTransform()
+        resetBackgroundFolderPresentationState()
         backdropView.purgeTextures()
         backdropView.dismiss()
     }
 
     @objc private func gridLayoutChangedNote() {
         metalView.cancelDeferredFolderPlateUpdates()
+        endFolderMotionComposite()
+        backgroundFolderScrollBlurGeometry = nil
         backgroundFolderHostView.removeAllPlates()
         backgroundFolderHostView.clearCache()
         foregroundFolderHostView.removeAllPlates()
@@ -1842,7 +2186,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         foregroundFolderHostView.prewarmPlate(id: "opened-folder")
         dragFolderHostView.removeAllPlates()
         dragFolderHostView.clearCache()
-        backgroundFolderHostView.resetSinkTransform()
+        resetBackgroundFolderPresentationState()
         backdropView.purgeTextures()
         backdropView.dismiss()
         syncPageIndicatorHitState()
@@ -1924,6 +2268,9 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
                 isFolderOpen: isFolderOpen,
                 reduceMotion: false
             )
+            if progress != nil {
+                lastDirectSearchFadeProgressTime = CACurrentMediaTime()
+            }
             startSearchFadeTimer()
         } else {
             stopSearchFadeTimer()
@@ -1943,6 +2290,10 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.store.isFolderTransitionActive {
+                    if CACurrentMediaTime() - self.lastDirectSearchFadeProgressTime < 0.05 {
+                        self.searchFadeIdleTicks = 0
+                        return
+                    }
                     let hasTransition = self.metalView.folderTransition != nil
                         || self.metalView.isPreparingFolderOpen
                     if hasTransition {
@@ -1971,6 +2322,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
     private func stopSearchFadeTimer() {
         searchFadeTimer?.invalidate()
         searchFadeTimer = nil
+        lastDirectSearchFadeProgressTime = 0
     }
 
     private func resignSearchFocusIfNeeded() {
@@ -2008,14 +2360,26 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         dragFolderHostView.frame = bounds
         overlayView.frame = bounds
         folderTitleView.frame = bounds
+        updateBackgroundFolderScrollBlur()
+        updateBackgroundFolderGlassViewport()
         if store.panelMode.isHalfScreen {
             applyHalfScreenScale()
         }
 
-        if !store.isHalfScreenMode, IconRenderQuality.current == .quality,
+        if IconRenderQuality.current == .quality,
            let dev = metalView.device, bounds.width > 0, bounds.height > 0 {
             let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            backdropView.prewarm(device: dev, commandQueue: metalView.commandQueue, boundsSize: bounds.size, scale: scale)
+            let splitDepthRequested = SplitDepthExperiment.shouldUse(
+                isHalfScreen: store.isHalfScreenMode,
+                isQuality: IconRenderQuality.current == .quality
+            )
+            backdropView.prewarm(
+                device: dev,
+                commandQueue: metalView.commandQueue,
+                boundsSize: bounds.size,
+                scale: scale,
+                blurMode: splitDepthRequested ? .split : .legacy
+            )
         }
     }
 
@@ -2123,12 +2487,15 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
 
     private func resetGridForPresentation() {
         overlayView.resetPageGestureState()
+        splitDepthState.reset()
+        applyCurrentSplitDepthHierarchy()
+        endFolderMotionComposite()
         pendingBackdropPlates = nil
         if store.openedFolderID == nil {
             backdropView.dismiss()
             fullScreenDimView.alphaValue = 0
             fullScreenDimView.isHidden = true
-            backgroundFolderHostView.resetSinkTransform()
+            resetBackgroundFolderPresentationState()
             foregroundFolderHostView.setAllPlatesHidden(true)
             dragFolderHostView.removeAllPlates()
             folderTitleView.update(state: nil)
@@ -2194,6 +2561,9 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
 
     func hideImmediately() {
         overlayView.resetPageGestureState()
+        splitDepthState.reset()
+        applyCurrentSplitDepthHierarchy()
+        endFolderMotionComposite()
         pendingBackdropPlates = nil
         metalView.resetForHiddenState()
         metalView.clearDrawableIfAvailable()
@@ -2213,7 +2583,7 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
         backgroundFolderHostView.removeAllPlates()
         foregroundFolderHostView.setAllPlatesHidden(true)
         dragFolderHostView.removeAllPlates()
-        backgroundFolderHostView.resetSinkTransform()
+        resetBackgroundFolderPresentationState()
         searchChromeFade.reset(
             isFolderOpen: store.openedFolderID != nil,
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -2223,6 +2593,9 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
     }
 
     func syncHiddenRootState() {
+        splitDepthState.reset()
+        applyCurrentSplitDepthHierarchy()
+        endFolderMotionComposite()
         pendingBackdropPlates = nil
         metalView.syncDisplayedStateToStoreImmediately()
         folderTitleView.update(state: nil)
@@ -2263,10 +2636,16 @@ final class LaunchpadContainerView: NSView, LaunchpadFolderCoordinating, HalfScr
             gridSurface.frame = bounds
             depthGroup.frame = bounds
             gridSurface.addSubview(depthGroup)
-            depthGroup.addSubview(backgroundFolderHostView)
-            depthGroup.addSubview(backdropView)
+            SplitDepthHierarchy.install(
+                split: splitDepthState.route == .split,
+                surface: gridSurface,
+                depthGroup: depthGroup,
+                folderGroup: backgroundFolderHostView,
+                backdrop: backdropView
+            )
             for view in foreground { gridSurface.addSubview(view) }
         } else {
+            splitDepthState.reset()
             depthGroup.clear()
             depthGroup.removeFromSuperview()
             for view in [backgroundFolderHostView, backdropView] + foreground {
@@ -2492,15 +2871,14 @@ struct LaunchpadOverlayView: View {
         GeometryReader { geo in
             ZStack {
                 if #available(macOS 26.0, *), store.isHalfScreenMode {
-                    NativeGridScrollView(store: store, pageTarget: store.pageTarget,
-                                         surface: surface, size: geo.size) { searchBar }
+                    NativeGridScrollView(surface: surface, size: geo.size) { searchBar }
                 }
                 // Top Search Bar & bottom PageIndicator for root grid
                 VStack(spacing: 0) {
                     if store.isHalfScreenMode {
                         if #available(macOS 26.0, *) {
-                            // Half-screen native scroll hosts the search bar in
-                            // its own overlay so it can fade independently.
+                            // Half-screen grid hosts the search bar in its own
+                            // overlay so it can fade independently.
                         } else {
                             searchBar
                         }

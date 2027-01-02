@@ -1,14 +1,84 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { expect, mock, test } from "bun:test";
 import {
   collectSparkleAttachments,
   r2PublicUrl,
   readSparkleSignatures,
   publishWithQrls,
+  readPackagedMinimumMacOS,
+  validatePackagedApps,
+  withMinimumMacOSMarker,
 } from "./qrls-publish";
+
+function makeAppZip(dir: string, minimum: string | null, valueType = "string"): string {
+  const contents = join(dir, "QLaunch.app", "Contents");
+  mkdirSync(contents, { recursive: true });
+  writeFileSync(join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>1.0.7</string>${minimum === null ? "" : `<key>LSMinimumSystemVersion</key><${valueType}>${minimum}</${valueType}>`}</dict></plist>`);
+  const zipPath = join(dir, "QLaunch-1.0.7.zip");
+  const zip = spawnSync("/usr/bin/zip", ["-q", "-r", zipPath, "QLaunch.app"], { cwd: dir });
+  if (zip.status !== 0) throw new Error("创建测试 ZIP 失败");
+  return zipPath;
+}
+
+function makeAppDmg(dir: string, minimum: string, version: string): string {
+  const source = join(dir, "dmg-source");
+  const contents = join(source, "QLaunch.app", "Contents");
+  mkdirSync(contents, { recursive: true });
+  writeFileSync(join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>LSMinimumSystemVersion</key><string>${minimum}</string><key>CFBundleShortVersionString</key><string>${version}</string></dict></plist>`);
+  const dmg = join(dir, "QLaunch-1.0.7.dmg");
+  const result = spawnSync("/usr/bin/hdiutil", ["create", "-quiet", "-ov", "-format", "UDRO", "-fs", "HFS+", "-srcfolder", source, dmg]);
+  if (result.status !== 0) throw new Error("创建测试 DMG 失败: " + result.stderr.toString());
+  rmSync(source, { recursive: true });
+  return dmg;
+}
+
+test("DMG 与 ZIP 的最低系统和短版本必须与发布信息一致", () => {
+  const info = { LSMinimumSystemVersion: "14.0", CFBundleShortVersionString: "1.0.7" };
+  expect(validatePackagedApps(info, info, "1.0.7")).toBe("14.0");
+  expect(() => validatePackagedApps(info, { ...info, LSMinimumSystemVersion: "26.0" }, "1.0.7")).toThrow("最低系统版本不一致");
+  for (const invalid of [{}, { ...info, LSMinimumSystemVersion: 14 }, { ...info, LSMinimumSystemVersion: "14.bad" }]) {
+    expect(() => validatePackagedApps(invalid, info, "1.0.7")).toThrow();
+    expect(() => validatePackagedApps(info, invalid, "1.0.7")).toThrow();
+  }
+  for (const invalid of [{ ...info, CFBundleShortVersionString: "1.0.6" }, { LSMinimumSystemVersion: "14.0" }]) {
+    expect(() => validatePackagedApps(invalid, info, "1.0.7")).toThrow("短版本");
+    expect(() => validatePackagedApps(info, invalid, "1.0.7")).toThrow("短版本");
+  }
+  expect(() => validatePackagedApps(info, info, "")).toThrow("短版本");
+});
+
+test("从打包 App 读取最低版本，兼容回移到 macOS 14", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qlaunch-minimum-"));
+  try {
+    for (const minimum of ["26.0", "14.0", "14.5.1"]) {
+      const zip = makeAppZip(dir, minimum);
+      expect(readPackagedMinimumMacOS(zip, "QLaunch")).toBe(minimum);
+    }
+    for (const minimum of [null, "", "26.0 invalid", "26.0.0.1"]) {
+      expect(() => readPackagedMinimumMacOS(makeAppZip(dir, minimum), "QLaunch")).toThrow();
+    }
+    expect(() => readPackagedMinimumMacOS(makeAppZip(dir, "14", "integer"), "QLaunch")).toThrow();
+    expect(() => readPackagedMinimumMacOS(makeAppZip(dir, "14.0"), "Other")).toThrow();
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("发布说明包含唯一独立标记并拒绝冲突或错误格式", () => {
+  const marker = "<!-- qlaunch-min-macos: 14.0 -->";
+  expect(withMinimumMacOSMarker("更新说明\n", "14.0")).toBe(`更新说明\n\n${marker}`);
+  expect(withMinimumMacOSMarker(marker, "14.0")).toBe(marker);
+  for (const notes of ["<!-- qlaunch-min-macos: 26.0 -->", `前缀 ${marker}`, `${marker}\n${marker}`, "<!-- qlaunch-min-macos: bad -->"]) {
+    expect(() => withMinimumMacOSMarker(notes, "14.0")).toThrow();
+  }
+});
 
 const sparkle2ElementAppcast = `<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
@@ -149,8 +219,10 @@ test("补发仅在 ZIP 的字节与 Sparkle 签名匹配时调用发布器", asy
   const dir = mkdtempSync(join(tmpdir(), "qlaunch-qrls-verify-"));
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const sparklePublicKey = publicKey.export({ format: "jwk" }).x!;
-  const original = Buffer.from("signed ZIP bytes");
-  const replacement = Buffer.from("edited ZIP bytes");
+  const zipPath = makeAppZip(dir, "14.0");
+  const original = readFileSync(zipPath);
+  const replacement = Buffer.from(original);
+  replacement[0] ^= 1;
   const signature = sign(null, original, privateKey).toString("base64");
   const appcast = sampleAppcast.replace("zip-sig", signature);
   const publish = mock(async (_options: unknown) => ({ version: "1.0.7" }));
@@ -158,14 +230,14 @@ test("补发仅在 ZIP 的字节与 Sparkle 签名匹配时调用发布器", asy
   const input = {
     name: "QLaunch", version: "1.0.7", build: "11", repository: "test/test",
     dmgPath: join(dir, "QLaunch-1.0.7.dmg"),
-    zipPath: join(dir, "QLaunch-1.0.7.zip"),
+    zipPath,
     appcastPath: join(dir, "appcast.xml"),
     notesPath: join(dir, "missing.md"),
     deltaPaths: [],
     sparklePublicKey: Buffer.from(sparklePublicKey, "base64url").toString("base64"),
   };
   try {
-    writeFileSync(input.dmgPath, "dmg");
+    makeAppDmg(dir, "26.0", "1.0.7");
     writeFileSync(input.appcastPath, appcast);
     writeFileSync(input.zipPath, replacement);
     expect(statSync(input.zipPath).size).toBe(original.length);
@@ -173,9 +245,16 @@ test("补发仅在 ZIP 的字节与 Sparkle 签名匹配时调用发布器", asy
     expect(publish).not.toHaveBeenCalled();
 
     writeFileSync(input.zipPath, original);
+    await expect(publishWithQrls(input)).rejects.toThrow("最低系统版本不一致");
+    expect(publish).not.toHaveBeenCalled();
+    makeAppDmg(dir, "14.0", "1.0.6");
+    await expect(publishWithQrls(input)).rejects.toThrow("短版本");
+    expect(publish).not.toHaveBeenCalled();
+    makeAppDmg(dir, "14.0", "1.0.7");
     await expect(publishWithQrls(input)).resolves.toEqual({ version: "1.0.7" });
     expect(publish).toHaveBeenCalledTimes(1);
     expect(publish).toHaveBeenCalledWith(expect.objectContaining({
+      changelog: "<!-- qlaunch-min-macos: 14.0 -->",
       variants: {
         "macos-arm": {
           main: { data: input.dmgPath, name: "QLaunch-1.0.7.dmg" },
@@ -184,10 +263,19 @@ test("补发仅在 ZIP 的字节与 Sparkle 签名匹配时调用发布器", asy
       },
       sparkle: expect.objectContaining({ existingAppcast: appcast }),
     }));
+
+    await expect(publishWithQrls({ ...input, changelog: "<!-- qlaunch-min-macos: 26.0 -->" }))
+      .rejects.toThrow("格式错误或与打包 App 冲突");
+    expect(publish).toHaveBeenCalledTimes(1);
+    await publishWithQrls({ ...input, force: true, changelog: "更新说明" });
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({
+      changelog: "更新说明\n\n<!-- qlaunch-min-macos: 14.0 -->", force: true,
+      target: expect.objectContaining({ github: { repo: "test/test" } }),
+    }));
   } finally {
     rmSync(dir, { recursive: true });
   }
-});
+}, 120_000);
 
 
 test("忽略注释和 CDATA 中伪造的 item 与主附件", () => {

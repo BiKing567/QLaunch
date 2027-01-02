@@ -118,6 +118,8 @@ struct AppInfo: Identifiable, Hashable, Sendable {
     /// Full pinyin and initials include polyphone variants so 音乐 matches
     /// both `yy` / `yinyue` and the Unihan default `yl` / `yinle`.
     let pinyin: PinyinSearchMetadata
+    /// Fixed search fields normalized once for catalog-wide query updates.
+    let searchTarget: AppSearchTarget
     let installedAt: Date?
     let lastUsedAt: Date?
 
@@ -145,6 +147,14 @@ struct AppInfo: Identifiable, Hashable, Sendable {
         self.resourceSourcePath = url.standardizedFileURL.path
         self.bundleIdentifier = bundleIdentifier
         self.pinyin = resolvedName.pinyin
+        let hasCustomName = resolvedName.custom != nil
+        self.searchTarget = AppSearchTarget(
+            name: resolvedName.display,
+            bundleIdentifier: bundleIdentifier,
+            pinyin: resolvedName.pinyin,
+            alternateName: hasCustomName ? resolvedName.original : nil,
+            alternatePinyin: hasCustomName ? resolvedName.originalPinyin : .empty
+        )
         self.installedAt = installedAt
         self.lastUsedAt = lastUsedAt
     }
@@ -1522,6 +1532,11 @@ final class AppStore: ObservableObject {
         NotificationCenter.default.post(name: .qlaunchpadHalfScreenGeometryChanged, object: nil)
     }
 
+    func syncHalfScreenPreferencesAfterResize() {
+        halfScreenWidthFraction = HalfScreenPreferences.widthFraction()
+        halfScreenHeightFraction = HalfScreenPreferences.heightFraction()
+    }
+
     func setHalfScreenGridConfiguration(_ configuration: HalfScreenGridConfiguration) {
         guard halfScreenGridConfiguration != configuration else { return }
         halfScreenGridConfiguration = configuration
@@ -2890,32 +2905,18 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private func normalized(_ value: String) -> String {
-        value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .lowercased()
-    }
-
     private func refreshFilteredApps(resetPage: Bool) {
         let matcher = AppSearchMatcher(query: searchText)
-        let query = normalized(searchText.trimmingCharacters(in: .whitespacesAndNewlines))
         // Pinyin input may contain spaces, apostrophes, hyphens, or other
         // syllable separators; the matcher compacts it before checking metadata.
         let rankedApps = apps.enumerated().compactMap { index, app -> (Int, Int, AppInfo)? in
             let isHidden = hiddenAppIDs.contains(app.id)
-            if isHidden && (query.isEmpty || !showHiddenAppsInSearch) {
+            if isHidden && (matcher.isEmpty || !showHiddenAppsInSearch) {
                 return nil
             }
 
-            guard !query.isEmpty else { return (0, index, app) }
-            let hasCustomName = app.appName.custom != nil
-            guard let rank = matcher.rank(
-                name: app.name,
-                bundleIdentifier: app.bundleIdentifier,
-                pinyin: app.pinyin,
-                note: note(for: app.id),
-                alternateName: hasCustomName ? app.appName.original : nil,
-                alternatePinyin: hasCustomName ? app.appName.originalPinyin : .empty
-            ) else {
+            guard !matcher.isEmpty else { return (0, index, app) }
+            guard let rank = matcher.rank(app.searchTarget, note: note(for: app.id)) else {
                 return nil
             }
             return (rank.rawValue, index, app)

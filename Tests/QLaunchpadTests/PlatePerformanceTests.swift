@@ -40,6 +40,42 @@ final class PlatePerformanceTests: XCTestCase {
         (filter?.value(forKey: kCIInputRadiusKey) as? NSNumber).map { CGFloat($0.doubleValue) }
     }
 
+    private func earlyOpenPlates(
+        from plates: [FolderPlateModel],
+        bounds: CGRect,
+        progress: CGFloat,
+        excluding excludedID: String,
+        reusesExistingPresentation: Bool = false
+    ) -> [FolderPlateModel] {
+        let local = min(max(progress, 0), 1)
+        let recede = 1 - 0.09 * local
+        let iconScale = 1 - 0.05 * local
+        let alpha = Float(max(0, 1 - local / 0.22))
+        return plates.compactMap { plate in
+            guard plate.id != excludedID else { return nil }
+            let center = CGPoint(
+                x: bounds.midX + (plate.rect.midX - bounds.midX) * recede,
+                y: bounds.midY + (plate.rect.midY - bounds.midY) * recede
+            )
+            let width = plate.rect.width * iconScale
+            let height = plate.rect.height * iconScale
+            return FolderPlateModel(
+                id: plate.id,
+                rect: CGRect(
+                    x: center.x - width * 0.5,
+                    y: center.y - height * 0.5,
+                    width: width,
+                    height: height
+                ),
+                alpha: plate.alpha * alpha,
+                members: plate.members,
+                previewVisible: plate.previewVisible,
+                iconSize: plate.iconSize * iconScale,
+                reusesExistingPresentation: reusesExistingPresentation
+            )
+        }
+    }
+
     @MainActor
     func testMultiFolderNativeGlassRepeatedFrameKeepsSingleHostFilterAndCleanPlates() throws {
         _ = NSApplication.shared
@@ -73,7 +109,7 @@ final class PlatePerformanceTests: XCTestCase {
             }
         }
 
-        let hostFilteredLayers = host.subviews.compactMap { view -> (CALayer, CIFilter)? in
+        let hostFilteredLayers = allSubviews(of: host).compactMap { view -> (CALayer, CIFilter)? in
             guard let filter = filters(named: "hostGlassBlur", on: view.layer).first else { return nil }
             return (view.layer!, filter)
         }
@@ -92,7 +128,7 @@ final class PlatePerformanceTests: XCTestCase {
         }
 
         XCTAssertEqual(
-            host.subviews.filter { !filters(named: "hostGlassBlur", on: $0.layer).isEmpty }.count,
+            allSubviews(of: host).filter { !filters(named: "hostGlassBlur", on: $0.layer).isEmpty }.count,
             1
         )
         for item in items {
@@ -101,13 +137,13 @@ final class PlatePerformanceTests: XCTestCase {
             }
             XCTAssertEqual(filters(named: "scrollEdgeBlur", on: item.scrollEdgeBlurTargetLayer).count, 0)
         }
-        let finalHostRadius = host.subviews
+        let finalHostRadius = allSubviews(of: host)
             .compactMap { filters(named: "hostGlassBlur", on: $0.layer).first }
             .first
         XCTAssertEqual(radius(of: finalHostRadius) ?? -1, 16.0, accuracy: 0.001)
 
         host.resetSinkTransform()
-        XCTAssertNil(host.subviews.first { $0.layer?.filters != nil }?.layer?.filters)
+        XCTAssertNil(allSubviews(of: host).first { $0.layer?.filters != nil }?.layer?.filters)
     }
 
     @MainActor
@@ -141,8 +177,7 @@ final class PlatePerformanceTests: XCTestCase {
             for layer in item.depthBlurTargetLayers {
                 let depthFilters = filters(named: "plateDepthBlur", on: layer)
                 XCTAssertEqual(depthFilters.count, 1)
-                let scale = layer.contentsScale > 0 ? layer.contentsScale : 1
-                XCTAssertEqual(radius(of: depthFilters.first) ?? -1, 4.25 * scale, accuracy: 0.001)
+                XCTAssertEqual(radius(of: depthFilters.first) ?? -1, 4.25, accuracy: 0.001)
             }
             let expectedEdge = ScrollEdgeBlur.radius(
                 at: item.frame.midY,
@@ -153,7 +188,7 @@ final class PlatePerformanceTests: XCTestCase {
             if expectedEdge > 0.1 {
                 XCTAssertEqual(
                     radius(of: edgeFilter) ?? -1,
-                    expectedEdge * (item.scrollEdgeBlurTargetLayer?.contentsScale ?? 1),
+                    expectedEdge,
                     accuracy: 0.001
                 )
             } else {
@@ -225,10 +260,9 @@ final class PlatePerformanceTests: XCTestCase {
                 for layer in layers {
                     let matches = filters(named: "plateDepthBlur", on: layer)
                     XCTAssertEqual(matches.count, 1, file: file, line: line)
-                    let scale = layer.contentsScale > 0 ? layer.contentsScale : 1
                     XCTAssertEqual(
                         radius(of: matches.first) ?? -1,
-                        expectedPointRadius * scale,
+                        expectedPointRadius,
                         accuracy: 0.001,
                         file: file,
                         line: line
@@ -273,10 +307,9 @@ final class PlatePerformanceTests: XCTestCase {
             let contentFilters = item.scrollEdgeBlurTargetLayer
             XCTAssertEqual(filters(named: "scrollEdgeBlur", on: contentFilters).count, 1)
             let scrollFilter = try XCTUnwrap(filters(named: "scrollEdgeBlur", on: contentFilters).first)
-            let scale = contentFilters?.contentsScale ?? 1
             XCTAssertEqual(
                 radius(of: scrollFilter) ?? -1,
-                ScrollEdgeBlur.radius(at: item.frame.midY, header: 86, intensity: 1) * 0.7 * scale,
+                ScrollEdgeBlur.radius(at: item.frame.midY, header: 86, intensity: 1) * 0.7,
                 accuracy: 0.001
             )
         }
@@ -322,14 +355,20 @@ final class PlatePerformanceTests: XCTestCase {
         warmup: Int,
         iterations: Int,
         outputDirectory: String?,
+        prepare: (Int) -> Void = { _ in },
         body: (Int) -> Void
     ) {
         var samples: [Double] = []
         samples.reserveCapacity(iterations)
         for index in 0..<max(0, warmup) {
-            autoreleasepool { body(-1 - index) }
+            let sampleIndex = -1 - index
+            autoreleasepool {
+                prepare(sampleIndex)
+                body(sampleIndex)
+            }
         }
         for index in 0..<iterations {
+            autoreleasepool { prepare(index) }
             let start = DispatchTime.now().uptimeNanoseconds
             autoreleasepool { body(index) }
             let end = DispatchTime.now().uptimeNanoseconds
@@ -465,6 +504,121 @@ final class PlatePerformanceTests: XCTestCase {
     }
 
     @MainActor
+    func testMultiFolderPreviewOpenFadeKeepsNonTargetReadyAndRestores() throws {
+        let folderCount = 16
+        let fixture = try makeBenchmarkFixture(folderCount: folderCount)
+        defer { fixture.window.contentView = nil; fixture.window.close() }
+        let host = fixture.host
+        let basePlates = fixture.plates
+        let targetID = try XCTUnwrap(basePlates.first?.id)
+        let nonTargetPlates = basePlates.filter { $0.id != targetID }
+
+        host.usesNativeGlassBlur = true
+        host.update(plates: basePlates, removeUnused: true)
+        for _ in 0..<20 {
+            host.update(plates: basePlates, removeUnused: true)
+        }
+        XCTAssertTrue(
+            basePlates.allSatisfy { host.hasReadyPreviews(for: $0.id) },
+            "Primed benchmark members must produce ready folder previews"
+        )
+
+        let initialItems = allSubviews(of: host).compactMap { $0 as? FolderGlassPlateItemView }
+        var itemByID: [String: FolderGlassPlateItemView] = [:]
+        for plate in basePlates {
+            let matches = initialItems.filter {
+                $0.frame == plate.rect
+                    && Set($0.previewImages().keys) == Set(plate.members.map(\.id))
+            }
+            XCTAssertEqual(matches.count, 1, "Each folder must own its real member preview")
+            if let item = matches.first {
+                itemByID[plate.id] = item
+            }
+        }
+        XCTAssertEqual(itemByID.count, folderCount)
+        host.setPlateHidden(true, for: targetID)
+
+        let earlyProgress: CGFloat = 0.10
+        let earlyPlates = earlyOpenPlates(
+            from: basePlates,
+            bounds: host.bounds,
+            progress: earlyProgress,
+            excluding: targetID,
+            reusesExistingPresentation: true
+        )
+        host.update(plates: earlyPlates, removeUnused: true)
+
+        let baseByID = Dictionary(uniqueKeysWithValues: basePlates.map { ($0.id, $0) })
+        XCTAssertEqual(earlyPlates.count, folderCount - 1)
+        XCTAssertTrue(try XCTUnwrap(itemByID[targetID]).isHidden)
+        for plate in earlyPlates {
+            let base = try XCTUnwrap(baseByID[plate.id])
+            let item = try XCTUnwrap(itemByID[plate.id])
+            let layer = try XCTUnwrap(item.layer)
+            let expectedScale = plate.rect.width / base.rect.width
+            let expectedTransformDX = plate.rect.minX - base.rect.minX
+                + (expectedScale - 1) * layer.anchorPoint.x * base.rect.width
+            let expectedTransformDY = plate.rect.minY - base.rect.minY
+                + (expectedScale - 1) * layer.anchorPoint.y * base.rect.height
+
+            XCTAssertFalse(item.isHidden, "\(plate.id) must remain visible during the early fade")
+            XCTAssertEqual(item.frame, base.rect, "The fast path must reuse the base view frame")
+            XCTAssertEqual(layer.transform.m11, expectedScale, accuracy: 0.0001)
+            XCTAssertEqual(layer.transform.m22, expectedScale, accuracy: 0.0001)
+            XCTAssertEqual(layer.transform.m12, 0, accuracy: 0.0001)
+            XCTAssertEqual(layer.transform.m21, 0, accuracy: 0.0001)
+            XCTAssertEqual(layer.transform.m41, expectedTransformDX, accuracy: 0.0001)
+            XCTAssertEqual(layer.transform.m42, expectedTransformDY, accuracy: 0.0001)
+            XCTAssertGreaterThan(abs(layer.transform.m11 - 1), 0.0001)
+            XCTAssertEqual(layer.frame.minX, plate.rect.minX, accuracy: 0.001)
+            XCTAssertEqual(layer.frame.minY, plate.rect.minY, accuracy: 0.001)
+            XCTAssertEqual(layer.frame.width, plate.rect.width, accuracy: 0.001)
+            XCTAssertEqual(layer.frame.height, plate.rect.height, accuracy: 0.001)
+            XCTAssertEqual(layer.opacity, plate.alpha, accuracy: 0.001)
+            XCTAssertEqual(item.previewPresentationFrame, item.bounds)
+            XCTAssertTrue(item.hasReadyPreviews, "\(plate.id) lost its preview during the early fade")
+            XCTAssertTrue(host.hasReadyPreviews(for: plate.id))
+            XCTAssertEqual(
+                Set(item.previewImages().keys),
+                Set(plate.members.map(\.id)),
+                "\(plate.id) must retain all real member previews"
+            )
+        }
+
+        host.update(
+            plates: earlyOpenPlates(
+                from: basePlates,
+                bounds: host.bounds,
+                progress: 0.22,
+                excluding: targetID
+            ),
+            removeUnused: true
+        )
+        for plate in basePlates {
+            XCTAssertTrue(try XCTUnwrap(itemByID[plate.id]).isHidden)
+        }
+
+        host.update(plates: basePlates, removeUnused: true)
+        XCTAssertEqual(nonTargetPlates.count, folderCount - 1)
+        for plate in basePlates {
+            let item = try XCTUnwrap(itemByID[plate.id])
+            let layer = try XCTUnwrap(item.layer)
+            XCTAssertFalse(item.isHidden, "\(plate.id) did not restore after the opening fade")
+            XCTAssertEqual(item.alphaValue, 1, accuracy: 0.001)
+            XCTAssertEqual(item.frame, plate.rect)
+            XCTAssertEqual(layer.opacity, 1, accuracy: 0.001)
+            XCTAssertEqual(layer.transform.m11, 1, accuracy: 0.0001)
+            XCTAssertEqual(layer.transform.m22, 1, accuracy: 0.0001)
+            XCTAssertEqual(layer.transform.m41, 0, accuracy: 0.0001)
+            XCTAssertEqual(layer.transform.m42, 0, accuracy: 0.0001)
+            XCTAssertEqual(item.previewPresentationFrame, item.bounds)
+            XCTAssertTrue(item.hasReadyPreviews, "\(plate.id) preview did not restore")
+            XCTAssertTrue(host.hasReadyPreviews(for: plate.id))
+            XCTAssertEqual(Set(item.previewImages().keys), Set(plate.members.map(\.id)))
+        }
+    }
+
+    @MainActor
     func testPlatePerformanceBenchmark() throws {
         guard ProcessInfo.processInfo.environment["QL_PERF_RUN"] == "1" else {
             throw XCTSkip("Set QL_PERF_RUN=1 to run the Release benchmark")
@@ -574,5 +728,91 @@ final class PlatePerformanceTests: XCTestCase {
             host.applySinkTransform(sink.transform, progress: progress)
         }
         host.resetSinkTransform()
+    }
+
+    @MainActor
+    func testMultiFolderPreviewOpenFadeAndRestoreBenchmark() throws {
+        guard ProcessInfo.processInfo.environment["QL_PERF_RUN"] == "1" else {
+            throw XCTSkip("Set QL_PERF_RUN=1 to run the Release benchmark")
+        }
+        let env = ProcessInfo.processInfo.environment
+        let iterations = Int(env["QL_PERF_ITERS"] ?? "") ?? 300
+        let warmup = Int(env["QL_PERF_WARMUP"] ?? "") ?? 60
+        let outputDirectory = env["QL_PERF_OUT_DIR"]
+
+        let folderCount = 24
+        let fixture = try makeBenchmarkFixture(folderCount: folderCount)
+        defer { fixture.window.contentView = nil; fixture.window.close() }
+        let host = fixture.host
+        let basePlates = fixture.plates
+        let targetID = try XCTUnwrap(basePlates.first?.id)
+
+        host.usesNativeGlassBlur = true
+        host.update(plates: basePlates, removeUnused: true)
+        for _ in 0..<20 {
+            host.update(plates: basePlates, removeUnused: true)
+        }
+        try XCTSkipIf(
+            basePlates.contains { !host.hasReadyPreviews(for: $0.id) },
+            "Folder preview composites were not ready"
+        )
+
+        let phases = 20
+        let progressByPhase = (0..<phases).map { phase in
+            0.01 + 0.19 * CGFloat(phase) / CGFloat(phases - 1)
+        }
+        let fullUpdateFrames = progressByPhase.map { progress in
+            earlyOpenPlates(
+                from: basePlates,
+                bounds: host.bounds,
+                progress: progress,
+                excluding: targetID,
+                reusesExistingPresentation: false
+            )
+        }
+        let reusableFrames = progressByPhase.map { progress in
+            earlyOpenPlates(
+                from: basePlates,
+                bounds: host.bounds,
+                progress: progress,
+                excluding: targetID,
+                reusesExistingPresentation: true
+            )
+        }
+        let prepareBaseline: (Int) -> Void = { _ in
+            host.update(plates: basePlates, removeUnused: true)
+            host.setPlateHidden(true, for: targetID)
+        }
+        let phaseIndex: (Int) -> Int = { index in
+            (index < 0 ? -index - 1 : index) % phases
+        }
+
+        measure(
+            scenario: "nativeGlassFolderPreviewOpenFadeFullUpdate24",
+            warmup: warmup,
+            iterations: iterations,
+            outputDirectory: outputDirectory,
+            prepare: prepareBaseline
+        ) { index in
+            host.update(
+                plates: fullUpdateFrames[phaseIndex(index)],
+                removeUnused: true
+            )
+        }
+        measure(
+            scenario: "nativeGlassFolderPreviewOpenFadeReusable24",
+            warmup: warmup,
+            iterations: iterations,
+            outputDirectory: outputDirectory,
+            prepare: prepareBaseline
+        ) { index in
+            host.update(
+                plates: reusableFrames[phaseIndex(index)],
+                removeUnused: true
+            )
+        }
+
+        host.update(plates: basePlates, removeUnused: true)
+        XCTAssertTrue(basePlates.allSatisfy { host.hasReadyPreviews(for: $0.id) })
     }
 }

@@ -335,3 +335,6 @@
 "settings.panel.grid.rows" = "행 수";
 "settings.panel.grid.iconSize" = "아이콘 크기";
 "settings.panel.grid.detail" = "하프 스크린은 기본 7 × 3, 80pt이며 조정에 따라 자동으로 적응합니다";
+
+"update.compatibility.noRelease" = "현재 macOS 버전과 호환되는 릴리스를 찾을 수 없습니다.";
+"update.compatibility.invalidMinimum" = "업데이트의 최소 macOS 버전이 유효하지 않거나 현재 시스템이 지원되지 않습니다.";

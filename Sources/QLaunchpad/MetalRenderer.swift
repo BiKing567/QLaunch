@@ -336,6 +336,10 @@ protocol LaunchpadFolderCoordinating: AnyObject {
         canvasAdaptive: Bool
     )
     func updateFolderTransitionProgress(_ progress: CGFloat)
+    var hasMotionComposite: Bool { get }
+    @discardableResult
+    func beginFolderMotionComposite(excluding folderID: String) -> Bool
+    func endFolderMotionComposite()
     func folderTransitionWillSettle(generation: UInt64)
     func folderTransitionDidEnd(generation: UInt64)
     func dismissFolderDepthBackdrop()
@@ -350,6 +354,7 @@ protocol LaunchpadFolderCoordinating: AnyObject {
 @MainActor
 final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     let folderDrawableProvider = FolderDrawableProvider()
+    private let presentationTimeTrace = MetalPresentationTimeTrace.fromEnvironment()
     var hasDrawnFolderFrame = false
     let store: AppStore
     lazy var appRenameEditor = AppRenameEditor(store: store)
@@ -520,6 +525,9 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     let inFlightFrameCount = 3
     let inFlightFrames: [FrameResources]
     var nextFrameIndex = 0
+    /// Updated only after a frame is actually submitted. Animation boundaries
+    /// therefore keep the blocking handoff path if a redraw has to be retried.
+    private var previousSubmittedFrameWasAnimating = false
     var iconDrawTextures: [MTLTexture] = []
     var iconDrawNextTextures: [MTLTexture] = []
     var iconSprites: [SpriteInstance] = []
@@ -826,6 +834,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     var folderTransitionPresentationGate = FolderTransitionPresentationGate()
     let folderCloseRetry = FolderClosePresentationRetry()
     var pendingFolderTransitionEnd = false
+    var pendingFolderMotionCompositeEnd = false
 
     /// A half-screen close keeps the depth surface until the incoming root
     /// drawable is actually presented. A drawable that was never presented
@@ -889,6 +898,10 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         var destinationLayout: (centers: [CGPoint], iconSize: CGFloat, cardMetrics: FolderCardMetrics)? = nil
         var retainedPreviewImages: [CGImage] = []
         var retainedPreviewImagesByAppID: [String: CGImage] = [:]
+        var attemptsBackgroundMotionComposite: Bool = false
+        var didAttemptBackgroundMotionComposite: Bool = false
+        var usesBackgroundMotionComposite: Bool = false
+        var refreshesBackgroundPlatesBeforeComposite: Bool = false
     }
 
     struct FolderSourceSnapshot {
@@ -913,6 +926,9 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         var overridePageCapacity: Int? = nil
         var documentHeight: CGFloat? = nil
         var verticalOverscan: CGFloat = 0
+        var reusesFolderPresentation: Bool = false
+        var omitsBackgroundFolderPlates: Bool = false
+        var onlyFolderPlates: Bool = false
     }
 
     var folderTransition: FolderTransition?
@@ -936,6 +952,27 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     var isPreparingFolderOpen: Bool { pendingFolderOpen != nil }
 
     var isFolderTransitionActive: Bool { folderTransition != nil }
+
+    private var isAnimationFrameActive: Bool {
+        animatingPresentation
+            || isInteractivePresentationActive
+            || contentTransitionPhase != .idle
+            || isFolderTransitionActive
+            || isPreparingFolderOpen
+            || isAppearanceCrossfadeActive
+            || pendingTargetAppearance != nil
+            || isPanningPage
+            || isReorderAnimationActive
+            || dragReleaseAnimation != nil
+            || multiReleaseStartedAt != nil
+            || dragHoverProgress > 0.001
+            || draggedAppID != nil
+            || isExternalDockDragActive
+            || !iconRevealStartedAt.isEmpty
+            || canvasMotionIsActive
+            || pendingFolderMotionCompositeEnd
+            || abs(store.targetPage - currentPageOffset) >= 0.0008
+    }
 
     var standardPinchCumulativeMagnification: CGFloat = 0
     var standardPinchHandledInGesture = false
@@ -1588,9 +1625,35 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             if abs(store.pageOffset - currentPageOffset) > 0.0001 {
                 store.pageOffset = currentPageOffset
             }
+            if let presentationTimeTrace {
+                presentationTimeTrace.recordIdle(
+                    at: CACurrentMediaTime(),
+                    refresh: presentationTraceRefreshInfo()
+                )
+            }
             return true
         }
         return false
+    }
+
+    private func presentationTraceRefreshInfo() -> MetalPresentationTimeTrace.RefreshInfo {
+        let screen = resolveDisplayScreen(nil)
+        let displayMaximumFramesPerSecond = activeDisplayLinkTarget?.maxFps
+            ?? max(60, screen?.maximumFramesPerSecond ?? 60)
+        return MetalPresentationTimeTrace.RefreshInfo(
+            requestedFramesPerSecond: preferredFramesPerSecond,
+            displayMaximumFramesPerSecond: displayMaximumFramesPerSecond
+        )
+    }
+
+    @inline(__always)
+    private func attachPresentationTimeTrace(to drawable: MTLDrawable) {
+        guard let presentationTimeTrace else { return }
+        presentationTimeTrace.attach(
+            to: drawable,
+            refresh: presentationTraceRefreshInfo(),
+            presentsWithTransaction: presentsWithTransaction
+        )
     }
 
     func retryUnavailableFrame(waitingForCloseFrame: Bool = false) {
@@ -2151,6 +2214,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     func clearTransientFolderTransitionState(clearLastFolderSource: Bool) {
         folderTransition = nil
         pendingFolderOpen = nil
+        pendingFolderMotionCompositeEnd = false
+        folderCoordinator?.endFolderMotionComposite()
         settlingFolderPreviewSeeds = nil
         folderTransitionGeneration &+= 1
         pendingFolderTransitionEnd = false
@@ -2166,6 +2231,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         if clearLastFolderSource {
             lastFolderSource = nil
         }
+        previousSubmittedFrameWasAnimating = false
     }
 
     func resetForHiddenState() {
@@ -2185,6 +2251,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         contentTransitionAlpha = 1
         pendingDisplayItems = nil
         currentFolderTitleState = nil
+        previousSubmittedFrameWasAnimating = false
         if draggedAppID != nil || didDrag || store.isDragSessionActive {
             discardCancelledDrag()
         }
@@ -2349,6 +2416,31 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         needsDisplay = true
     }
 
+    /// A blocking acquisition keeps the original first-frame, last-frame and
+    /// idle behavior. Intermediate animation frames only take a slot they can
+    /// acquire immediately so a busy GPU never stalls their display link.
+    private func acquireFrameResources(blocking: Bool) -> FrameResources? {
+        if blocking {
+            let frameSlot = inFlightFrames[nextFrameIndex]
+            guard frameSlot.availability.wait(
+                timeout: .now() + .milliseconds(150)
+            ) == .success else {
+                return nil
+            }
+            nextFrameIndex = (nextFrameIndex + 1) % inFlightFrameCount
+            return frameSlot
+        }
+
+        for offset in 0..<inFlightFrameCount {
+            let index = (nextFrameIndex + offset) % inFlightFrameCount
+            let frameSlot = inFlightFrames[index]
+            if frameSlot.availability.wait(timeout: .now()) == .success {
+                nextFrameIndex = (index + 1) % inFlightFrameCount
+                return frameSlot
+            }
+        }
+        return nil
+    }
 
     // MARK: Draw
 
@@ -2473,7 +2565,10 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         } ?? false
         let drawingMorph = isFolderTransitionActive && !finishesBeforeDrawing
         var isSettlingDesktop = (pendingFolderTransitionEnd || finishesBeforeDrawing) && store.openedFolderID == nil
+        let finishesMotionComposite = finishesBeforeDrawing
+            && folderCoordinator?.hasMotionComposite == true
         var isSynchronized = drawingMorph || isSettlingDesktop || needsSynchronizedRootPresentation
+            || pendingFolderMotionCompositeEnd || finishesMotionComposite
         if presentsWithTransaction != isSynchronized {
             presentsWithTransaction = isSynchronized
         }
@@ -2531,9 +2626,10 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         }
 
         tickContentTransition(now: now)
-        tickFolderTransition(now: now)
+        let reachedSettledFolderFrame = tickFolderTransition(now: now)
         isSettlingDesktop = pendingFolderTransitionEnd && (store.openedFolderID == nil)
         isSynchronized = isFolderTransitionActive || isSettlingDesktop || needsSynchronizedRootPresentation
+            || pendingFolderMotionCompositeEnd
         if presentsWithTransaction != isSynchronized {
             presentsWithTransaction = isSynchronized
         }
@@ -2633,6 +2729,9 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             // rebuild finishes — quality text bake made that a long hitch.
             if contentTransitionPhase == .idle, !isFolderTransitionActive {
                 presentClearFrame(drawable, commandBuffer: commandBuffer)
+                if previousSubmittedFrameWasAnimating {
+                    previousSubmittedFrameWasAnimating = isAnimationFrameActive
+                }
                 stopDisplayLinkIfIdle()
             } else {
                 startDisplayLink()
@@ -2641,16 +2740,21 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             return
         }
 
-        let frameSlot = inFlightFrames[nextFrameIndex]
-        // Never overwrite this slot while its previous command buffer is using it.
-        // Guard against indefinite main-thread stalls if the GPU becomes unresponsive.
-        if frameSlot.availability.wait(timeout: .now() + .milliseconds(150)) == .timedOut {
+        let requiresAtomicHandoff = needsSynchronizedRootPresentation
+            || pendingFolderTransitionEnd
+            || pendingFolderMotionCompositeEnd
+            || (isFolderTransitionActive && !hasDrawnFolderFrame)
+        let canUseNonblockingFrameSlot = isAnimationFrameActive
+            && previousSubmittedFrameWasAnimating
+            && !requiresAtomicHandoff
+        guard let frameSlot = acquireFrameResources(
+            blocking: !canUseNonblockingFrameSlot
+        ) else {
             encoder.endEncoding()
             startDisplayLink()
             needsDisplay = true
             return
         }
-        nextFrameIndex = (nextFrameIndex + 1) % inFlightFrameCount
 
         let metrics = GridMetrics(size: bounds.size, safeInsets: store.safeInsets)
         let midX = bounds.midX
@@ -2687,8 +2791,13 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
         }
+        if pendingFolderMotionCompositeEnd {
+            pendingFolderMotionCompositeEnd = false
+            folderCoordinator?.endFolderMotionComposite()
+        }
         if isFolderTransitionActive {
             cancelDeferredFolderPlateUpdates()
+            prepareFolderTransitionBackgroundCompositeIfNeeded(now: now)
             buildFolderTransition(
                 alphaScale: gridAlpha,
                 now: now,
@@ -2855,6 +2964,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 }
             }
         }
+        attachPresentationTimeTrace(to: drawable)
         var didPresentSettleFrame = false
         var didPresentFrame = true
         if isSynchronized {
@@ -2892,12 +3002,21 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             commandBuffer.present(drawable)
             commandBuffer.commit()
         }
+        if didPresentFrame,
+           reachedSettledFolderFrame,
+           var transition = folderTransition,
+           !transition.hasDrawnSettledFrame {
+            transition.hasDrawnSettledFrame = true
+            transition.settledWaitStartTime = CACurrentMediaTime()
+            folderTransition = transition
+        }
         let didPresentSettleFrameForPending = !shouldSettleDepthAtomically || didPresentSettleFrame
         if pendingFolderTransitionEnd && didPresentSettleFrameForPending {
             pendingFolderTransitionEnd = false
             settlingFolderPreviewSeeds = nil
         }
         if didPresentFrame {
+            previousSubmittedFrameWasAnimating = isAnimationFrameActive
             if store.isHalfScreenMode {
                 lastPresentedFallbackSignature = currentFallbackFrameSignature()
             } else {
@@ -2998,6 +3117,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         if presentsWithTransaction {
             presentsWithTransaction = false
         }
+        attachPresentationTimeTrace(to: drawable)
         commandBuffer.present(drawable)
         // A fade presentation intentionally primes at alpha 0, so its first
         // frame takes this clear-only path. It must still complete the same
@@ -3564,6 +3684,7 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
     private var sharedRootHandoffPending = false
     private var sharedRootHandoffToken: UInt64 = 0
     private(set) var isSharedRootDocumentActive = false
+    var hasPendingSharedRootHandoff: Bool { sharedRootHandoffPending }
 
     private var canUseSharedRootDocument: Bool {
         canUseRootFolderTransaction
@@ -3997,6 +4118,55 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
         )
     }
 
+    private func resolvedFolderPlate(
+        itemID: String,
+        folder: AppFolder,
+        center: CGPoint,
+        drawnAlpha: Float,
+        itemScale: CGFloat,
+        baseIconSize: CGFloat,
+        viewport: CGRect,
+        releaseScale: CGFloat,
+        isDragged: Bool,
+        dockScale: CGFloat,
+        isIsolated: Bool,
+        style: GridDrawStyle,
+        hoverProgress: CGFloat
+    ) -> FolderPlateModel? {
+        let isHoverVisualTarget = dragHoverVisualTargetID == itemID
+            && draggedAppID != itemID
+        let targetScale = isHoverVisualTarget ? 1 + 0.08 * hoverProgress : 1
+        let iconSize = baseIconSize * itemScale * targetScale * releaseScale
+            * (isDragged ? dockScale : 1)
+        let padSize = iconSize * 0.8125
+        let padRect = CGRect(
+            x: center.x - padSize * 0.5,
+            y: center.y - padSize * 0.5,
+            width: padSize,
+            height: padSize
+        )
+        guard !style.omitsBackgroundFolderPlates,
+              isIsolated || padRect.insetBy(dx: -32, dy: -32).intersects(viewport) else {
+            return nil
+        }
+        let currentFolder = store.folder(withID: folder.id) ?? folder
+        let members = currentFolder.appIDs.compactMap { store.app(withID: $0) }
+        let isFolderHoverTarget = isHoverVisualTarget
+            || itemID == dragHoverTargetID
+            || itemID == groupingCandidateID
+        return FolderPlateModel(
+            id: itemID,
+            rect: padRect,
+            alpha: drawnAlpha,
+            members: members,
+            previewVisible: true,
+            iconSize: iconSize,
+            incomingDropAppID: isFolderHoverTarget ? draggedAppID : nil,
+            isIsolated: isIsolated,
+            reusesExistingPresentation: style.reusesFolderPresentation && !isIsolated
+        )
+    }
+
     func buildGrid(
         items: [LaunchpadItem],
         pageOffset: Double,
@@ -4118,7 +4288,8 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
             last = min(pages - 1, last + extraPages)
         }
         let showLabels = UserDefaults.standard.object(forKey: "showLabels") as? Bool ?? true
-        if let vertical, alphaScale == 1, !renderQuality.usesLazyTextureLoading,
+        if let vertical, alphaScale == 1, !style.onlyFolderPlates,
+           !renderQuality.usesLazyTextureLoading,
            iconDrawTextures.isEmpty, iconDrawNextTextures.isEmpty, iconSprites.isEmpty,
            canBatchVerticalGrid(style: style),
            let batch = verticalBatch(items: items, pages: first...last, capacity: cap,
@@ -4270,6 +4441,45 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                 let alpha = pageFade * alphaScale * entrance.opacity * zoom.opacity
                     * style.extraAlpha
 
+                if style.onlyFolderPlates {
+                    guard let folder else { continue }
+                    let reveal = renderQuality.usesLazyTextureLoading ? lazyIconRevealAlpha(
+                        id: itemID,
+                        hasTexture: true,
+                        now: now
+                    ) : 1
+                    var drawnAlpha = alpha * reveal
+                        * (isCollapsedSibling ? Float(1 - collapseProgress) : 1)
+                        * (isExpandingSibling ? Float(expandProgress) : 1)
+                    if isExternalDockDragActive, externalDockDragAppID == itemID {
+                        drawnAlpha = 0
+                    }
+                    guard drawnAlpha > 0.005, !style.omitsBackgroundFolderPlates else { continue }
+                    let itemScale = canvasItemScale
+                        * (viewTransitionActive ? 1 : contentScale)
+                        * entrance.scale * zoom.iconScale
+                        * style.extraIconScale
+                    if drawnAlpha > 0.005,
+                       let plate = resolvedFolderPlate(
+                           itemID: itemID,
+                           folder: folder,
+                           center: c,
+                           drawnAlpha: drawnAlpha,
+                           itemScale: itemScale,
+                           baseIconSize: activeCardMetrics?.iconSize ?? metrics.iconSize,
+                           viewport: viewportRect,
+                           releaseScale: releaseScale,
+                           isDragged: isDragged,
+                           dockScale: dockApproach.scale,
+                           isIsolated: isDragged || isCollapsedSibling || isReturning || isExpandingSibling,
+                           style: style,
+                           hoverProgress: hoverProgress
+                       ) {
+                        folderPlates.append(plate)
+                    }
+                    continue
+                }
+
                 // Resolve the transparent presentation frame too, but never
                 // rasterize or upload a cache miss from the draw path. The
                 // resident/page-window prewarmer fills the same cache off-main.
@@ -4331,31 +4541,23 @@ final class LaunchpadMetalView: MTKView, MTKViewDelegate {
                     * (isDragged ? dockApproach.scale : 1)
 
                 if let folder, drawnAlpha > 0.005 {
-                    let padSize = iconSize * 0.8125
-                    let padRect = CGRect(
-                        x: c.x - padSize * 0.5,
-                        y: c.y - padSize * 0.5,
-                        width: padSize,
-                        height: padSize
-                    )
                     let isIsolated = isDragged || isCollapsedSibling || isReturning || isExpandingSibling
-                    if isIsolated || padRect.insetBy(dx: -32, dy: -32).intersects(viewportRect) {
-                        let currentFolder = store.folder(withID: folder.id) ?? folder
-                        let members = currentFolder.appIDs.compactMap { store.app(withID: $0) }
-                        let isFolderHoverTarget = isHoverVisualTarget || itemID == dragHoverTargetID || itemID == groupingCandidateID
-                        let incomingAppID = isFolderHoverTarget ? draggedAppID : nil
-                        folderPlates.append(
-                            FolderPlateModel(
-                                id: itemID,
-                                rect: padRect,
-                                alpha: drawnAlpha,
-                                members: members,
-                                previewVisible: true,
-                                iconSize: iconSize,
-                                incomingDropAppID: incomingAppID,
-                                isIsolated: isIsolated
-                            )
-                        )
+                    if let plate = resolvedFolderPlate(
+                        itemID: itemID,
+                        folder: folder,
+                        center: c,
+                        drawnAlpha: drawnAlpha,
+                        itemScale: itemScale,
+                        baseIconSize: activeCardMetrics?.iconSize ?? metrics.iconSize,
+                        viewport: viewportRect,
+                        releaseScale: releaseScale,
+                        isDragged: isDragged,
+                        dockScale: dockApproach.scale,
+                        isIsolated: isIsolated,
+                        style: style,
+                        hoverProgress: hoverProgress
+                    ) {
+                        folderPlates.append(plate)
                     }
                 }
 

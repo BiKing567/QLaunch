@@ -13,6 +13,31 @@ public enum AppSearchMatchRank: Int, Comparable, Sendable {
     }
 }
 
+/// Searchable application fields whose normalization does not depend on the
+/// current query. Catalog entries build this once instead of folding every
+/// fixed field again for each keystroke.
+public struct AppSearchTarget: Hashable, Sendable {
+    fileprivate let normalizedName: String
+    fileprivate let normalizedBundleIdentifier: String
+    fileprivate let pinyin: PinyinSearchMetadata
+    fileprivate let normalizedAlternateName: String
+    fileprivate let alternatePinyin: PinyinSearchMetadata
+
+    public init(
+        name: String,
+        bundleIdentifier: String,
+        pinyin: PinyinSearchMetadata,
+        alternateName: String? = nil,
+        alternatePinyin: PinyinSearchMetadata = .empty
+    ) {
+        normalizedName = AppSearchMatcher.normalize(name)
+        normalizedBundleIdentifier = AppSearchMatcher.normalize(bundleIdentifier)
+        self.pinyin = pinyin
+        normalizedAlternateName = AppSearchMatcher.normalize(alternateName ?? "")
+        self.alternatePinyin = alternatePinyin
+    }
+}
+
 /// Case- and diacritic-insensitive application search with an ordered-letter fallback.
 public struct AppSearchMatcher: Sendable {
     private let query: String
@@ -73,6 +98,51 @@ public struct AppSearchMatcher: Sendable {
         guard !compactQuery.isEmpty,
               Self.containsInOrder(compactQuery, in: normalizedName, queryIsASCII: compactQueryIsASCII)
                 || (!normalizedAlternate.isEmpty
+                    && Self.containsInOrder(
+                        compactQuery,
+                        in: normalizedAlternate,
+                        queryIsASCII: compactQueryIsASCII
+                    )) else {
+            return nil
+        }
+        return .orderedCharacters
+    }
+
+    /// Ranks an application using metadata normalized when its catalog entry
+    /// was created. Only the query-dependent note is normalized per call.
+    public func rank(
+        _ target: AppSearchTarget,
+        note: String = ""
+    ) -> AppSearchMatchRank? {
+        guard !query.isEmpty else { return nil }
+
+        let normalizedName = target.normalizedName
+        let normalizedAlternate = target.normalizedAlternateName
+
+        if normalizedName == query
+            || (!normalizedAlternate.isEmpty && normalizedAlternate == query) {
+            return .exactName
+        }
+        if normalizedName.hasPrefix(query)
+            || (!normalizedAlternate.isEmpty && normalizedAlternate.hasPrefix(query)) {
+            return .namePrefix
+        }
+        if normalizedName.contains(query)
+            || (!normalizedAlternate.isEmpty && normalizedAlternate.contains(query)) {
+            return .nameSubstring
+        }
+
+        let normalizedNote = Self.normalize(note.trimmingCharacters(in: .whitespacesAndNewlines))
+        if target.normalizedBundleIdentifier.contains(query)
+            || (!normalizedNote.isEmpty && normalizedNote.contains(query))
+            || target.pinyin.matches(compactQuery)
+            || target.alternatePinyin.matches(compactQuery) {
+            return .existingMetadata
+        }
+
+        guard !compactQuery.isEmpty,
+              Self.containsInOrder(compactQuery, in: normalizedName, queryIsASCII: compactQueryIsASCII)
+                || (!normalizedAlternate.isEmpty
                     && Self.containsInOrder(compactQuery, in: normalizedAlternate, queryIsASCII: compactQueryIsASCII)) else {
             return nil
         }
@@ -80,12 +150,8 @@ public struct AppSearchMatcher: Sendable {
     }
 }
 
-private extension AppSearchMatcher {
-    static func isASCII(_ value: String) -> Bool {
-        value.utf8.allSatisfy { $0 < 0x80 }
-    }
-
-    static func normalize(_ value: String) -> String {
+extension AppSearchMatcher {
+    fileprivate static func normalize(_ value: String) -> String {
         if value.utf8.allSatisfy({ $0 < 0x80 && $0 != UInt8(ascii: "I") }) {
             var bytes = [UInt8]()
             bytes.reserveCapacity(value.utf8.count)
@@ -100,6 +166,12 @@ private extension AppSearchMatcher {
         }
         return value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .lowercased()
+    }
+}
+
+private extension AppSearchMatcher {
+    static func isASCII(_ value: String) -> Bool {
+        value.utf8.allSatisfy { $0 < 0x80 }
     }
 
     static func compact(_ value: String) -> String {

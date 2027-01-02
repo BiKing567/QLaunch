@@ -3,6 +3,13 @@ import QuartzCore
 import QLaunchpadCore
 
 extension LaunchpadMetalView {
+    static func canvasDisplaySignature(
+        items: [LaunchpadItem],
+        isSearching: Bool
+    ) -> AppListSignature? {
+        isSearching ? AppListSignature(items: items) : nil
+    }
+
     func infiniteCanvasMetrics(itemCount: Int) -> InfiniteCanvasMetrics {
         InfiniteCanvasMetrics(
             size: bounds.size,
@@ -42,7 +49,12 @@ extension LaunchpadMetalView {
         } else {
             usesAdaptiveLayout = store.isSearching || store.openedFolderID != nil
         }
-        let signature = AppListSignature(items: displayedItems)
+        // Wheel, pinch, drag, and display-link ticks all synchronize the
+        // canvas. Only search needs the O(n) display signature.
+        let signature = Self.canvasDisplaySignature(
+            items: displayedItems,
+            isSearching: store.isSearching
+        )
         let presetChanged = canvasStatePreset != preset
         let adaptiveChanged = canvasStateUsesAdaptiveLayout != usesAdaptiveLayout
         let itemCountChanged = canvasStateItemCount != itemCount
