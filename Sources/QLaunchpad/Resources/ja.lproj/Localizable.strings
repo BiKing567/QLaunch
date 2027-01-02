@@ -321,3 +321,6 @@
 "appUninstall.error.failed" = "アンインストールに失敗しました: %@";
 "appUninstall.error.recycleFailed" = "ゴミ箱に移動できませんでした: %@";
 "appUninstall.error.stillExists" = "アンインストール後もアプリが残っています。";
+
+"update.compatibility.noRelease" = "現在の macOS に対応するリリースが見つかりませんでした。";
+"update.compatibility.invalidMinimum" = "更新パッケージの最低 macOS バージョンが無効か、現在のシステムが非対応です。";

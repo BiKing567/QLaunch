@@ -321,3 +321,6 @@
 "appUninstall.error.failed" = "제거 실패: %@";
 "appUninstall.error.recycleFailed" = "휴지통으로 이동할 수 없습니다: %@";
 "appUninstall.error.stillExists" = "제거 후에도 앱이 남아 있습니다.";
+
+"update.compatibility.noRelease" = "현재 macOS 버전과 호환되는 릴리스를 찾을 수 없습니다.";
+"update.compatibility.invalidMinimum" = "업데이트의 최소 macOS 버전이 유효하지 않거나 현재 시스템이 지원되지 않습니다.";

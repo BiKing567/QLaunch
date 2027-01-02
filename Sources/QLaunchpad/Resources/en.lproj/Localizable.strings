@@ -321,3 +321,6 @@
 "appUninstall.error.failed" = "Uninstall failed: %@";
 "appUninstall.error.recycleFailed" = "Could not move to Trash: %@";
 "appUninstall.error.stillExists" = "The app still exists after uninstall.";
+
+"update.compatibility.noRelease" = "No release compatible with this macOS version was found.";
+"update.compatibility.invalidMinimum" = "The update has no valid minimum macOS version or does not support this system.";
